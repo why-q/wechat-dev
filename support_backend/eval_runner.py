@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import inspect
 import json
 import math
@@ -10,7 +11,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .assets_migration import resolve_active_presets_dirs
 from .db import BatchSnapshot, FlushOutcome, SupportStore
@@ -1246,6 +1247,39 @@ def format_scorecard_markdown(report: Mapping[str, Any]) -> str:
 
     lines.append(f"- passed: `{report.get('passed')}`")
     return "\n".join(lines) + "\n"
+
+
+@contextmanager
+def _reserve_eval_report_path(reports_dir: Path, base_id: str) -> Iterator[Path]:
+    """Reserve a unique same-second report name across processes."""
+    reports_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    max_suffix = 0
+    for existing in reports_dir.glob(f"{base_id}*.json"):
+        stem = existing.stem
+        if stem == base_id:
+            max_suffix = max(max_suffix, 1)
+        elif stem.startswith(f"{base_id}-"):
+            suffix = stem[len(base_id) + 1 :]
+            if suffix.isdigit():
+                max_suffix = max(max_suffix, int(suffix))
+    number = max_suffix + 1
+    while True:
+        stem = base_id if number == 1 else f"{base_id}-{number}"
+        candidate = reports_dir / f"{stem}.json"
+        reservation = reports_dir / f".{stem}.lock"
+        try:
+            reservation.mkdir(mode=0o700)
+        except FileExistsError:
+            number += 1
+            continue
+        try:
+            if os.path.lexists(candidate):
+                number += 1
+                continue
+            yield candidate
+            return
+        finally:
+            reservation.rmdir()
 
 
 def write_eval_report(report: Mapping[str, Any], out_path: Path) -> Path:

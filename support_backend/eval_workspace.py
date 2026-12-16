@@ -30,6 +30,7 @@ from .eval_runner import (
     run_e2e_eval,
     run_retrieval_eval,
     write_eval_report,
+    _reserve_eval_report_path,
 )
 from .eval_schema import (
     DEFAULT_EVAL_CASES_PATH,
@@ -352,22 +353,13 @@ class EvalWorkspace:
             now_utc8 = datetime.now(_UTC8)
             stamp = now_utc8.strftime("%Y%m%d-%H%M%S")
             base_id = f"{stamp}-{split}-{layer}"
-            max_suffix = 0
-            for existing in self.reports_dir.glob(f"{base_id}*.json"):
-                stem = existing.stem
-                if stem == base_id:
-                    max_suffix = max(max_suffix, 1)
-                elif stem.startswith(f"{base_id}-"):
-                    tail = stem[len(base_id) + 1 :]
-                    if tail.isdigit():
-                        max_suffix = max(max_suffix, int(tail))
-            report_id = base_id if max_suffix == 0 else f"{base_id}-{max_suffix + 1}"
-            enriched = dict(report)
-            enriched["report_id"] = report_id
-            enriched["split"] = split
-            enriched["created_at_utc8"] = now_utc8.strftime("%Y-%m-%d %H:%M:%S")
-            target_path = self.reports_dir / f"{report_id}.json"
-            write_eval_report(enriched, target_path)
+            with _reserve_eval_report_path(self.reports_dir, base_id) as target_path:
+                report_id = target_path.stem
+                enriched = dict(report)
+                enriched["report_id"] = report_id
+                enriched["split"] = split
+                enriched["created_at_utc8"] = now_utc8.strftime("%Y-%m-%d %H:%M:%S")
+                write_eval_report(enriched, target_path)
             self._prune_old_reports(keep_path=target_path)
             return report_id
 

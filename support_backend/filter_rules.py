@@ -324,7 +324,7 @@ def validate_filter_regex(pattern: str) -> tuple[bool, str]:
         return False, "pattern_too_long"
     try:
         re.compile(pattern)
-    except re.error as exc:
+    except (re.error, OverflowError, RecursionError) as exc:
         return False, f"invalid_regex:{exc}"
     return _scan_regex_safety(pattern)
 
@@ -442,7 +442,10 @@ def _coerce_int(
     elif isinstance(value, int):
         parsed = value
     elif isinstance(value, str) and re.fullmatch(r"\s*-?\d+\s*", value):
-        parsed = int(value.strip())
+        try:
+            parsed = int(value.strip())
+        except ValueError:
+            pass
     if parsed is None:
         errors.append(f"{field_name}_must_be_int")
         return default
@@ -975,6 +978,10 @@ def _canonical_default_documents() -> tuple[FilterRuleDocument, ...]:
     return tuple(rendered_docs)
 
 
+_BUILTIN_FILTER_DOCUMENTS = _canonical_default_documents()
+REQUIRED_SYSTEM_FILTER_RULE_IDS = frozenset(doc.rule_id for doc in _BUILTIN_FILTER_DOCUMENTS)
+
+
 def _compile_patterns(
     patterns: Sequence[str],
     *,
@@ -1103,19 +1110,24 @@ class FilterRuleCatalog:
     @classmethod
     def default(cls) -> "FilterRuleCatalog":
         """Build the canonical default catalog in memory without reading disk."""
-        return cls(_canonical_default_documents())
+        return cls(_BUILTIN_FILTER_DOCUMENTS)
 
     @classmethod
     def from_dir(cls, filters_dir: Path | None) -> "FilterRuleCatalog":
-        """Load all `*.md` rules from `filters_dir`, isolating bad files into `load_errors`."""
+        """Load valid rules and use in-memory defaults for unavailable built-in rules."""
         if filters_dir is None:
             return cls.default()
         dir_path = Path(filters_dir)
         if not dir_path.is_dir():
+            if dir_path.exists():
+                return cls(_BUILTIN_FILTER_DOCUMENTS, load_errors=(FilterLoadError(
+                    filename=dir_path.name,
+                    error="过滤规则路径不是有效目录，已使用默认规则",
+                ),))
             return cls.default()
 
         docs: list[FilterRuleDocument] = []
-        load_errors: list[FilterLoadError] = []
+        load_errors: dict[str, str] = {}
         seen_ids: set[str] = set()
 
         for md_path in sorted(dir_path.glob("*.md")):
@@ -1124,20 +1136,15 @@ class FilterRuleCatalog:
             try:
                 size = md_path.stat().st_size
             except OSError as exc:
-                load_errors.append(FilterLoadError(filename=md_path.name, error=f"stat_failed:{exc}"))
+                load_errors[md_path.name] = f"stat_failed:{exc}"
                 continue
             if size > MAX_FILTER_FILE_BYTES:
-                load_errors.append(
-                    FilterLoadError(
-                        filename=md_path.name,
-                        error=f"file_too_large:{size}>{MAX_FILTER_FILE_BYTES}",
-                    )
-                )
+                load_errors[md_path.name] = f"file_too_large:{size}>{MAX_FILTER_FILE_BYTES}"
                 continue
             try:
                 raw = md_path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
-                load_errors.append(FilterLoadError(filename=md_path.name, error=f"read_failed:{exc}"))
+                load_errors[md_path.name] = f"read_failed:{exc}"
                 continue
 
             validation = validate_filter_rule_markdown(
@@ -1146,25 +1153,24 @@ class FilterRuleCatalog:
                 source_path=md_path,
             )
             if not validation.ok or validation.document is None:
-                load_errors.append(
-                    FilterLoadError(
-                        filename=md_path.name,
-                        error="; ".join(validation.errors) or "invalid_filter_rule",
-                    )
-                )
+                load_errors[md_path.name] = "; ".join(validation.errors) or "invalid_filter_rule"
                 continue
             if validation.rule_id in seen_ids:
-                load_errors.append(
-                    FilterLoadError(
-                        filename=md_path.name,
-                        error=f"duplicate_rule_id:{validation.rule_id}",
-                    )
-                )
+                load_errors[md_path.name] = f"duplicate_rule_id:{validation.rule_id}"
                 continue
             seen_ids.add(validation.rule_id)
             docs.append(validation.document)
 
-        return cls(docs, load_errors=load_errors)
+        for doc in _BUILTIN_FILTER_DOCUMENTS:
+            if doc.rule_id not in seen_ids:
+                docs.append(doc)
+                filename = f"{doc.rule_id}.md"
+                reason = load_errors.get(filename, "缺少内置规则")
+                load_errors[filename] = f"{reason}；已使用默认规则"
+
+        return cls(docs, load_errors=[
+            FilterLoadError(filename=filename, error=error) for filename, error in load_errors.items()
+        ])
 
     @property
     def rules(self) -> tuple[FilterRuleDocument, ...]:
@@ -1358,6 +1364,7 @@ def save_filter_rule_markdown(
     """Validate, optionally regression-gate, and atomically save `<rule_id>.md` with rollback safety."""
     dir_path = Path(filters_dir)
     existing_ids, paths_by_id = _collect_existing_rule_ids_and_paths(dir_path)
+    existing_ids.update(REQUIRED_SYSTEM_FILTER_RULE_IDS)
 
     validation = validate_filter_rule_markdown(
         raw_markdown,
@@ -1428,18 +1435,18 @@ def save_filter_rule_markdown(
 
 
 def delete_filter_rule_file(filters_dir: Path, rule_id: str) -> bool:
-    """Delete the Markdown file(s) for `rule_id` inside `filters_dir`."""
+    """Delete a custom rule's Markdown file(s), preserving built-in rules."""
     clean_id = str(rule_id or "").strip()
-    if not _RULE_ID_RE.match(clean_id):
+    if clean_id in REQUIRED_SYSTEM_FILTER_RULE_IDS or not _RULE_ID_RE.match(clean_id):
         return False
     dir_path = Path(filters_dir)
     if not dir_path.is_dir():
         return False
 
     _, paths_by_id = _collect_existing_rule_ids_and_paths(dir_path)
-    targets: list[Path] = list(paths_by_id.get(clean_id, ()))
+    targets = paths_by_id.get(clean_id, [])
     direct = dir_path / f"{clean_id}.md"
-    if direct.is_file() and all(p.resolve() != direct.resolve() for p in targets):
+    if direct.is_file() and not any(direct in paths for paths in paths_by_id.values()):
         targets.append(direct)
 
     deleted = False
@@ -1506,7 +1513,10 @@ def reset_filter_rule_to_default(
             return None
         seed_path = matched[0]
 
-    raw = seed_path.read_text(encoding="utf-8")
+    try:
+        raw = seed_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
     ok, _, written_path = save_filter_rule_markdown(
         Path(filters_dir),
         raw,

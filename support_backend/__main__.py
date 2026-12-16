@@ -23,6 +23,7 @@ from .eval_runner import (
     run_e2e_eval,
     run_retrieval_eval,
     write_eval_report,
+    _reserve_eval_report_path,
 )
 from .eval_schema import (
     DEFAULT_EVAL_CASES_PATH,
@@ -582,11 +583,15 @@ def _eval_cli(argv: list[str]) -> int:
         report["split"] = args.split
 
     out_path = args.out
-    if out_path is None and args.layer in {"retrieval", "e2e"}:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        out_path = Path("data/eval/reports") / f"{stamp}-{args.split}-{args.layer}.json"
     if out_path is not None:
         write_eval_report(report, out_path)
+    elif args.layer in {"retrieval", "e2e"}:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        report_id = f"{stamp}-{args.split}-{args.layer}"
+        reports_dir = Path("data/eval/reports")
+        with _reserve_eval_report_path(reports_dir, report_id) as candidate:
+            write_eval_report(report, candidate)
+            out_path = candidate
 
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))

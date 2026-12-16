@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from support_backend import __main__ as cli
-from support_backend.eval_workspace import EvalWorkspace
+from support_backend import eval_runner, eval_workspace
 
 
 class TestEvalCLI(unittest.TestCase):
@@ -21,7 +21,7 @@ class TestEvalCLI(unittest.TestCase):
         cases = self.root / "cases.jsonl"
         cases.touch()
         self.args = ["eval", "--cases", str(cases)]
-        self.workspace = EvalWorkspace(
+        self.workspace = eval_workspace.EvalWorkspace(
             runtime_dir=self.root / "data/eval",
             corpus_dir=self.root / "corpus",
             index_dir=self.root / "index",
@@ -61,6 +61,43 @@ class TestEvalCLI(unittest.TestCase):
                         f"Report saved: data/eval/reports/{row['report_id']}.json",
                         self.stdout.getvalue(),
                     )
+
+    def test_cli_and_workspace_preserve_reports_with_same_timestamp(self) -> None:
+        barrier = Barrier(2)
+        write_report = eval_runner.write_eval_report
+
+        def write_together(report, path):
+            barrier.wait(timeout=5)
+            return write_report(report, path)
+
+        argv = [*self.args, "--layer", "retrieval", "--split", "dev", "--json"]
+        cli_report = {"layer": "retrieval", "passed": True}
+        workspace_report = {"layer": "retrieval", "passed": False}
+        with (
+            patch.object(eval_workspace, "datetime") as workspace_clock,
+            patch.object(cli, "run_retrieval_eval", return_value=cli_report),
+            patch.object(eval_runner, "write_eval_report", side_effect=write_together),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            workspace_clock.now.return_value = cli.datetime.now.return_value
+            cli_run = pool.submit(cli.main, argv)
+            workspace_run = pool.submit(
+                self.workspace._save_report_with_meta, workspace_report, layer="retrieval", split="dev"
+            )
+            self.assertEqual(cli_run.result(), 0)
+            workspace_id = workspace_run.result()
+
+        base_id = "20261201-120000-dev-retrieval"
+        rows = self.workspace.list_reports()
+        self.assertEqual([row["report_id"] for row in rows], [f"{base_id}-2", base_id])
+        self.assertCountEqual([row["passed"] for row in rows], [True, False])
+        self.assertEqual(self.workspace.load_report(workspace_id), {
+            "layer": "retrieval",
+            "passed": False,
+            "report_id": workspace_id,
+            "split": "dev",
+            "created_at_utc8": "2026-12-01 12:00:00",
+        })
 
     def test_failed_default_write_leaves_name_available(self) -> None:
         argv = [*self.args, "--layer", "retrieval", "--json"]

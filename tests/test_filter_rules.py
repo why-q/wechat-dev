@@ -113,6 +113,16 @@ class SeedFilesAndParityTests(unittest.TestCase):
             self.assertEqual(cat_missing.load_errors, ())
             self.assertEqual(tuple(d.rule_id for d in cat_missing.rules), EXPECTED_SEED_IDS)
 
+    def test_empty_directory_uses_builtin_filters_with_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = FilterRuleCatalog.from_dir(Path(tmp))
+
+        self.assertEqual(tuple(doc.rule_id for doc in catalog.rules), EXPECTED_SEED_IDS)
+        self.assertEqual(
+            {error.filename for error in catalog.load_errors},
+            {f"{rule_id}.md" for rule_id in EXPECTED_SEED_IDS},
+        )
+
     def test_fallback_yaml_parser_loads_all_seed_files_identically(self) -> None:
         with patch.object(filter_rules, "_yaml", None):
             fallback_cat = FilterRuleCatalog.from_dir(SEED_FILTERS_DIR)
@@ -576,6 +586,30 @@ class FilterRuleSafetyAndCrudTests(unittest.TestCase):
         self.assertEqual(classify_message("text", "hello", rule_catalog=cat_reset).category, "greeting")
         self.assertIsNone(reset_filter_rule_to_default(self.filters_dir, SEED_FILTERS_DIR, "nonexistent_custom"))
 
+    def test_builtin_filters_are_protected_by_id_and_when_renamed(self) -> None:
+        for rule_id in EXPECTED_SEED_IDS:
+            with self.subTest(rule_id=rule_id):
+                path = self.filters_dir / f"{rule_id}.md"
+                before = path.read_bytes()
+                self.assertFalse(delete_filter_rule_file(self.filters_dir, rule_id))
+                self.assertEqual(path.read_bytes(), before)
+
+        alias = self.filters_dir / "renamed_safety.md"
+        (self.filters_dir / "emergency_safety.md").rename(alias)
+        self.assertFalse(delete_filter_rule_file(self.filters_dir, alias.stem))
+        self.assertTrue(alias.is_file())
+
+    def test_missing_builtin_id_stays_reserved_for_editing(self) -> None:
+        path = self.filters_dir / "emergency_safety.md"
+        path.unlink()
+        draft = render_filter_rule_markdown(
+            rule_id="emergency_safety", category="greeting", exact_tokens=("早安",),
+        )
+        ok, validation, _ = save_filter_rule_markdown(self.filters_dir, draft)
+        self.assertFalse(ok)
+        self.assertIn("duplicate_rule_id:emergency_safety", validation.errors)
+        self.assertFalse(path.exists())
+
     def test_regression_gate_blocks_save_and_toggle_preserving_disk(self) -> None:
         original_text = (self.filters_dir / "emergency_trapped.md").read_text(encoding="utf-8")
 
@@ -675,6 +709,61 @@ class FilterRuleSafetyAndCrudTests(unittest.TestCase):
         self.assertIn("nested_quantifier_forbidden", error_files["zz_redos.md"])
         self.assertIn("duplicate_rule_id:greeting", error_files["zz_dup_greeting.md"])
         self.assertIn("file_too_large:", error_files["zz_oversized.md"])
+
+    def test_missing_or_corrupt_builtin_filters_serve_defaults_alongside_valid_rules(self) -> None:
+        missing = self.filters_dir / "emergency_safety.md"
+        missing.unlink()
+        corrupt = self.filters_dir / "emergency_trapped.md"
+        corrupt.write_bytes(b"\xff")
+        (self.filters_dir / "greeting.md").write_text(render_filter_rule_markdown(
+            rule_id="greeting", category="greeting", exact_tokens=("早安",),
+        ), encoding="utf-8")
+        seed_feedback = FilterRuleCatalog.default().get("feedback")
+        assert seed_feedback is not None
+        (self.filters_dir / "feedback.md").write_text(
+            render_filter_rule_markdown(seed_feedback, enabled=False), encoding="utf-8",
+        )
+        (self.filters_dir / "custom_spam.md").write_text(render_filter_rule_markdown(
+            rule_id="custom_spam", category="invalid", exact_tokens=("广告暗号",),
+        ), encoding="utf-8")
+
+        catalog = FilterRuleCatalog.from_dir(self.filters_dir)
+        for text, category in (
+            ("图书馆着火了", "emergency"),
+            ("我被锁在图书馆里面出不去了！", "emergency"),
+            ("早安", "greeting"),
+            ("hello", "question"),
+            ("建议图书馆增加座位", "question"),
+            ("广告暗号", "invalid"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(classify_message("text", text, rule_catalog=catalog).category, category)
+        errors = {error.filename: error.error for error in catalog.load_errors}
+        self.assertEqual(set(errors), {missing.name, corrupt.name})
+        self.assertIn("缺少内置规则", errors[missing.name])
+        self.assertIn("read_failed", errors[corrupt.name])
+        self.assertTrue(all("已使用默认规则" in error for error in errors.values()))
+        self.assertFalse(missing.exists())
+        self.assertEqual(corrupt.read_bytes(), b"\xff")
+
+    def test_malformed_builtin_filter_fields_do_not_abort_loading(self) -> None:
+        path = self.filters_dir / "emergency_safety.md"
+        for bad_field, expected_error in (
+            ('patterns:\n  - "a{4294967296}"', "invalid_regex"),
+            (f'priority: "{"9" * 5000}"', "priority_must_be_int"),
+        ):
+            with self.subTest(expected_error=expected_error):
+                path.write_text(
+                    f'---\nid: "emergency_safety"\ncategory: "emergency"\n{bad_field}\n---\n',
+                    encoding="utf-8",
+                )
+                catalog = FilterRuleCatalog.from_dir(self.filters_dir)
+                self.assertEqual(
+                    classify_message("text", "图书馆着火了", rule_catalog=catalog).category, "emergency",
+                )
+                error = next(error.error for error in catalog.load_errors if error.filename == path.name)
+                self.assertIn(expected_error, error)
+                self.assertIn("已使用默认规则", error)
 
     def test_live_preview_test_filter_message_with_unsaved_draft(self) -> None:
         cat = FilterRuleCatalog.from_dir(self.filters_dir)

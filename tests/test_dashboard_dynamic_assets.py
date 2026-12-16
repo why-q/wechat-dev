@@ -23,7 +23,7 @@ from relay_receiver import RelayEventStore
 from support_backend.assets_migration import is_category_seeded, migrate_runtime_assets
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
-from support_backend.filter_rules import FilterRuleCatalog
+from support_backend.filter_rules import FilterRuleCatalog, render_filter_rule_markdown
 from support_backend.filters import FilterDecision
 from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog
@@ -995,6 +995,66 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertEqual(r_del_custom.status_code, 303)
         self.assertIn("result=filter-deleted", r_del_custom.headers["location"])
         self.assertIsNone(self.responder.filter_rule_catalog.get("custom_draft_test"))
+
+    def test_builtin_filter_rule_delete_is_rejected(self) -> None:
+        path = self.filters_dir / "emergency_safety.md"
+        before = path.read_bytes()
+        deleted = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({"rule_id": "emergency_safety", "action": "delete", "skip_regression": "1"}).encode(),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(deleted.status_code, 303)
+        self.assertIn("result=filter-protected", deleted.headers["location"])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.responder.filter_reloads, 0)
+
+        notice = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=filters&result=filter-protected",
+            headers=self.admin_auth,
+        )
+        self.assertEqual(notice.status_code, 200)
+        self.assertIn("内置过滤规则不能移除", notice.text)
+
+    def test_missing_builtin_filter_rule_shows_recovery_and_can_be_reset(self) -> None:
+        path = self.filters_dir / "emergency_safety.md"
+        path.unlink()
+        (self.filters_dir / "custom_spam.md").write_text(render_filter_rule_markdown(
+            rule_id="custom_spam", category="invalid", exact_tokens=("广告暗号",),
+        ), encoding="utf-8")
+
+        query = "tab=filters&q=emergency_safety"
+        fallback = self.client.https_request("GET", "/dashboard/admin/rag", query=query, headers=self.admin_auth)
+        self.assertEqual(fallback.status_code, 200)
+        self.assertIn("已使用默认规则", fallback.text)
+        self.assertIn("安全与医疗突发紧急事件", fallback.text)
+        self.assertIn('name="action" value="reset"', fallback.text)
+        self.assertNotIn('name="action" value="delete"', fallback.text)
+
+        custom = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query="tab=filters&q=custom_spam", headers=self.admin_auth,
+        )
+        self.assertEqual(custom.status_code, 200)
+        self.assertIn('name="action" value="delete"', custom.text)
+
+        seed_filters = self.root / "broken_seed" / "filters"
+        seed_filters.mkdir(parents=True)
+        (seed_filters / path.name).write_bytes(b"\xff")
+        self.responder.seed_assets_dir = seed_filters.parent
+        reset = self.client.https_request(
+            "POST",
+            "/dashboard/admin/rag/filters/edit",
+            body=urlencode({"rule_id": "emergency_safety", "action": "reset"}).encode(),
+            headers=self.admin_post_headers,
+        )
+        self.assertEqual(reset.status_code, 303)
+        self.assertIn("result=filter-reset", reset.headers["location"])
+        self.assertEqual(self.responder.filter_reloads, 1)
+        self.assertTrue(self.responder.filter_rule_catalog.match_emergency("图书馆着火了")[0])
+        restored = self.client.https_request("GET", "/dashboard/admin/rag", query=query, headers=self.admin_auth)
+        self.assertEqual(restored.status_code, 200)
+        self.assertNotIn("已使用默认规则", restored.text)
 
     def test_zip_auto_import_export_and_zip_slip_rejection(self) -> None:
         # 1) Export all assets as ZIP

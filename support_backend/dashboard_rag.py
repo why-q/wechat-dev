@@ -42,6 +42,7 @@ from .assets_migration import (
 from .dashboard_controls import action_dialog, compact_item
 from .eval_schema import DEFAULT_EVAL_CASES_PATH, load_eval_cases
 from .filter_rules import (
+    REQUIRED_SYSTEM_FILTER_RULE_IDS,
     FilterLoadError,
     FilterRuleCatalog,
     FilterRuleDocument,
@@ -1899,7 +1900,7 @@ def load_rag_document_inventory(
         seed_cat = FilterRuleCatalog.from_dir(Path(seed_assets_dir) / "filters")
         seed_filter_ids = frozenset(doc.rule_id for doc in seed_cat.rules)
     else:
-        seed_filter_ids = frozenset(doc.rule_id for doc in FilterRuleCatalog.default().rules)
+        seed_filter_ids = REQUIRED_SYSTEM_FILTER_RULE_IDS
 
     staged_docs: list[RagStagedDoc] = []
     if staged_dir is not None and Path(staged_dir).is_dir():
@@ -4380,9 +4381,10 @@ def render_admin_rag_page(
             )
             edit_btn = f'<a class="button button--quiet" href="{edit_href}" data-rag-edit aria-haspopup="dialog" aria-label="编辑" title="编辑">{_ICONS["编辑"]}</a>'
             toggle_label = "停用" if doc.enabled else "启用"
+            is_builtin = doc.rule_id in REQUIRED_SYSTEM_FILTER_RULE_IDS
             reset_button = (
                 '<button class="button button--quiet" type="submit" name="action" value="reset">恢复默认</button>'
-                if doc.rule_id in inventory.seed_filter_ids
+                if is_builtin or doc.rule_id in inventory.seed_filter_ids
                 else ""
             )
             config_action = action_dialog(
@@ -4405,6 +4407,8 @@ def render_admin_rag_page(
                 '<button class="button button--danger button--xs" type="submit">确认移除</button>'
                 "</form>"
                 "</details>"
+                if not is_builtin
+                else ""
             )
             if doc.category == "same_case_fallback":
                 clause_summary = (
