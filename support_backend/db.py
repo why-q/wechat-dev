@@ -126,8 +126,9 @@ RESTORABLE_CONFIG_TABLES: tuple[str, ...] = (
     "preset_drafts",
     "learned_routing_rules",
     "builtin_template_overrides",
-    "announcements",
+    "announcement_version_reads",
     "announcement_reads",
+    "announcements",
 )
 _REQUIRED_BACKUP_TABLES: frozenset[str] = frozenset(
     {"inbound_events", "merge_batches", "staff_cases"}
@@ -6134,7 +6135,7 @@ class SupportStore:
             insert_order: list[str] = list(reversed(OPERATIONAL_HISTORY_TABLES))
             if include_config:
                 delete_order.extend(RESTORABLE_CONFIG_TABLES)
-                insert_order.extend(RESTORABLE_CONFIG_TABLES)
+                insert_order.extend(reversed(RESTORABLE_CONFIG_TABLES))
 
             should_sync_media = bool(sync_media or media_files is not None)
             restored_counts: dict[str, int] = {tbl: 0 for tbl in insert_order}
@@ -12009,8 +12010,13 @@ class SupportStore:
 
             with self._conn:
                 if resend:
+                    self._advance_announcement_order_revision_locked()
                     next_seq = self._next_announcement_publish_seq_locked()
                     next_send_count = int(existing["send_count"] or 1) + 1
+                    self._conn.execute(
+                        "DELETE FROM announcement_version_reads WHERE publish_seq = ?",
+                        (existing["publish_seq"],),
+                    )
                     self._conn.execute(
                         """
                         UPDATE announcements
@@ -12049,6 +12055,8 @@ class SupportStore:
                         ),
                     )
                 else:
+                    if pinned_epoch != existing["pinned_at_epoch"]:
+                        self._advance_announcement_order_revision_locked()
                     self._conn.execute(
                         """
                         UPDATE announcements
@@ -12097,12 +12105,14 @@ class SupportStore:
 
         with self._lock:
             existing = self._conn.execute(
-                "SELECT 1 FROM announcements WHERE announcement_id = ?",
+                "SELECT is_pinned, pinned_at_epoch FROM announcements WHERE announcement_id = ?",
                 (aid,),
             ).fetchone()
             if existing is None:
                 return None
             with self._conn:
+                if (bool(existing["is_pinned"]), existing["pinned_at_epoch"]) != (pinned_flag, pinned_epoch):
+                    self._advance_announcement_order_revision_locked()
                 self._conn.execute(
                     """
                     UPDATE announcements
@@ -12116,6 +12126,14 @@ class SupportStore:
                 (aid,),
             ).fetchone()
             return self._row_to_announcement(row) if row is not None else None
+
+    def _advance_announcement_order_revision_locked(self) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO schema_meta(key, value) VALUES ('announcement_order_revision', '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
+            """
+        )
 
     def delete_announcement(self, announcement_id: int) -> bool:
         """Delete an announcement by ID without rewinding schema_meta.announcement_publish_seq."""
@@ -12190,51 +12208,92 @@ class SupportStore:
         with self._lock:
             return self._announcement_read_seq_locked(username)
 
+    def _set_announcement_read_seq_locked(
+        self, username: str, target: int, now_epoch: float | None = None
+    ) -> None:
+        now_val = self.now() if now_epoch is None else float(now_epoch)
+        self._conn.execute(
+            """
+            INSERT INTO announcement_reads(username, last_read_publish_seq, read_at_epoch, read_at_utc)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(username) DO UPDATE SET
+                last_read_publish_seq = MAX(last_read_publish_seq, excluded.last_read_publish_seq),
+                read_at_epoch = excluded.read_at_epoch,
+                read_at_utc = excluded.read_at_utc
+            """,
+            (username, target, now_val, _utc_iso(now_val)),
+        )
+        self._conn.execute(
+            "DELETE FROM announcement_version_reads WHERE username = ? AND publish_seq <= ?",
+            (username, target),
+        )
+
     def mark_announcements_read(
         self,
         username: str,
         *,
         up_to_seq: int | None = None,
         now_epoch: float | None = None,
+        max_prefix: int | None = None,
     ) -> int:
-        """Advance `username`'s announcement read cursor up to `up_to_seq` (clamped to current max)."""
+        """Advance the read cursor up to `up_to_seq`, clamped to current max."""
         clean_user = str(username or "").strip()
         if not clean_user:
             raise ValueError("username required")
-        with self._lock:
-            with self._conn:
-                current_latest = self._current_announcement_publish_seq_locked()
-                # Clamp to current_latest so a client can never pre-suppress future announcements.
-                target = (
-                    current_latest
-                    if up_to_seq is None
-                    else max(0, min(int(up_to_seq), current_latest))
-                )
-                now_val = self.now() if now_epoch is None else float(now_epoch)
-                now_utc = _utc_iso(now_val)
-                self._conn.execute(
-                    """
-                    INSERT INTO announcement_reads(username, last_read_publish_seq, read_at_epoch, read_at_utc)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(username) DO UPDATE SET
-                        last_read_publish_seq = MAX(last_read_publish_seq, excluded.last_read_publish_seq),
-                        read_at_epoch = excluded.read_at_epoch,
-                        read_at_utc = excluded.read_at_utc
-                    """,
-                    (clean_user, target, now_val, now_utc),
-                )
+        with self._lock, self._conn:
+            current_latest = self._current_announcement_publish_seq_locked()
+            # Clamp to current_latest so a client can never pre-suppress future announcements.
+            target = current_latest if up_to_seq is None else max(0, min(int(up_to_seq), current_latest))
+            if max_prefix is not None and target > max_prefix:
+                raise ValueError("announcement versions required")
+            self._set_announcement_read_seq_locked(clean_user, target, now_epoch)
             return self._announcement_read_seq_locked(clean_user)
 
-    def _latest_unread_announcement_meta_locked(self, last_read_seq: int) -> tuple[int | None, str]:
+    def mark_displayed_announcements_read(
+        self, username: str, publish_seqs: list[int]
+    ) -> dict[str, Any]:
+        """Acknowledge only the supplied versions, then compact the contiguous read prefix."""
+        clean_user = str(username or "").strip()
+        if not clean_user or not publish_seqs:
+            raise ValueError("username and announcement versions required")
+        placeholders = ", ".join("?" for _ in publish_seqs)
+        with self._lock, self._conn:
+            self._conn.execute(
+                f"""
+                INSERT OR IGNORE INTO announcement_version_reads(username, publish_seq)
+                SELECT ?, publish_seq FROM announcements
+                WHERE publish_seq IN ({placeholders}) AND publish_seq > COALESCE((
+                    SELECT last_read_publish_seq FROM announcement_reads WHERE username = ?
+                ), 0)
+                """,
+                (clean_user, *publish_seqs, clean_user),
+            )
+            last_read_seq = self._announcement_read_seq_locked(clean_user)
+            first_unread = self._conn.execute(
+                """
+                SELECT a.publish_seq FROM announcements AS a
+                LEFT JOIN announcement_version_reads AS r ON r.username = ? AND r.publish_seq = a.publish_seq
+                WHERE a.publish_seq > ? AND r.publish_seq IS NULL
+                ORDER BY a.publish_seq ASC LIMIT 1
+                """,
+                (clean_user, last_read_seq),
+            ).fetchone()
+            target = int(first_unread[0]) - 1 if first_unread else self._current_announcement_publish_seq_locked()
+            if target > last_read_seq:
+                self._set_announcement_read_seq_locked(clean_user, target)
+            return self.get_announcement_status_summary(clean_user)
+
+    def _latest_unread_announcement_meta_locked(
+        self, username: str, last_read_seq: int
+    ) -> tuple[int | None, str]:
         row = self._conn.execute(
             """
-            SELECT announcement_id, title
-            FROM announcements
-            WHERE publish_seq > ?
-            ORDER BY publish_seq DESC
-            LIMIT 1
+            SELECT a.announcement_id, a.title FROM announcements AS a
+            LEFT JOIN announcement_version_reads AS r ON r.username = ? AND r.publish_seq = a.publish_seq
+            WHERE a.publish_seq > ? AND r.publish_seq IS NULL
+            ORDER BY a.publish_seq DESC LIMIT 1
             """,
-            (max(0, int(last_read_seq)),),
+            (username.strip(), last_read_seq),
         ).fetchone()
         if row is None:
             return (None, "")
@@ -12247,8 +12306,12 @@ class SupportStore:
             latest_seq = self._current_announcement_publish_seq_locked()
             last_read_seq = self._announcement_read_seq_locked(username)
             unread_row = self._conn.execute(
-                "SELECT COUNT(*) FROM announcements WHERE publish_seq > ?",
-                (last_read_seq,),
+                """
+                SELECT COUNT(*) FROM announcements AS a
+                LEFT JOIN announcement_version_reads AS r ON r.username = ? AND r.publish_seq = a.publish_seq
+                WHERE a.publish_seq > ? AND r.publish_seq IS NULL
+                """,
+                (username.strip(), last_read_seq),
             ).fetchone()
             unread_count = int(unread_row[0]) if unread_row is not None else 0
             return {
@@ -12267,7 +12330,7 @@ class SupportStore:
             latest_title = ""
             if status["unread_count"] > 0:
                 latest_id, latest_title = self._latest_unread_announcement_meta_locked(
-                    status["last_read_seq"]
+                    username, status["last_read_seq"]
                 )
             return {
                 **status,
@@ -12281,25 +12344,99 @@ class SupportStore:
         *,
         limit: int = 100,
         offset: int = 0,
+        cursor: tuple[int, int, str, int, float, float, int] | None = None,
+        focus_id: int | None = None,
     ) -> dict[str, Any]:
-        """Return unread status and announcements annotated with per-user `is_unread` and `sender_name`."""
+        """Browse a publication snapshot in pinned-first order and annotate read state."""
+        safe_limit = max(1, min(int(limit), 500))
+        safe_offset = max(0, int(offset)) if cursor is None and focus_id is None else 0
+        order = ("a.is_pinned", "COALESCE(a.pinned_at_epoch, 0)", "a.published_at_epoch", "a.announcement_id")
+        order_key = ", ".join(order)
         with self._lock:
             status = self.get_announcement_unread_status(username)
-            last_read_seq = status["last_read_seq"]
-            raw_items = self.list_announcements(pinned_only=False, limit=limit, offset=offset)
-            enriched_items: list[dict[str, Any]] = []
-            for item in raw_items:
-                enriched = dict(item)
-                enriched["is_unread"] = int(item["publish_seq"]) > last_read_seq
-                enriched["sender_name"] = (
-                    str(item.get("last_sent_by_display_name") or "").strip()
-                    or str(item.get("last_sent_by") or "").strip()
-                    or str(item.get("author_display_name") or "").strip()
-                    or str(item.get("author_username") or "").strip()
+            rev_row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'announcement_order_revision'"
+            ).fetchone()
+            revision = int(rev_row[0]) if rev_row is not None else 0
+            snapshot = status["latest_seq"]
+            anchor = None
+            reverse = False
+            inclusive = False
+            if cursor is not None:
+                cursor_revision, snapshot, direction, pin, pin_time, published, aid = cursor
+                if cursor_revision != revision:
+                    raise ValueError("announcement order changed")
+                anchor = (pin, pin_time, published, aid)
+                reverse = direction == "prev"
+            elif focus_id is not None:
+                focus = self._conn.execute(
+                    f"SELECT {order_key} FROM announcements AS a WHERE a.announcement_id = ?",
+                    (focus_id,),
+                ).fetchone()
+                if focus is not None:
+                    anchor = tuple(focus)
+                    inclusive = True
+
+            def _page_rows() -> list[sqlite3.Row]:
+                comparison = ">" if reverse else ("<=" if inclusive else "<")
+                where = f"AND ({order_key}) {comparison} (?, ?, ?, ?)" if anchor is not None else ""
+                sort = ", ".join(f"{column} {'ASC' if reverse else 'DESC'}" for column in order)
+                return self._conn.execute(
+                    f"""
+                    SELECT a.*, COALESCE(a.pinned_at_epoch, 0) AS pin_sort,
+                           (a.publish_seq > ? AND r.publish_seq IS NULL) AS is_unread
+                    FROM announcements AS a
+                    LEFT JOIN announcement_version_reads AS r ON r.username = ? AND r.publish_seq = a.publish_seq
+                    WHERE a.publish_seq <= ? {where}
+                    ORDER BY {sort} LIMIT ? OFFSET ?
+                    """,
+                    (status["last_read_seq"], username.strip(), snapshot, *(anchor or ()), safe_limit + 1, safe_offset),
+                ).fetchall()
+
+            rows = _page_rows()
+            if not rows and anchor is not None:
+                # The remaining page may have been deleted or republished since we served the cursor.
+                anchor = None
+                reverse = False
+                rows = _page_rows()
+            more = len(rows) > safe_limit
+            if more:
+                rows.pop()
+            if reverse:
+                rows.reverse()
+
+            def _page_cursor(row: sqlite3.Row, direction: str) -> str | None:
+                key = (row["is_pinned"], row["pin_sort"], row["published_at_epoch"], row["announcement_id"])
+                comparison = ">" if direction == "prev" else "<"
+                if not self._conn.execute(
+                    f"""
+                    SELECT 1 FROM announcements AS a
+                    WHERE a.publish_seq <= ? AND ({order_key}) {comparison} (?, ?, ?, ?) LIMIT 1
+                    """,
+                    (snapshot, *key),
+                ).fetchone():
+                    return None
+                return ":".join(map(str, (revision, snapshot, direction, *key)))
+
+            items = []
+            for row in rows:
+                item = self._row_to_announcement(row)
+                item["is_unread"] = bool(row["is_unread"])
+                item["sender_name"] = (
+                    item["last_sent_by_display_name"].strip()
+                    or item["last_sent_by"].strip()
+                    or item["author_display_name"].strip()
+                    or item["author_username"].strip()
                     or "管理员"
                 )
-                enriched_items.append(enriched)
-            return {**status, "items": enriched_items}
+                items.append(item)
+            return {
+                **status,
+                "snapshot_seq": snapshot,
+                "items": items,
+                "previous_cursor": _page_cursor(rows[0], "prev") if rows and (reverse and more or not reverse and anchor) else None,
+                "next_cursor": _page_cursor(rows[-1], "next") if rows and (not reverse and more or reverse) else None,
+            }
 
     def poll_announcement_notifications(
         self,
@@ -12314,23 +12451,19 @@ class SupportStore:
         clean_exclude = str(exclude_operator or "").strip()
         clean_reader = str(reader_username or "").strip()
         with self._lock:
-            latest_seq = self._current_announcement_publish_seq_locked()
-            total_row = self._conn.execute("SELECT COUNT(*) FROM announcements").fetchone()
-            total_count = int(total_row[0]) if total_row is not None else 0
-            unread_count = 0
-            latest_unread_id: int | None = None
-            latest_unread_title = ""
             if clean_reader:
-                last_read_seq = self._announcement_read_seq_locked(clean_reader)
-                unread_row = self._conn.execute(
-                    "SELECT COUNT(*) FROM announcements WHERE publish_seq > ?",
-                    (last_read_seq,),
-                ).fetchone()
-                unread_count = int(unread_row[0]) if unread_row is not None else 0
-                if unread_count > 0:
-                    latest_unread_id, latest_unread_title = (
-                        self._latest_unread_announcement_meta_locked(last_read_seq)
-                    )
+                status = self.get_announcement_status_summary(clean_reader)
+                latest_seq = status["latest_seq"]
+                total_count = status["total"]
+                unread_count = status["unread_count"]
+                latest_unread_id = status["latest_id"]
+                latest_unread_title = status["latest_title"]
+            else:
+                latest_seq = self._current_announcement_publish_seq_locked()
+                total_count = self._conn.execute("SELECT COUNT(*) FROM announcements").fetchone()[0]
+                unread_count = 0
+                latest_unread_id = None
+                latest_unread_title = ""
             if after_seq is None:
                 return {
                     "latest_seq": latest_seq,

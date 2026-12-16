@@ -478,6 +478,95 @@ class AnnouncementsRoutesTests(unittest.TestCase):
         self.assertIn('data-unread="1"', wb_re_unread.text)
         self.assertIn('id="dashboard-ann-dot" aria-hidden="true"', wb_re_unread.text)
 
+    def test_librarian_announcement_feed_paginates_and_confirms_only_displayed_versions(self) -> None:
+        for index in range(100):
+            self.store.create_announcement(
+                title=f"置顶公告 {index + 1}",
+                content="分页回归",
+                is_pinned=True,
+                author_username="admin",
+            )
+        omitted = self.store.create_announcement(
+            title="未展示的普通公告",
+            content="应继续未读",
+            author_username="admin",
+        )
+
+        first_resp = self.client.request(
+            "GET", "/dashboard/announcements/feed", headers=self.lib_headers,
+        )
+        self.assertEqual(first_resp.status_code, 200)
+        first = json.loads(first_resp.text)
+        self.assertEqual(len(first["items"]), 100)
+        self.assertTrue(all(item["is_pinned"] for item in first["items"]))
+        self.assertEqual({item["publish_seq"] for item in first["items"]}, set(range(1, 101)))
+        self.assertEqual(first["unread_count"], 101)
+        self.assertEqual(first["snapshot_seq"], 101)
+        self.assertIsNotNone(first["next_cursor"])
+
+        concurrent = self.store.create_announcement(
+            title="弹窗期间的新公告",
+            content="不能被旧页回执确认",
+            author_username="admin",
+        )
+        first_receipt = self._post_form(
+            "/dashboard/announcements/read",
+            {"publish_seqs": ",".join(str(item["publish_seq"]) for item in first["items"])},
+            auth_headers=self.lib_headers,
+        )
+        self.assertEqual(first_receipt.status_code, 200)
+        self.assertEqual(json.loads(first_receipt.text)["unread_count"], 2)
+
+        second_resp = self.client.request(
+            "GET",
+            "/dashboard/announcements/feed?" + urlencode({"cursor": first["next_cursor"]}),
+            headers=self.lib_headers,
+        )
+        self.assertEqual(second_resp.status_code, 200)
+        second = json.loads(second_resp.text)
+        self.assertEqual([item["announcement_id"] for item in second["items"]], [omitted["announcement_id"]])
+        self.assertEqual(second["snapshot_seq"], 101)
+        self.assertEqual(second["unread_count"], 2)
+
+        second_receipt = self._post_form(
+            "/dashboard/announcements/read",
+            {"publish_seqs": str(second["items"][0]["publish_seq"])},
+            auth_headers=self.lib_headers,
+        )
+        self.assertEqual(second_receipt.status_code, 200)
+        self.assertEqual(json.loads(second_receipt.text)["unread_count"], 1)
+        self.assertEqual(self.store.get_announcement_unread_status("lib_alice")["last_read_seq"], 101)
+
+        refreshed = json.loads(
+            self.client.request(
+                "GET", "/dashboard/announcements/feed", headers=self.lib_headers,
+            ).text
+        )
+        newest_page = json.loads(
+            self.client.request(
+                "GET",
+                "/dashboard/announcements/feed?" + urlencode({"cursor": refreshed["next_cursor"]}),
+                headers=self.lib_headers,
+            ).text
+        )
+        self.assertEqual(
+            [item["publish_seq"] for item in newest_page["items"]],
+            [concurrent["publish_seq"], omitted["publish_seq"]],
+        )
+        self._post_form(
+            "/dashboard/announcements/read",
+            {"publish_seqs": ",".join(str(item["publish_seq"]) for item in newest_page["items"])},
+            auth_headers=self.lib_headers,
+        )
+        self.assertEqual(self.store.get_announcement_unread_status("lib_alice")["unread_count"], 0)
+
+        self.assertEqual(
+            self.client.request(
+                "GET", "/dashboard/announcements/feed?cursor=invalid", headers=self.lib_headers,
+            ).status_code,
+            400,
+        )
+
     def test_csrf_enforcement_on_admin_announcement_writes(self) -> None:
         missing_origin = self._post_form(
             "/dashboard/admin/announcements/create",

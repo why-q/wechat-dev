@@ -627,7 +627,7 @@ function runScenario(cfg) {
   return (async () => {
     await flush();
     if (cfg.run) {
-      await cfg.run({ btn, dot, pop, popOpen, popClose, popTitle, popSub, body, storage, winListeners, flush });
+      await cfg.run({ btn, dot, pop, popOpen, popClose, popTitle, popSub, body, storage, winListeners, fetchCalls, flush });
       await flush();
     }
     const dlg = body.querySelector('#dashboard-ann-dialog');
@@ -679,6 +679,7 @@ function runScenario(cfg) {
     items: [
       {
         announcement_id: 10,
+        publish_seq: 8,
         title: xss,
         content: '正文含 XSS：' + xss,
         is_pinned: true,
@@ -692,6 +693,7 @@ function runScenario(cfg) {
       },
       {
         announcement_id: 11,
+        publish_seq: 7,
         title: '寒假开馆时间安排',
         content: '每日 08:30–17:30 开放。',
         is_pinned: false,
@@ -722,7 +724,7 @@ function runScenario(cfg) {
     storage: seenTodayStorage(),
     fetchHandlers: [
       { ok: true, status: 200, json: sampleFeed },
-      { ok: true, status: 200, json: { ok: true } },
+      { ok: true, status: 200, json: { ok: true, last_read_seq: 9, unread_count: 0, latest_seq: 9, total: 2 } },
     ],
     run: async ({ btn, pop, popTitle, popSub, body, flush }) => {
       initialPopState = { hidden: pop.hidden, title: popTitle.textContent, sub: popSub.textContent };
@@ -771,7 +773,7 @@ function runScenario(cfg) {
     url: 'https://dashboard.example/dashboard/librarian?view=cases&announcements=open#announcement-11',
     fetchHandlers: [
       { ok: true, status: 200, json: sampleFeed },
-      { ok: true, status: 200, json: { ok: true } },
+      { ok: true, status: 200, json: { ok: true, last_read_seq: 9, unread_count: 0, latest_seq: 9, total: 2 } },
     ],
   });
 
@@ -865,6 +867,49 @@ function runScenario(cfg) {
     },
   });
 
+  const pinnedPage = [];
+  for (let seq = 100; seq >= 1; seq--) {
+    pinnedPage.push({
+      announcement_id: seq,
+      publish_seq: seq,
+      title: '置顶公告 ' + seq,
+      content: '分页正文',
+      is_pinned: true,
+      is_unread: true,
+    });
+  }
+  let paginationState = null;
+  const paginated = await runScenario({
+    unread: 102,
+    total: 102,
+    latestSeq: 102,
+    storage: seenTodayStorage(),
+    fetchHandlers: [
+      { ok: true, status: 200, json: { total: 102, unread_count: 102, latest_seq: 102, snapshot_seq: 101, next_cursor: '0:101:next:0:0:1:1', items: pinnedPage } },
+      { ok: true, status: 200, json: { ok: true, last_read_seq: 100, unread_count: 2, latest_seq: 102, total: 102 } },
+      { ok: true, status: 200, json: { total: 102, unread_count: 2, latest_seq: 102, snapshot_seq: 101, previous_cursor: '0:101:prev:0:0:1:1', items: [{ announcement_id: 101, publish_seq: 101, title: '较旧普通公告', content: '正文', is_pinned: false, is_unread: true }] } },
+      { ok: true, status: 200, json: { ok: true, last_read_seq: 101, unread_count: 1, latest_seq: 102, total: 102 } },
+      { ok: true, status: 200, json: { total: 102, unread_count: 1, latest_seq: 102, snapshot_seq: 102, next_cursor: '0:102:next:0:0:1:1', items: pinnedPage.map((item) => Object.assign({}, item, { is_unread: false })) } },
+      { ok: true, status: 200, json: { ok: true, last_read_seq: 101, unread_count: 1, latest_seq: 102, total: 102 } },
+    ],
+    run: async ({ btn, body, fetchCalls, flush }) => {
+      btn.click();
+      await flush();
+      const dlg = body.querySelector('#dashboard-ann-dialog');
+      const nav = dlg.querySelector('.ann-modal-pagination');
+      nav.children[1].click();
+      await flush();
+      paginationState = {
+        olderUrl: fetchCalls[2].url,
+        pageIds: dlg.querySelectorAll('.ann-modal-item').map((item) => item.getAttribute('data-ann-id')),
+        refreshVisible: !nav.children[0].hidden,
+        refreshLabel: nav.children[0].textContent,
+      };
+      nav.children[0].click();
+      await flush();
+    },
+  });
+
   console.log(JSON.stringify({
     todayStr,
     absent,
@@ -883,6 +928,8 @@ function runScenario(cfg) {
     afterLowerSeq,
     errorAndEmpty,
     errSnapshot,
+    paginationState,
+    paginated,
   }));
 })();
 """
@@ -958,7 +1005,7 @@ function runScenario(cfg) {
         self.assertEqual(cf["fetchCalls"][0]["method"], "GET")
         self.assertEqual(cf["fetchCalls"][1]["url"], "/dashboard/announcements/read")
         self.assertEqual(cf["fetchCalls"][1]["method"], "POST")
-        self.assertEqual(cf["fetchCalls"][1]["opts"]["body"], "up_to_seq=9")
+        self.assertEqual(cf["fetchCalls"][1]["opts"]["body"], "publish_seqs=8%2C7")
         self.assertEqual(
             cf["fetchCalls"][1]["opts"]["headers"]["Content-Type"],
             "application/x-www-form-urlencoded;charset=UTF-8",
@@ -1021,6 +1068,13 @@ function runScenario(cfg) {
         self.assertEqual(ee["states"], ["管理员暂未发布公告。"])
         self.assertEqual(ee["dialogMeta"], "共 0 条 · 按日期排序")
         self.assertEqual(len(ee["fetchCalls"]), 2)
+        pagination = out["paginated"]
+        self.assertEqual([item["id"] for item in pagination["items"]], [str(seq) for seq in range(100, 0, -1)])
+        self.assertIn("/dashboard/announcements/feed?cursor=", out["paginationState"]["olderUrl"])
+        self.assertEqual(out["paginationState"]["pageIds"], ["101"])
+        self.assertTrue(out["paginationState"]["refreshVisible"])
+        self.assertEqual(out["paginationState"]["refreshLabel"], "查看新公告")
+        self.assertEqual(len(pagination["fetchCalls"]), 5)
 
     def test_modal_script_self_polls_without_notif_bar_and_defers_popover_while_open(self) -> None:
         node_bin = shutil.which("node")

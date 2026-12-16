@@ -847,6 +847,15 @@ CREATE TABLE IF NOT EXISTS announcement_reads (
     read_at_utc TEXT NOT NULL
 );
 
+-- Versions seen ahead of a reader's contiguous read cursor.
+CREATE TABLE IF NOT EXISTS announcement_version_reads (
+    username TEXT NOT NULL,
+    publish_seq INTEGER NOT NULL REFERENCES announcements(publish_seq) ON DELETE CASCADE,
+    PRIMARY KEY (username, publish_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_announcement_version_reads_seq
+    ON announcement_version_reads(publish_seq);
+
 CREATE TABLE IF NOT EXISTS staff_feedback_items (
     feedback_id INTEGER PRIMARY KEY AUTOINCREMENT,
     category TEXT NOT NULL DEFAULT 'other',
