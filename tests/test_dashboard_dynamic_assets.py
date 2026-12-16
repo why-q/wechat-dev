@@ -3,13 +3,17 @@ ZIP import/export, TemplateCatalog sync, and history backup/restore asset integr
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import fcntl
 import hashlib
 import io
 import json
+import os
 import re
 import stat
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +21,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 import zipfile
 
+import httpx
 from fastapi import FastAPI
 
 from relay_receiver import RelayEventStore
@@ -1399,6 +1404,96 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
             "GET", "/dashboard/admin/rag", query="result=upload-conflict", headers=self.admin_auth,
         )
         self.assertIn("多个文件指向同一资产，未写入任何文件", notice.text)
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(self.rebuild_calls, [])
+
+    def test_corpus_import_waits_for_move_and_rejects_the_entire_batch(self) -> None:
+        source = self.dynamic_corpus_dir / "0. Guide.md"
+        target = self.dynamic_corpus_dir / "9. Guide.md"
+        other = self.dynamic_corpus_dir / "0. New guide.md"
+        original = b'---\ntitle: "Guide"\n---\n\nOriginal guide.\n'
+        source.write_bytes(original)
+        body, content_type = _multipart_body({"target_layer": "auto"}, [
+            ("files", other.name, original),
+            ("files", target.name, original.replace(b"Original", b"Imported")),
+            ("files", "article.md", b"# Unclassified article\n\nArticle body.\n"),
+        ])
+        linked = threading.Event()
+        resume_move = threading.Event()
+        original_link = os.link
+        original_flock = fcntl.flock
+
+        def pause_after_link(src, dst, *args, **kwargs):
+            original_link(src, dst, *args, **kwargs)
+            if src == source and dst == target:
+                linked.set()
+                if not resume_move.wait(5):
+                    raise TimeoutError("move did not resume")
+
+        async def overlap_requests():
+            loop = asyncio.get_running_loop()
+            waiting_for_lock = asyncio.Event()
+
+            def observe_lock(fd, operation):
+                if linked.is_set() and operation == fcntl.LOCK_EX:
+                    loop.call_soon_threadsafe(waiting_for_lock.set)
+                return original_flock(fd, operation)
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self.app), base_url=_PUBLIC_ORIGIN,
+            ) as client:
+                with patch.object(os, "link", pause_after_link), patch.object(fcntl, "flock", observe_lock):
+                    move = asyncio.create_task(asyncio.to_thread(
+                        self.manager.move_corpus_files, [source.name], target="background", actor="test",
+                    ))
+                    lock_attempt = asyncio.create_task(waiting_for_lock.wait())
+                    try:
+                        self.assertTrue(await asyncio.to_thread(linked.wait, 5))
+                        upload = asyncio.create_task(client.post(
+                            "/dashboard/admin/rag/upload", content=body,
+                            headers={**self.admin_post_headers, "content-type": content_type},
+                        ))
+                        done, _ = await asyncio.wait(
+                            (upload, lock_attempt), timeout=5, return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        self.assertTrue(done, "upload neither finished nor reached the corpus lock")
+                        waited = lock_attempt in done and not upload.done()
+                    finally:
+                        resume_move.set()
+                        lock_attempt.cancel()
+                    return await move, await upload, waited
+
+        move, response, waited = asyncio.run(overlap_requests())
+        self.assertEqual(move.moved_files, ((source.name, target.name),))
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_bytes(), original)
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("result=upload-conflict", response.headers["location"])
+        self.assertTrue(waited, "upload must wait without blocking the request loop")
+        self.assertFalse(other.exists())
+        self.assertEqual(list(self.staged_dir.glob("*.md")), [])
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(len(self.rebuild_calls), 1)
+
+    def test_corpus_import_rejects_dangling_link_with_no_partial_writes(self) -> None:
+        occupied = self.dynamic_corpus_dir / "0. Occupied.md"
+        missing = self.root / "missing.md"
+        occupied.symlink_to(missing)
+        new = self.dynamic_corpus_dir / "0. New guide.md"
+        markdown = b'---\ntitle: "Guide"\n---\n\nNew guide.\n'
+        body, content_type = _multipart_body({"target_layer": "tier2"}, [
+            ("files", new.name, markdown),
+            ("files", occupied.name, markdown),
+        ])
+        response = self.client.https_request(
+            "POST", "/dashboard/admin/rag/upload", body=body,
+            headers={**self.admin_post_headers, "content-type": content_type},
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("result=upload-conflict", response.headers["location"])
+        self.assertEqual(occupied.readlink(), missing)
+        self.assertFalse(missing.exists())
+        self.assertFalse(new.exists())
         self.manager.wait_for_idle(timeout=5.0)
         self.assertEqual(self.rebuild_calls, [])
 

@@ -24,6 +24,7 @@ import os
 from pathlib import Path, PurePosixPath
 import quopri
 import re
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -43,13 +44,19 @@ from fastapi.responses import (
 )
 
 from .articles import ArticleArchiveError
+from .asset_restore import (
+    finish_asset_restore,
+    is_backup_asset_file as _is_backup_asset_file,
+    mark_asset_restore_rollback,
+    restore_backup_asset_targets as _restore_backup_asset_targets,
+    snapshot_backup_asset_targets,
+    stage_asset_restore,
+    write_validated_backup_assets as _write_validated_backup_assets,
+)
 from .assets_migration import (
     ASSET_CATEGORIES,
     EVAL_CASES_FILENAME,
     SEED_STATE_FILENAME,
-    ensure_external_seed_state,
-    is_category_seeded,
-    mark_category_seeded,
     resolve_active_corpus_dirs,
     resolve_active_eval_cases_path,
     resolve_active_presets_dirs,
@@ -240,6 +247,7 @@ from .media import (
     StaffFeedbackMediaStore,
     detect_image_mime,
     detect_video_mime,
+    finish_pending_uploads,
     is_safe_staff_feedback_storage_name,
     is_safe_storage_name,
     sanitize_attachment_display_name,
@@ -4109,18 +4117,6 @@ def _extract_backup_upload(
     return sqlite_dest, None, {}
 
 
-def _is_backup_asset_file(cat: str, filename: str) -> bool:
-    if cat == "eval":
-        return filename == EVAL_CASES_FILENAME
-    if not filename.lower().endswith(".md"):
-        return False
-    if cat == "corpus":
-        return filename.startswith("0.") or filename.startswith("9.")
-    if cat == "presets":
-        return filename.startswith("1.")
-    return True
-
-
 def _validate_backup_assets(
     extracted_assets: Mapping[str, bytes],
 ) -> tuple[dict[str, dict[str, str]], str | None]:
@@ -4194,155 +4190,6 @@ def _validate_backup_assets(
         by_category.setdefault(cat, {})[leaf] = normalized_text
 
     return by_category, seed_state_text
-
-
-def _snapshot_backup_asset_targets(
-    categories: Iterable[str],
-    target_dirs: Mapping[str, Path | None],
-    eff_root: Path | None,
-) -> tuple[dict[str, tuple[Path, bool, dict[str, bytes]]], Path | None, bool, bytes | None]:
-    """Capture existing runtime Markdown files and `.seed-state.json` for rollback."""
-    dir_snapshots: dict[str, tuple[Path, bool, dict[str, bytes]]] = {}
-    for cat in categories:
-        dst_dir = target_dirs.get(cat)
-        if dst_dir is None:
-            continue
-        existed = dst_dir.exists()
-        prev_files: dict[str, bytes] = {}
-        if dst_dir.is_dir():
-            for existing in sorted(dst_dir.iterdir()):
-                if existing.is_symlink() or not existing.is_file():
-                    continue
-                if existing.name != SEED_STATE_FILENAME and not _is_backup_asset_file(cat, existing.name):
-                    continue
-                prev_files[existing.name] = existing.read_bytes()
-        dir_snapshots[cat] = (dst_dir, existed, prev_files)
-
-    seed_path: Path | None = None
-    seed_existed = False
-    seed_bytes: bytes | None = None
-    if eff_root is not None:
-        seed_path = eff_root / SEED_STATE_FILENAME
-        if not seed_path.is_symlink() and seed_path.is_file():
-            seed_existed = True
-            seed_bytes = seed_path.read_bytes()
-    return dir_snapshots, seed_path, seed_existed, seed_bytes
-
-
-def _restore_backup_asset_targets(
-    snapshot: tuple[dict[str, tuple[Path, bool, dict[str, bytes]]], Path | None, bool, bytes | None],
-) -> None:
-    """Restore runtime Markdown files and `.seed-state.json` captured before backup write."""
-    dir_snapshots, seed_path, seed_existed, seed_bytes = snapshot
-    for cat, (dst_dir, existed, prev_files) in dir_snapshots.items():
-        if dst_dir.is_dir():
-            for existing in sorted(dst_dir.iterdir()):
-                if existing.is_symlink() or not existing.is_file():
-                    continue
-                if existing.name != SEED_STATE_FILENAME and not _is_backup_asset_file(cat, existing.name):
-                    continue
-                if existing.name not in prev_files:
-                    existing.unlink(missing_ok=True)
-        for leaf, raw_bytes in prev_files.items():
-            target = dst_dir / leaf
-            try:
-                atomic_write_text(target, raw_bytes.decode("utf-8"), mode=0o600, dir_mode=0o700)
-            except UnicodeDecodeError:
-                target.write_bytes(raw_bytes)
-                os.chmod(target, 0o600)
-        if not existed and dst_dir.is_dir():
-            try:
-                dst_dir.rmdir()
-            except OSError:
-                pass
-    if seed_path is not None and not seed_path.is_symlink():
-        if seed_existed and seed_bytes is not None:
-            try:
-                atomic_write_text(seed_path, seed_bytes.decode("utf-8"), mode=0o600, dir_mode=0o700)
-            except UnicodeDecodeError:
-                seed_path.write_bytes(seed_bytes)
-                os.chmod(seed_path, 0o600)
-        elif not seed_existed:
-            seed_path.unlink(missing_ok=True)
-
-
-def _write_validated_backup_assets(
-    by_category: Mapping[str, Mapping[str, str]],
-    seed_state_text: str | None,
-    *,
-    dynamic_corpus_dir: Path,
-    dynamic_presets_dir: Path | None,
-    templates_dir: Path,
-    filters_dir: Path,
-    prompts_dir: Path | None = None,
-    policies_dir: Path | None = None,
-    eval_dir: Path | None = None,
-    runtime_root: Path | None,
-) -> tuple[int, set[str], bool]:
-    """Atomically write previously validated backup assets to runtime directories."""
-    if not by_category and seed_state_text is None:
-        return 0, set(), False
-
-    target_dirs: dict[str, Path | None] = {
-        "corpus": dynamic_corpus_dir,
-        "presets": dynamic_presets_dir,
-        "templates": templates_dir,
-        "filters": filters_dir,
-        "prompts": prompts_dir,
-        "policies": policies_dir,
-        "eval": eval_dir,
-    }
-    restored_count = 0
-    restored_categories: set[str] = set()
-
-    for cat, files_map in by_category.items():
-        dst_dir = target_dirs.get(cat)
-        if dst_dir is None:
-            continue
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(dst_dir, 0o700)
-        except OSError:
-            pass
-        keep_names = set(files_map.keys())
-        for existing in sorted(dst_dir.iterdir()):
-            if existing.is_symlink() or not existing.is_file():
-                continue
-            if not _is_backup_asset_file(cat, existing.name):
-                continue
-            if existing.name not in keep_names:
-                existing.unlink(missing_ok=True)
-        for leaf, content in sorted(files_map.items()):
-            atomic_write_text(dst_dir / leaf, content, mode=0o600, dir_mode=0o700)
-            restored_count += 1
-        restored_categories.add(cat)
-
-    eff_root = runtime_root or resolve_runtime_root(
-        dynamic_corpus_dir=dynamic_corpus_dir,
-        dynamic_presets_dir=dynamic_presets_dir,
-        templates_dir=templates_dir,
-        filters_dir=filters_dir,
-        eval_dir=eval_dir,
-    )
-    if eff_root is not None:
-        if seed_state_text is not None:
-            seed_path = eff_root / SEED_STATE_FILENAME
-            if not seed_path.is_symlink():
-                atomic_write_text(seed_path, seed_state_text, mode=0o600, dir_mode=0o700)
-                restored_count += 1
-        for cat in sorted(restored_categories):
-            if not is_category_seeded(eff_root, cat):
-                mark_category_seeded(
-                    eff_root,
-                    cat,
-                    details={"restored_from_backup": True, "file_count": len(by_category.get(cat, {}))},
-                )
-            dst_dir = target_dirs[cat]
-            assert dst_dir is not None
-            ensure_external_seed_state(eff_root, dst_dir, cat)
-
-    # Restoring only background files or an empty corpus also removes indexed documents.
-    return restored_count, restored_categories, "corpus" in restored_categories
 
 
 _ADMIN_RESULT_NOTICES = {
@@ -7641,6 +7488,7 @@ def create_dashboard_router(
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
 
+        expected_department = None if principal.is_admin else (principal.department or "")
         async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted_epoch:
             if admitted_epoch is None:
                 return _redirect_librarian("not-found", **redir_kw)
@@ -7651,6 +7499,10 @@ def create_dashboard_router(
                 return _redirect_librarian("shadow-already-sent", **redir_kw)
             if fresh["status"] != "shadow":
                 return _redirect_librarian("not-found", **redir_kw)
+            case_id = fresh["staff_case_id"]
+            if fresh["trigger_kind"] == "campus_clarify" and expected_department is not None:
+                if case_id is None or not store.can_access_case(case_id, expected_department):
+                    return _plain_error(403, "permission denied")
 
             content = str(fresh["content"] or "").strip()
             if not content:
@@ -7669,9 +7521,12 @@ def create_dashboard_router(
                 operator_username=principal.username,
                 seq=event_seq,
                 batch_id=fresh["batch_id"],
-                case_id=fresh["staff_case_id"],
+                case_id=case_id,
+                expected_department=expected_department,
             )
             if not delivery.get("ok"):
+                if delivery.get("status") == "permission_denied":
+                    return _plain_error(403, "permission denied")
                 code = "send-unknown" if delivery.get("status") == "unknown" else "send-failed"
                 return _redirect_librarian(code, **redir_kw)
             store.clear_inbox_event_ignored(event_seq)
@@ -8251,11 +8106,23 @@ def create_dashboard_router(
                             raise ValueError("invalid_backup_assets")
                         validated_assets[0][cat] = {}
 
-                restore_relay = getattr(relay_store, "restore_bytes", None)
-                snapshot_relay = getattr(relay_store, "snapshot_bytes", None)
                 reload_config = getattr(pipeline, "_reload_restored_configuration", None)
                 media_store = store.media_store
                 media_stats: dict[str, int] = {}
+                target_dirs: dict[str, Path | None] = {}
+                if validated_assets is not None:
+                    _, corpus_dir, presets_dir, _, _, _ = _rag_paths_from_request(request, store)
+                    templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
+                    prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
+                    target_dirs = {
+                        "corpus": corpus_dir,
+                        "presets": presets_dir,
+                        "templates": templates_dir,
+                        "filters": filters_dir,
+                        "prompts": prompts_dir,
+                        "policies": policies_dir,
+                        "eval": _eval_dir_from_request(request, store),
+                    }
 
                 def _reload_responder_cats(
                     responder_obj: Any, cats: set[str], *, ignore_errors: bool = False
@@ -8277,72 +8144,10 @@ def create_dashboard_router(
                                 if not ignore_errors:
                                     raise
 
-                def _restore_assets() -> int:
-                    if validated_assets is None:
-                        return 0
-                    by_category, seed_state_text = validated_assets
-                    _, dynamic_corpus_dir, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(
-                        request, store
-                    )
-                    templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
-                    prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
-                    eval_dir = _eval_dir_from_request(request, store)
-                    runtime_root = resolve_runtime_root(
-                        dynamic_corpus_dir=dynamic_corpus_dir,
-                        dynamic_presets_dir=dynamic_presets_dir,
-                        templates_dir=templates_dir,
-                        filters_dir=filters_dir,
-                        eval_dir=eval_dir,
-                        db_path=store.db_path,
-                    )
-                    target_dirs: dict[str, Path | None] = {
-                        "corpus": dynamic_corpus_dir,
-                        "presets": dynamic_presets_dir,
-                        "templates": templates_dir,
-                        "filters": filters_dir,
-                        "prompts": prompts_dir,
-                        "policies": policies_dir,
-                        "eval": eval_dir,
-                    }
-                    eff_root = runtime_root or resolve_runtime_root(
-                        dynamic_corpus_dir=dynamic_corpus_dir,
-                        dynamic_presets_dir=dynamic_presets_dir,
-                        templates_dir=templates_dir,
-                        filters_dir=filters_dir,
-                        eval_dir=eval_dir,
-                    )
-                    responder = _responder_from_request(request)
-
-                    # Keep the case bank locked through reload and rollback.
-                    with eval_case_bank_lock(eval_dir):
-                        asset_snapshot = _snapshot_backup_asset_targets(
-                            by_category.keys(), target_dirs, eff_root
-                        )
-                        try:
-                            count, restored_cats, has_tier2 = _write_validated_backup_assets(
-                                by_category,
-                                seed_state_text,
-                                dynamic_corpus_dir=dynamic_corpus_dir,
-                                dynamic_presets_dir=dynamic_presets_dir,
-                                templates_dir=templates_dir,
-                                filters_dir=filters_dir,
-                                prompts_dir=prompts_dir,
-                                policies_dir=policies_dir,
-                                eval_dir=eval_dir,
-                                runtime_root=runtime_root,
-                            )
-                            _reload_responder_cats(responder, restored_cats)
-                            if has_tier2:
-                                manager = _rag_promotion_manager_from_request(request, store)
-                                manager.trigger_index_rebuild(reason=f"history_restore:{principal.username}")
-                        except Exception:
-                            _restore_backup_asset_targets(asset_snapshot)
-                            _reload_responder_cats(responder, set(by_category), ignore_errors=True)
-                            raise
-                        return count
-
                 def _restore_history() -> tuple[dict[str, int], int, int]:
-                    with _relay_history_guard(relay_store):
+                    eval_dir = target_dirs.get("eval")
+                    eval_guard = eval_case_bank_lock(eval_dir) if eval_dir is not None else nullcontext()
+                    with _relay_history_guard(relay_store), eval_guard:
                         prev_sqlite_path = tmp_root / "pre-restore.sqlite"
                         store.export_sqlite_backup(prev_sqlite_path)
                         prev_media_dir = tmp_root / "pre-media"
@@ -8353,62 +8158,93 @@ def create_dashboard_router(
                                 if raw is not None:
                                     (prev_media_dir / name).write_bytes(raw)
 
-                        restore_log = relay_bytes is not None and callable(restore_relay)
+                        restore_log = relay_bytes is not None and callable(getattr(relay_store, "restore_bytes", None))
                         restore_epoch = store.maintenance_epoch + 1
                         stage_restore = getattr(relay_store, "stage_history_restore", None)
                         publish_restore = getattr(relay_store, "publish_history_restore", None)
                         mark_rollback = getattr(relay_store, "mark_history_restore_rollback", None)
                         resolve_restore = getattr(relay_store, "restore_history_restore", None)
                         finish_restore = getattr(relay_store, "finish_history_restore", None)
-                        staged_restore = restore_log
                         if restore_log and not all(callable(method) for method in (
                             stage_restore, publish_restore, mark_rollback, resolve_restore, finish_restore,
                         )):
                             raise RuntimeError("relay_history_restore_not_recoverable")
-                        if staged_restore:
-                            stage_restore(restore_epoch, relay_bytes)
 
-                        relay_started = False
-                        sqlite_restored = False
-                        try:
-                            restored = store.restore_from_sqlite(
-                                sqlite_path, include_config=include_config, media_files=media_files,
-                                sync_media=True, media_stats=media_stats,
+                        asset_stage = None
+                        asset_snapshot = None
+                        asset_write_started = assets_committed = assets_undone = False
+                        if validated_assets is not None:
+                            by_category, seed_state_text = validated_assets
+                            asset_snapshot = snapshot_backup_asset_targets(by_category, target_dirs, store.db_path.parent)
+                            asset_stage = stage_asset_restore(
+                                store.db_path, restore_epoch, by_category, seed_state_text, target_dirs, asset_snapshot,
                             )
-                            sqlite_restored = True
-                            if include_config and callable(reload_config):
-                                reload_config()
-                            restored_log = 0
+                        try:
                             if restore_log:
-                                relay_started = True
-                                if staged_restore:
-                                    restored_log = int(publish_restore(restore_epoch) or 0)
-                                else:
-                                    restored_log = int(restore_relay(relay_bytes) or 0)
-                            assets_restored = _restore_assets()
-                            if staged_restore:
-                                finish_restore(restore_epoch)
-                            return restored, restored_log, assets_restored
-                        except Exception:
+                                stage_restore(restore_epoch, relay_bytes)
                             try:
-                                if staged_restore:
-                                    committed_restore = sqlite_restored or store.maintenance_epoch >= restore_epoch
-                                    rollback_epoch = restore_epoch + 1 if committed_restore else restore_epoch
-                                    mark_rollback(restore_epoch, rollback_epoch)
-                            finally:
-                                try:
-                                    store.restore_from_sqlite(
-                                        prev_sqlite_path,
-                                        include_config=include_config,
-                                        media_files={p.name: p.read_bytes() for p in prev_media_dir.glob("*")},
-                                        sync_media=True,
+                                restored = store.restore_from_sqlite(
+                                    sqlite_path, include_config=include_config, media_files=media_files,
+                                    sync_media=True, media_stats=media_stats,
+                                )
+                                if include_config and callable(reload_config):
+                                    reload_config()
+                                restored_log = int(publish_restore(restore_epoch) or 0) if restore_log else 0
+                                assets_restored = 0
+                                if asset_stage is not None:
+                                    responder = _responder_from_request(request)
+                                    asset_write_started = True
+                                    assets_restored, restored_cats, has_tier2 = _write_validated_backup_assets(
+                                        by_category, seed_state_text, target_dirs=target_dirs,
+                                        runtime_root=store.db_path.parent,
                                     )
+                                    _reload_responder_cats(responder, restored_cats)
+                                    if has_tier2:
+                                        manager = _rag_promotion_manager_from_request(request, store)
+                                        manager.trigger_index_rebuild(reason=f"history_restore:{principal.username}")
+                                if restore_log:
+                                    finish_restore(restore_epoch)
+                                assets_committed = True
+                                return restored, restored_log, assets_restored
+                            except Exception:
+                                committed_epoch = store.maintenance_epoch
+                                if asset_stage is not None and committed_epoch < restore_epoch:
+                                    # SQLite rolled back itself. Reimporting old data would commit the staged epoch.
+                                    if restore_log:
+                                        resolve_restore(committed_epoch)
+                                    raise
+                                if asset_write_started:
+                                    asset_stage = mark_asset_restore_rollback(asset_stage)
+                                try:
+                                    if asset_write_started:
+                                        _restore_backup_asset_targets(asset_snapshot)
+                                        _reload_responder_cats(responder, set(by_category), ignore_errors=True)
+                                    assets_undone = True
                                 finally:
-                                    if staged_restore:
-                                        resolve_restore(store.maintenance_epoch)
-                                    if include_config and callable(reload_config):
-                                        reload_config()
-                            raise
+                                    try:
+                                        if restore_log:
+                                            rollback_epoch = restore_epoch + (committed_epoch >= restore_epoch)
+                                            mark_rollback(restore_epoch, rollback_epoch)
+                                    finally:
+                                        try:
+                                            store.restore_from_sqlite(
+                                                prev_sqlite_path,
+                                                include_config=include_config,
+                                                media_files={p.name: p.read_bytes() for p in prev_media_dir.glob("*")},
+                                                sync_media=True,
+                                            )
+                                        finally:
+                                            if restore_log:
+                                                resolve_restore(store.maintenance_epoch)
+                                            if include_config and callable(reload_config):
+                                                reload_config()
+                                raise
+                        finally:
+                            if asset_stage is not None and (
+                                assets_committed or store.maintenance_epoch < restore_epoch
+                                or (assets_undone and store.maintenance_epoch > restore_epoch)
+                            ):
+                                finish_asset_restore(asset_stage)
 
                 run_maintenance = getattr(pipeline, "_run_history_maintenance", asyncio.to_thread)
                 if validated_assets is not None:
@@ -8809,6 +8645,7 @@ def create_dashboard_router(
 
         skipped_count = len(unpack_errors)
         prepared_uploads: list[tuple[str, str, Path | None]] = []
+        prepared_corpus_uploads: list[tuple[str, str, str]] = []
         seen_paths: set[Path] = set()
         seen_preset_ids: set[str] = set()
         staged_fallback_uploads: list[tuple[str, bytes]] = []
@@ -8853,13 +8690,10 @@ def create_dashboard_router(
                 else:
                     clean_title = re.sub(r'[/\\:*?"<>|\x00-\x1f\x7f]+', " ", val_c.title).strip(" .")[:60]
                     target_name = f"{prefix} {clean_title or 'doc'}.md"
-                try:
-                    root = dynamic_corpus_dir.resolve()
-                    candidate = root / target_name
-                    if not candidate.is_symlink() and candidate.resolve().parent == root:
-                        target_path = candidate
-                except OSError:
-                    pass
+                root = dynamic_corpus_dir.resolve()
+                candidate = root / target_name
+                if candidate.parent == root:
+                    target_path = candidate
                 decoded = val_c.normalized_markdown
             elif eff_layer == "presets":
                 if dynamic_presets_dir is None:
@@ -8906,10 +8740,57 @@ def create_dashboard_router(
             if target_path in seen_paths:
                 return _redirect_rag("upload-conflict", tab=dest_tab)
             seen_paths.add(target_path)
-            prepared_uploads.append((eff_layer, decoded, target_path))
+            if eff_layer in {"tier2", "background"}:
+                prepared_corpus_uploads.append((eff_layer, target_path.name, decoded))
+            else:
+                prepared_uploads.append((eff_layer, decoded, target_path))
 
         saved_count = 0
-        if staged_fallback_uploads:
+        touched_tier2 = False
+        touched_presets = False
+        touched_templates = False
+        touched_filters = False
+        touched_prompts = False
+        touched_policies = False
+        staged_res: dict[str, Any] | None = None
+        if prepared_corpus_uploads:
+            corpus_manager = _rag_promotion_manager_from_request(request, store)
+
+            def save_staged_fallbacks() -> bool:
+                nonlocal staged_res
+                if not staged_fallback_uploads:
+                    return True
+                staged_res = save_uploaded_markdown_files(
+                    staged_dir,
+                    staged_fallback_uploads,
+                    clean_obsidian=clean_obsidian,
+                    policy_catalog=live_policy_catalog,
+                    reject_duplicate_targets=True,
+                )
+                return not bool(staged_res.get("conflict"))
+
+            try:
+                corpus_paths = await asyncio.to_thread(
+                    corpus_manager.import_corpus_documents,
+                    [(filename, content) for _, filename, content in prepared_corpus_uploads],
+                    before_create=save_staged_fallbacks,
+                )
+            except ArticleArchiveError:
+                return _redirect_rag("manifest-corrupt", tab=dest_tab)
+            except FileExistsError:
+                return _redirect_rag("upload-conflict", tab=dest_tab)
+            except OSError:
+                skipped_count += len(prepared_corpus_uploads)
+            else:
+                if corpus_paths is None:
+                    return _redirect_rag("upload-conflict", tab=dest_tab)
+                saved_count += len(corpus_paths)
+                touched_tier2 = any(layer == "tier2" for layer, _, _ in prepared_corpus_uploads)
+            if staged_res is not None:
+                saved_count += int(staged_res.get("saved", 0))
+                skipped_count += int(staged_res.get("skipped", 0))
+
+        if staged_fallback_uploads and not prepared_corpus_uploads:
             try:
                 staged_res = await asyncio.to_thread(
                     save_uploaded_markdown_files,
@@ -8926,34 +8807,8 @@ def create_dashboard_router(
             saved_count += int(staged_res.get("saved", 0))
             skipped_count += int(staged_res.get("skipped", 0))
 
-        touched_tier2 = False
-        touched_presets = False
-        touched_templates = False
-        touched_filters = False
-        touched_prompts = False
-        touched_policies = False
-
         for eff_layer, decoded, target_path in prepared_uploads:
-            if eff_layer in {"tier2", "background"}:
-                assert target_path is not None
-                try:
-                    if target_path.is_symlink():
-                        skipped_count += 1
-                        continue
-                    await asyncio.to_thread(
-                        atomic_write_text,
-                        target_path,
-                        decoded,
-                        mode=0o600,
-                        dir_mode=0o700,
-                    )
-                except OSError:
-                    skipped_count += 1
-                    continue
-                saved_count += 1
-                if eff_layer == "tier2":
-                    touched_tier2 = True
-            elif eff_layer == "presets":
+            if eff_layer == "presets":
                 assert dynamic_presets_dir is not None
                 async with preset_publish_lock:
                     eff_sp, eff_dp = resolve_active_presets_dirs(corpus_dir, dynamic_presets_dir)
@@ -12489,7 +12344,7 @@ def create_dashboard_router(
             try:
                 for orig_name, data in uploads:
                     assert fb_media_store is not None
-                    stored = fb_media_store.save_bytes(data, original_filename=orig_name)
+                    stored = fb_media_store.save_bytes(data, original_filename=orig_name, pending=True)
                     saved_storage_names.append(stored.storage_name)
                     if stored.kind == "video":
                         video_count += 1
@@ -12505,7 +12360,7 @@ def create_dashboard_router(
                             "sha256": stored.sha256,
                         }
                     )
-                return store.create_staff_feedback(
+                feedback = store.create_staff_feedback(
                     category=category,
                     title=title,
                     content=content,
@@ -12516,8 +12371,11 @@ def create_dashboard_router(
                 )
             except Exception:
                 if fb_media_store is not None and saved_storage_names:
-                    fb_media_store.delete_files(saved_storage_names)
+                    finish_pending_uploads(fb_media_store.root_dir, saved_storage_names, committed=False)
                 raise
+            if fb_media_store is not None and saved_storage_names:
+                finish_pending_uploads(fb_media_store.root_dir, saved_storage_names, committed=True)
+            return feedback
 
         try:
             created = await asyncio.to_thread(_persist_submission)
@@ -12589,7 +12447,7 @@ def create_dashboard_router(
         if fb_media_store is None or not hasattr(fb_media_store, "resolve_safe_path"):
             return _plain_error(404, "not found")
         file_path = await asyncio.to_thread(
-            fb_media_store.resolve_safe_path, storage_name, require_exists=True
+            fb_media_store.resolve_safe_path, storage_name, feedback_id=att["feedback_id"]
         )
         if file_path is None:
             return _plain_error(404, "not found")
@@ -12671,7 +12529,7 @@ def create_dashboard_router(
                 only_if_submitter=(None if principal.is_admin else principal.username),
                 only_if_open=(not principal.is_admin),
             )
-        except OSError:
+        except (OSError, sqlite3.Error):
             return _redirect_staff_feedback(
                 "storage-unavailable", status=filter_status, category=filter_cat, page=filter_page,
             )
@@ -12785,7 +12643,7 @@ def create_dashboard_router(
             )
         try:
             deleted, _ = await asyncio.to_thread(store.delete_staff_feedback, feedback_id)
-        except OSError:
+        except (OSError, sqlite3.Error):
             return _redirect_staff_feedback(
                 "storage-unavailable", status=filter_status, category=filter_cat, page=filter_page,
             )

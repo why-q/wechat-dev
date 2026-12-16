@@ -29,7 +29,7 @@
 - **批量导入导出与墓碑保护**：支持多 `.md` 与 `.zip` 上传（可选目标层：`暂存区` / `智能识别自动导入` / 指定类别）及 `GET /dashboard/admin/rag/export?scope=...` 导出；暂存清单 `manifest.json` 记录 `rejected`/`promoted` 墓碑防回流。
 - 维护前先备份运行目录。`build-index --dynamic-corpus <运行语料目录>` 按线上迁移状态选择语料，已完成迁移的目录即使清空，也不会重新加入已删种子。`clean-obsidian --policies-dir <运行策略目录>` 使用与后台一致的清洗规则。两个命令都支持 `--env-file`。执行批量迁移时请避开在线编辑时段。
 - 使用 `python -m support_backend migrate-assets [--dry-run] [--json]` 迁移资产。运行 `python -m support_backend export-assets --to <dir>` 保存全量快照时，请指定新目录或空目录，避免上次导出的旧文件混入新快照。`export-corpus` 和 `export-presets` 仍可同步到已有目录。
-- 导入 ZIP 或多篇 Markdown 前，请检查同批文件的目标名称。若多篇文档会写到同一位置，先改名或分批处理。清洗上传的同源文章按内容区分版本。
+- 导入 ZIP 或多篇 Markdown 前，请检查目标名称。同批文件重名，或 `0.`、`9.` 语料与已有文件同名时，整批导入会停止。请先改名。要更新原文，请打开已有文档编辑。清洗上传的同源文章按内容区分版本。
 
 编辑语料或暂存文档时，若另一位管理员先保存或移除了文档，页面会提示保存冲突并保留当前输入。请打开最新版本，合并修改后再保存。
 

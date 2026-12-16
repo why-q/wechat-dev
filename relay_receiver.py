@@ -59,6 +59,7 @@ from support_backend import (
 )
 
 from support_backend.articles import ArticleArchiveError
+from support_backend.asset_restore import recover_asset_restore
 from support_backend.assets_migration import (
     migrate_runtime_assets,
     resolve_active_presets_dirs,
@@ -75,6 +76,7 @@ from support_backend.media import (
     MediaValidationError,
     StaffFeedbackMediaStore,
     is_allowed_wechat_pic_url,
+    recover_pending_uploads,
     validate_image_bytes,
 )
 from support_backend.model_config import ModelRegistry
@@ -1558,6 +1560,24 @@ async def _lifespan(application: FastAPI):
         # Only the next generation can have been staged without a committed SQLite clear.
         recover_epoch = support_store.maintenance_epoch + 1
         await asyncio.to_thread(media_store.restore_history_clear, recover_epoch)
+        reader_root = media_store.root_dir
+        feedback_root = staff_feedback_media_store.root_dir
+        reader_names = support_store.list_retained_media_storage_names
+        feedback_names = support_store.list_staff_feedback_media_storage_names
+        shared_root = os.path.realpath(reader_root) == os.path.realpath(feedback_root)
+
+        def shared_names() -> list[str]:
+            return reader_names() + feedback_names()
+
+        for root, load_names in ((reader_root, reader_names), (feedback_root, feedback_names)):
+            try:
+                await asyncio.to_thread(recover_pending_uploads, root, shared_names if shared_root else load_names)
+            except OSError as exc:
+                log_warning(
+                    "storage", "media.upload_recovery_failed",
+                    "未完成的附件上传清理失败，将在下次启动重试",
+                    detail={"errno": exc.errno}, store=support_store,
+                )
         relay_store = await asyncio.to_thread(
             RelayEventStore, _LOG_PATH, recover_epoch=recover_epoch,
             restore_epoch=support_store.maintenance_epoch,
@@ -1619,6 +1639,17 @@ async def _lifespan(application: FastAPI):
             Path(eval_dir_raw)
             if eval_dir_raw
             else (db_path.parent / "eval")
+        )
+        rebuild_restored_corpus = await asyncio.to_thread(
+            recover_asset_restore, db_path, support_store.maintenance_epoch, {
+                "corpus": dynamic_corpus_dir,
+                "presets": dynamic_presets_dir,
+                "templates": templates_dir,
+                "filters": filters_dir,
+                "prompts": prompts_dir,
+                "policies": policies_dir,
+                "eval": eval_dir,
+            },
         )
 
         try:
@@ -1835,6 +1866,8 @@ async def _lifespan(application: FastAPI):
             staged_dir=articles_dir,
             reload_index_fn=responder.reload_knowledge_index,
         )
+        if rebuild_restored_corpus and _SUPPORT_TIER2_ENABLED:
+            application.state.rag_promotion_manager.trigger_index_rebuild(reason="history_restore_recovery")
         application.state.eval_dir = eval_dir
         service_monitor = ServiceMonitor(
             support_store,

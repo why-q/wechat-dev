@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from support_backend import SupportStore
 from support_backend.db import OPERATIONAL_HISTORY_TABLES, RESTORABLE_CONFIG_TABLES
@@ -269,6 +273,139 @@ class StaffFeedbackStoreTests(unittest.TestCase):
                 self.assertIsNone(
                     store.staff_feedback_media_store.resolve_safe_path(stored_vid.storage_name)
                 )
+
+    def _seed_feedback_with_attachments(self, store: SupportStore) -> dict:
+        media = store.staff_feedback_media_store
+        assert media is not None
+        return store.create_staff_feedback(
+            category="bug", title="两个附件", content="反馈内容", submitter_username="lib_a",
+            attachments=[
+                asdict(media.save_bytes(_PNG_1X1, original_filename="err.png")),
+                asdict(media.save_bytes(_FAKE_MP4, original_filename="flow.mp4")),
+            ],
+        )
+
+    def _assert_live_feedback_files(self, store: SupportStore, feedback: dict) -> None:
+        self.assertEqual(store.get_staff_feedback(feedback["feedback_id"]), feedback)
+        media = store.staff_feedback_media_store
+        assert media is not None
+        for attachment, content in zip(feedback["attachments"], (_PNG_1X1, _FAKE_MP4), strict=True):
+            self.assertEqual((media.root_dir / attachment["storage_name"]).read_bytes(), content)
+
+    def test_delete_rolls_back_when_sqlite_refuses_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as td, SupportStore(Path(td) / "support.db") as store:
+            feedback = self._seed_feedback_with_attachments(store)
+
+            def deny_commit(action, operation, *_):
+                if action == sqlite3.SQLITE_TRANSACTION and operation == "COMMIT":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            store._conn.set_authorizer(deny_commit)
+            try:
+                with self.assertRaises(sqlite3.DatabaseError):
+                    store.delete_staff_feedback(feedback["feedback_id"])
+            finally:
+                store._conn.set_authorizer(None)
+            self._assert_live_feedback_files(store, feedback)
+            self.assertTrue(store.delete_staff_feedback(feedback["feedback_id"])[0])
+
+    def test_delete_process_exit_recovers_from_sqlite_commit_result(self) -> None:
+        for boundary in ("before_commit", "after_commit"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as td:
+                db_path = Path(td) / "support.db"
+                with SupportStore(db_path) as store:
+                    feedback = self._seed_feedback_with_attachments(store)
+                fid = feedback["feedback_id"]
+                crashed = subprocess.run(
+                    [sys.executable, "-c", """
+import os
+import sqlite3
+import sys
+from support_backend import SupportStore
+
+
+def exit_before_commit(action, operation, *_):
+    if action == sqlite3.SQLITE_TRANSACTION and operation == 'COMMIT':
+        os._exit(76)
+    return sqlite3.SQLITE_OK
+
+
+def exit_after_commit(*_args, **_kwargs):
+    os._exit(77)
+
+
+with SupportStore(sys.argv[1]) as store:
+    if sys.argv[3] == 'before_commit':
+        store._conn.set_authorizer(exit_before_commit)
+    else:
+        store.staff_feedback_media_store.finish_staged_delete = exit_after_commit
+    store.delete_staff_feedback(int(sys.argv[2]))
+""", str(db_path), str(fid), boundary],
+                    capture_output=True, text=True, timeout=8,
+                )
+                self.assertEqual(crashed.returncode, 76 if boundary == "before_commit" else 77, crashed.stderr)
+                root = db_path.parent / "staff-feedback-media"
+                with SupportStore(db_path) as reopened:
+                    if boundary == "before_commit":
+                        self._assert_live_feedback_files(reopened, feedback)
+                        self.assertCountEqual(root.iterdir(), [root / a["storage_name"] for a in feedback["attachments"]])
+                    else:
+                        self.assertIsNone(reopened.get_staff_feedback(fid))
+                        self.assertEqual(list(root.iterdir()), [])
+
+    def test_recovery_on_another_connection_does_not_restore_an_active_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "support.db"
+            with SupportStore(db_path) as store, SupportStore(db_path) as other:
+                feedback = self._seed_feedback_with_attachments(store)
+                other._conn.execute("PRAGMA busy_timeout = 0")
+                first = feedback["attachments"][0]["storage_name"]
+                rename = os.rename
+
+                def recover_during_rename(src, dst, **kwargs):
+                    rename(src, dst, **kwargs)
+                    if src == first:
+                        other._recover_staff_feedback_deletes()
+
+                with mock.patch("support_backend.media.os.rename", side_effect=recover_during_rename):
+                    self.assertTrue(store.delete_staff_feedback(feedback["feedback_id"])[0])
+                self.assertIsNone(other.get_staff_feedback(feedback["feedback_id"]))
+                self.assertEqual(list((db_path.parent / "staff-feedback-media").iterdir()), [])
+
+    def test_committed_cleanup_retries_without_unlinking_a_new_live_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "support.db"
+            with SupportStore(db_path) as store, SupportStore(db_path) as other:
+                feedback = self._seed_feedback_with_attachments(store)
+                fid = feedback["feedback_id"]
+                blocked = feedback["attachments"][1]
+                root = db_path.parent / "staff-feedback-media"
+                unlink = os.unlink
+
+                def fail_cleanup(path, *, dir_fd=None):
+                    if str(path).endswith(blocked["storage_name"]):
+                        raise PermissionError("cannot remove staged attachment")
+                    unlink(path, dir_fd=dir_fd)
+
+                with mock.patch("support_backend.media.os.unlink", side_effect=fail_cleanup):
+                    self.assertTrue(store.delete_staff_feedback(fid)[0])
+                self.assertIsNone(other.get_staff_feedback(fid))
+                residual, = root.iterdir()
+                self.assertEqual(residual.read_bytes(), _FAKE_MP4)
+                # A database sharing this directory cannot infer that this stage committed.
+                with SupportStore(db_path.with_name("other.db")):
+                    self.assertEqual(residual.read_bytes(), _FAKE_MP4)
+                current = root / blocked["storage_name"]
+                current.write_bytes(b"new attachment")
+                new_feedback = other.create_staff_feedback(
+                    category="bug", title="新反馈", content="反馈内容", submitter_username="lib_b",
+                    attachments=[blocked],
+                )
+                self.assertEqual(other.delete_staff_feedback(fid), (False, []))
+                self.assertEqual(other.get_staff_feedback(new_feedback["feedback_id"]), new_feedback)
+                self.assertEqual(current.read_bytes(), b"new attachment")
+                self.assertEqual(list(root.iterdir()), [current])
 
     def test_delete_preserves_index_and_unrelated_files_for_unsafe_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td, SupportStore(Path(td) / "support.db") as store:

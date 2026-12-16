@@ -2,6 +2,7 @@
 
 import asyncio
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -344,6 +345,182 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.store.list_preset_drafts(status="draft")), 1)
         self.assertEqual((await self.request("department_user", "GET", "/dashboard/presets?tab=draft")).status_code, 403)
         self.assertEqual((await self.request("department_user", "GET", "/dashboard/presets?tab=active")).status_code, 200)
+
+    def campus_shadow(self):
+        content = "请问是桑浦山校区还是东海岸校区？"
+        reply_id = self.store.record_outbound_reply(
+            account_id="library", reader_id="reader-1", trigger_kind="campus_clarify",
+            trigger_ref_id=self.case.case_id, content=content, status="shadow", delivery_mode="shadow",
+        )
+        return reply_id, f"/dashboard/librarian/inbox/{self.event.seq}/shadow/{reply_id}/send", content
+
+    async def test_transferred_campus_shadow_send_requires_current_owner_or_admin(self):
+        reply_id, path, content = self.campus_shadow()
+        inbox = "/dashboard/librarian?view=inbox"
+        action = f'action="{path}"'
+        page = await self.request("circulation_user", "GET", inbox)
+        self.assertIn(action, page.text)
+        self.assertIn("result=transferred", (await self.transfer("circulation_user", self.department)).headers["location"])
+        case_before = self.store.get_staff_case_with_messages(self.case.case_id)
+        sent = []
+        self.pipeline.send_text_fn = lambda reader, text: sent.append((reader, text)) or {"ok": True}
+        for username in ("circulation_user", "other_user", "unassigned_user"):
+            with self.subTest(username=username):
+                page = await self.request(username, "GET", inbox)
+                self.assertNotIn(action, page.text)
+                self.assertIn(f'data-inbox-history-seq="{self.event.seq}" data-history-reply', page.text)
+                denied = await self.request(username, "POST", path, data={"confirm": "yes"})
+                self.assertEqual(denied.status_code, 403)
+        self.assertEqual(sent, [])
+        self.assertEqual(self.store.get_staff_case_with_messages(self.case.case_id), case_before)
+        self.assertEqual(self.store.get_inbox_shadow_reply_target(self.event.seq, reply_id)["status"], "shadow")
+        for username in ("department_user", "admin"):
+            page = await self.request(username, "GET", inbox)
+            self.assertIn(action, page.text)
+        allowed = await self.request("admin", "POST", path, data={"confirm": "yes"})
+        self.assertIn("result=shadow-sent", allowed.headers["location"])
+        self.assertEqual(sent, [("reader-1", content)])
+        self.assertIsNotNone(self.store.get_staff_case_with_messages(self.case.case_id)["campus_asked_at_epoch"])
+
+    async def test_campus_shadow_claim_rechecks_department_after_transfer(self):
+        reply_id, path, content = self.campus_shadow()
+        claim = self.store.claim_shadow_reply
+
+        def transfer_before_claim(*args, **kwargs):
+            self.assertIsNotNone(self.store.transfer_staff_case(
+                self.case.case_id, expected_department="circulation", target_department=self.department,
+                actor="circulation_user",
+            ))
+            return claim(*args, **kwargs)
+
+        sent = []
+        self.pipeline.send_text_fn = lambda reader, text: sent.append((reader, text)) or {"ok": True}
+        with patch.object(self.store, "claim_shadow_reply", side_effect=transfer_before_claim):
+            denied = await self.request("circulation_user", "POST", path, data={"confirm": "yes"})
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(sent, [])
+        case = self.store.get_staff_case_with_messages(self.case.case_id)
+        self.assertEqual(case["department"], self.department)
+        self.assertIsNone(case["campus_asked_at_epoch"])
+        self.assertEqual(self.store.get_inbox_shadow_reply_target(self.event.seq, reply_id)["status"], "shadow")
+
+        with patch.object(self.pipeline, "send_text_fn", return_value={"ok": False, "errcode": 45015}):
+            rejected = await self.request("department_user", "POST", path, data={"confirm": "yes"})
+        self.assertIn("result=send-failed", rejected.headers["location"])
+        self.assertIsNone(self.store.get_staff_case_with_messages(self.case.case_id)["campus_asked_at_epoch"])
+        allowed = await self.request("department_user", "POST", path, data={"confirm": "yes"})
+        self.assertIn("result=shadow-sent", allowed.headers["location"])
+        self.assertEqual(sent, [("reader-1", content)])
+
+    async def test_campus_shadow_send_blocks_transfer_until_settled(self):
+        _, path, _ = self.campus_shadow()
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def send(reader, text):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(3):
+                raise TimeoutError("test did not release the sender")
+            return {"ok": True}
+
+        self.pipeline.send_text_fn = send
+        reply = asyncio.create_task(self.request("circulation_user", "POST", path, data={"confirm": "yes"}))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            self.assertIsNone(self.store.transfer_staff_case(
+                self.case.case_id, expected_department="circulation", target_department=self.department,
+                actor="circulation_user",
+            ))
+            self.assertIsNone(self.store.get_staff_case_with_messages(self.case.case_id)["campus_asked_at_epoch"])
+        finally:
+            release.set()
+            sent = await asyncio.wait_for(reply, 2)
+        self.assertIn("result=shadow-sent", sent.headers["location"])
+        self.assertIsNotNone(self.store.get_staff_case_with_messages(self.case.case_id)["campus_asked_at_epoch"])
+        moved = await self.transfer("circulation_user", self.department)
+        self.assertIn("result=transferred", moved.headers["location"])
+
+    async def test_cancelled_campus_shadow_send_blocks_transfer_until_transport_finishes(self):
+        reply_id, path, _ = self.campus_shadow()
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        settled = asyncio.Event()
+        release = threading.Event()
+        finish = self.store.finish_unsent_shadow_reply
+
+        def send(reader, text):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(3):
+                raise TimeoutError("test did not release the sender")
+            return {"ok": True}
+
+        def observe_settlement(*args, **kwargs):
+            result = finish(*args, **kwargs)
+            settled.set()
+            return result
+
+        self.pipeline.send_text_fn = send
+        with patch.object(self.store, "finish_unsent_shadow_reply", side_effect=observe_settlement):
+            reply = asyncio.create_task(self.request("circulation_user", "POST", path, data={"confirm": "yes"}))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                reply.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await reply
+                self.assertIsNone(self.store.transfer_staff_case(
+                    self.case.case_id, expected_department="circulation", target_department=self.department,
+                    actor="circulation_user",
+                ))
+            finally:
+                release.set()
+                await asyncio.gather(reply, return_exceptions=True)
+            await asyncio.wait_for(settled.wait(), 2)
+        self.assertEqual(self.store.get_inbox_shadow_reply_target(self.event.seq, reply_id)["status"], "unknown")
+        self.assertIsNone(self.store.get_staff_case_with_messages(self.case.case_id)["campus_asked_at_epoch"])
+        moved = await self.transfer("circulation_user", self.department)
+        self.assertIn("result=transferred", moved.headers["location"])
+
+    async def test_cancelled_campus_shadow_send_recovers_after_shutdown(self):
+        reply_id, path, _ = self.campus_shadow()
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        errors = []
+
+        def send(*_):
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(3):
+                raise TimeoutError("test did not release the sender")
+            return {"ok": True}
+
+        self.pipeline.send_text_fn = send
+        previous_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: errors.append(context))
+        reply = asyncio.create_task(self.request("circulation_user", "POST", path, data={"confirm": "yes"}))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            reply.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await reply
+            completion, = self.pipeline._pending_staff_sends
+            await self.pipeline.stop()
+            self.store.close()
+            release.set()
+            await asyncio.wait_for(asyncio.wrap_future(completion), 2)
+        finally:
+            release.set()
+            await asyncio.gather(reply, return_exceptions=True)
+            loop.set_exception_handler(previous_handler)
+        self.assertEqual(errors, [])
+        with SupportStore(self.store.db_path) as restored:
+            restored.recover_pending_outbound_replies()
+            self.assertEqual(restored.get_inbox_shadow_reply_target(self.event.seq, reply_id)["status"], "unknown")
+            self.assertIsNone(restored.get_staff_case_with_messages(self.case.case_id)["campus_asked_at_epoch"])
+            self.assertIsNotNone(restored.transfer_staff_case(
+                self.case.case_id, expected_department="circulation", target_department=self.department,
+                actor="circulation_user",
+            ))
 
     async def test_transfer_waits_for_inflight_reply(self):
         started = asyncio.Event()

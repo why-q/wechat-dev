@@ -14,11 +14,15 @@
 rag-poc/.venv/bin/python -m support_backend eval --layer deterministic --split all
 
 # 2. 纯向量检索层（仅调 Embedding API，验证 0.* 召回）
-rag-poc/.venv/bin/python -m support_backend eval --layer retrieval --split dev
+rag-poc/.venv/bin/python -m support_backend eval --layer retrieval --split dev \
+  --models-config /var/lib/private/wechat-relay/models.json
 
 # 3. 全链路端到端层（Filter -> Tier 1 -> Tier 2，支持 --judge / --concurrency / --delay / --retry-errors）
-rag-poc/.venv/bin/python -m support_backend eval --layer e2e --split dev --concurrency 1 --retry-errors 1
+rag-poc/.venv/bin/python -m support_backend eval --layer e2e --split dev --concurrency 1 --retry-errors 1 \
+  --models-config /var/lib/private/wechat-relay/models.json
 ```
+
+检索和端到端评测优先读取 `--models-config` 指定的文件。省略该参数时，读取环境变量 `SUPPORT_MODELS_CONFIG_PATH` 指定的文件，也可用 `--env-file` 提供该变量。指定的文件缺失或无效时，命令报错并退出。两处都未指定时，仍可用旧版模型环境变量。确定性评测无需模型配置。
 
 | 层级 | 覆盖内容 | 核心指标 |
 |---|---|---|

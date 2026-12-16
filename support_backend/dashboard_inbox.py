@@ -738,6 +738,7 @@ def _render_auto_replies(
     row: Mapping[str, object],
     *,
     can_reply: bool = False,
+    department: str | None = None,
     active_view: str = "all",
     show_closed: bool = False,
     hide_auto_replied: bool = False,
@@ -793,20 +794,28 @@ def _render_auto_replies(
             cls = "inbox-auto-reply inbox-auto-reply--shadow"
             who = "智能客服（参考草稿 · 未发送）"
             if can_reply and quota_can_reply and seq > 0 and reply_id > 0:
-                actions_html = (
-                    '<div class="inbox-auto-reply-actions">'
-                    '<details class="shadow-send-details">'
-                    '<summary class="button button--xs">采用并发送</summary>'
-                    f'<form class="shadow-send-form" method="post" '
-                    f'action="/dashboard/librarian/inbox/{seq}/shadow/{reply_id}/send" '
-                    'data-pending-immediate="1" data-pending-title="正在发送微信回复" '
-                    'data-pending-desc="正在通过微信客服接口向读者发送所选参考回复，请稍候…">'
-                    f"{state_inputs}"
-                    '<input type="hidden" name="confirm" value="yes">'
-                    '<span class="shadow-send-confirm-note">确认立即通过微信发给读者？</span>'
-                    '<button class="button button--xs" type="submit">确认发送</button>'
-                    "</form>"
-                    "</details>"
+                case = row.get("case_summary")
+                can_send = kind != "campus_clarify" or (
+                    isinstance(case, Mapping)
+                    and (department is None or bool(department) and case.get("department") == department)
+                )
+                actions_html = '<div class="inbox-auto-reply-actions">'
+                if can_send:
+                    actions_html += (
+                        '<details class="shadow-send-details">'
+                        '<summary class="button button--xs">采用并发送</summary>'
+                        f'<form class="shadow-send-form" method="post" '
+                        f'action="/dashboard/librarian/inbox/{seq}/shadow/{reply_id}/send" '
+                        'data-pending-immediate="1" data-pending-title="正在发送微信回复" '
+                        'data-pending-desc="正在通过微信客服接口向读者发送所选参考回复，请稍候…">'
+                        f"{state_inputs}"
+                        '<input type="hidden" name="confirm" value="yes">'
+                        '<span class="shadow-send-confirm-note">确认立即通过微信发给读者？</span>'
+                        '<button class="button button--xs" type="submit">确认发送</button>'
+                        "</form>"
+                        "</details>"
+                    )
+                actions_html += (
                     '<button class="button button--xs button--quiet" type="button" '
                     'data-fill-shadow="1">填入回复框</button>'
                     "</div>"
@@ -1233,6 +1242,7 @@ def render_inbox(
         auto_replies_html, has_sent_reply = _render_auto_replies(
             row,
             can_reply=can_reply,
+            department=department,
             active_view=view,
             show_closed=show_closed,
             inbox_filter=resolved_filter,

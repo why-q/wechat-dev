@@ -377,7 +377,7 @@ def _eval_cli(argv: list[str]) -> int:
         "--models-config",
         type=Path,
         default=None,
-        help="Optional models.json path for UnifiedModelRouter in retrieval/e2e layers",
+        help="Optional models.json path for retrieval/e2e (default: SUPPORT_MODELS_CONFIG_PATH)",
     )
     parser.add_argument(
         "--top-k",
@@ -441,8 +441,7 @@ def _eval_cli(argv: list[str]) -> int:
     if args.layer in {"retrieval", "e2e"} and args.retry_errors > MAX_EVAL_RETRY_ERRORS:
         parser.error(f"--retry-errors must be <= {MAX_EVAL_RETRY_ERRORS}")
 
-    if args.models_config is not None and not args.models_config.is_file():
-        parser.error(f"--models-config file not found: {args.models_config}")
+    model_router = None
     if args.layer == "deterministic":
         path_env_keys = (
             "SUPPORT_EVAL_CASES_PATH",
@@ -462,6 +461,19 @@ def _eval_cli(argv: list[str]) -> int:
             env_map = load_env_map(args.env_file)
         except FileNotFoundError as exc:
             parser.error(str(exc))
+        models_config = args.models_config
+        if models_config is None:
+            env_path = env_map.get("SUPPORT_MODELS_CONFIG_PATH", "").strip()
+            if env_path:
+                models_config = Path(env_path)
+        if models_config is not None:
+            source = "--models-config" if args.models_config is not None else "SUPPORT_MODELS_CONFIG_PATH"
+            try:
+                if not models_config.is_file():
+                    parser.error(f"{source} file not found: {models_config}")
+                model_router = UnifiedModelRouter(ModelRegistry(models_config, env=env_map))
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                parser.error(f"Cannot load {source} file {models_config}: {exc}")
     if args.cases is not None:
         cases_path = args.cases
     elif args.eval_dir is not None:
@@ -562,11 +574,6 @@ def _eval_cli(argv: list[str]) -> int:
         report = summary.to_dict()
         report["split"] = args.split
     elif args.layer == "retrieval":
-        model_router = (
-            UnifiedModelRouter(ModelRegistry(args.models_config, env=env_map))
-            if args.models_config is not None
-            else None
-        )
         report = run_retrieval_eval(
             cases,
             index_dir=index_dir,
@@ -580,11 +587,6 @@ def _eval_cli(argv: list[str]) -> int:
         )
         report["split"] = args.split
     else:
-        model_router = (
-            UnifiedModelRouter(ModelRegistry(args.models_config, env=env_map))
-            if args.models_config is not None
-            else None
-        )
         report = run_e2e_eval(
             cases,
             corpus_dir=corpus_dir,

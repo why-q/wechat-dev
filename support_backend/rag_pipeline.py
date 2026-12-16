@@ -803,6 +803,64 @@ class RagPromotionManager:
             errors=tuple(errors),
         )
 
+    def import_corpus_documents(
+        self,
+        documents: Sequence[tuple[str, str]],
+        *,
+        before_create: Callable[[], bool] | None = None,
+    ) -> tuple[Path, ...] | None:
+        """Create new corpus documents after an optional pre-write callback, without replacing assets."""
+        if not documents:
+            return ()
+
+        prepared: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for filename, raw_markdown in documents:
+            clean_name = _validate_corpus_filename(filename)
+            if clean_name in seen:
+                raise FileExistsError(f"批量导入包含重复语料文件：{clean_name}")
+            seen.add(clean_name)
+            prepared.append((clean_name, _validate_corpus_markdown(raw_markdown)))
+
+        existed = self.dynamic_corpus_dir.exists()
+        self.dynamic_corpus_dir.mkdir(parents=True, exist_ok=True)
+        if not existed:
+            try:
+                os.chmod(self.dynamic_corpus_dir, 0o700)
+            except OSError:
+                pass
+
+        root = self.dynamic_corpus_dir.resolve()
+        _, overlay = resolve_active_corpus_dirs(self.corpus_dir, self.dynamic_corpus_dir)
+        static_corpus_active = overlay is not None
+        targets = [(name, root / name, content) for name, content in prepared]
+        with _lock_corpus_writes(root):
+            for name, target, _ in targets:
+                if target.is_symlink() or target.exists():
+                    raise FileExistsError(f"语料文档已存在：{name}")
+                if target.resolve().parent != root:
+                    raise ValueError(f"非法语料文件路径：{name}")
+                static_target = self.corpus_dir / name
+                if static_corpus_active and (static_target.is_symlink() or static_target.exists()):
+                    raise FileExistsError(f"静态语料文档已存在：{name}")
+
+            if before_create is not None and not before_create():
+                return None
+
+            created: list[Path] = []
+            try:
+                for _, target, content in targets:
+                    _atomic_create_new_text(target, content, mode=0o600, dir_mode=0o700)
+                    created.append(target)
+            except BaseException:
+                for target in created:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        _LOGGER.exception("Corpus batch import rollback failed: file=%s", target.name)
+                raise
+        return tuple(created)
+
     def write_corpus_document(
         self,
         filename: str,
@@ -905,12 +963,12 @@ class RagPromotionManager:
 
         root = self.dynamic_corpus_dir.resolve()
         target = root / clean_name
-        if target.is_symlink() or target.exists():
-            raise FileExistsError(f"语料文档已存在：{clean_name}")
-        if target.resolve().parent != root:
-            raise ValueError(f"非法语料文件路径：{clean_name}")
-
-        _atomic_create_new_text(target, content, mode=0o600, dir_mode=0o700)
+        with _lock_corpus_writes(root):
+            if target.is_symlink() or target.exists():
+                raise FileExistsError(f"语料文档已存在：{clean_name}")
+            if target.resolve().parent != root:
+                raise ValueError(f"非法语料文件路径：{clean_name}")
+            _atomic_create_new_text(target, content, mode=0o600, dir_mode=0o700)
         try:
             _append_audit_jsonl(
                 self.dynamic_corpus_dir / "promotion-log.jsonl",

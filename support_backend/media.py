@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 import uuid
@@ -62,12 +64,17 @@ _EXT_TO_MIME: dict[str, str] = {
 }
 _SAFE_STORAGE_NAME_RE = re.compile(r"[a-f0-9]{32}\.(?:jpg|png|gif|webp)")
 _TEMP_STORAGE_NAME_RE = re.compile(r"\.tmp-[a-f0-9]{32}")
+_PENDING_UPLOAD_DIR = ".pending-uploads"
+_PENDING_UPLOAD_OWNER = ".wechat-media-uploads-v1"
+_PENDING_UPLOAD_INIT_LOCK = Lock()
 _RESTORE_STAGE_NAME_RE = re.compile(r"\.restore-[a-f0-9]{32}")
 _RESTORE_STAGE_MARKER = ".owner"
 _RESTORE_STAGE_MARKER_BYTES = b"wechat-media-restore-stage-v1\n"
 _SAFE_STAFF_FEEDBACK_STORAGE_NAME_RE = re.compile(
     r"^[a-f0-9]{32}\.(?:jpg|png|gif|webp|mp4|webm|mov|mkv|pdf|txt|log|md|csv|json)$"
 )
+_STAFF_FEEDBACK_DELETE_PREFIX = ".delete-feedback-"
+_STAFF_FEEDBACK_DELETE_RE = re.compile(r"\.delete-feedback-([1-9][0-9]{0,18})-(.+)")
 _STAFF_FEEDBACK_TEXT_EXT_TO_MIME: dict[str, str] = {
     ".txt": "text/plain",
     ".log": "text/plain",
@@ -438,6 +445,75 @@ def is_safe_storage_name(name: object) -> bool:
     return isinstance(name, str) and _SAFE_STORAGE_NAME_RE.fullmatch(name) is not None
 
 
+def _owned_pending_upload_dir(root: Path) -> Path | None:
+    stage = root / _PENDING_UPLOAD_DIR
+    try:
+        if not stat.S_ISDIR(root.lstat().st_mode) or not stat.S_ISDIR(stage.lstat().st_mode):
+            return None
+        owner = (stage / _PENDING_UPLOAD_OWNER).lstat()
+    except FileNotFoundError:
+        return None
+    return stage if stat.S_ISREG(owner.st_mode) and owner.st_size == 0 else None
+
+
+def _ensure_pending_upload_dir(root: Path) -> Path:
+    with _PENDING_UPLOAD_INIT_LOCK:
+        owned = _owned_pending_upload_dir(root)
+        if owned is not None:
+            return owned
+        stage = root / _PENDING_UPLOAD_DIR
+        stage.mkdir(mode=0o700, exist_ok=True)
+        if not stat.S_ISDIR(stage.lstat().st_mode) or next(stage.iterdir(), None) is not None:
+            raise FileExistsError("invalid_pending_upload_directory")
+        stage.chmod(0o700)
+        # The empty marker is created atomically, before any payload can be written.
+        (stage / _PENDING_UPLOAD_OWNER).touch(mode=0o600, exist_ok=False)
+        return stage
+
+
+def _finish_pending_upload(record: Path, target: Path, *, committed: bool) -> None:
+    if not committed:
+        with suppress(FileNotFoundError):
+            if os.path.samestat(record.lstat(), target.lstat()):
+                target.unlink()
+                MediaStore._fsync_directory(target.parent)
+    record.unlink(missing_ok=True)
+
+
+def finish_pending_uploads(root: Path, storage_names: Iterable[str], *, committed: bool) -> None:
+    """Drop completed upload records; keep a record for startup if cleanup fails."""
+    with suppress(OSError):
+        stage = _owned_pending_upload_dir(root)
+        if stage is not None:
+            for name in storage_names:
+                if is_safe_staff_feedback_storage_name(name):
+                    with suppress(OSError):
+                        _finish_pending_upload(stage / name, root / name, committed=committed)
+
+
+def recover_pending_uploads(root: Path, load_referenced_names: Callable[[], Collection[str]]) -> None:
+    """Reclaim only owned uploads when the relay starts, before accepting writes."""
+    stage = _owned_pending_upload_dir(root)
+    if stage is None:
+        return
+    referenced: set[str] | None = None
+    failure: OSError | None = None
+    for record in stage.iterdir():
+        if not is_safe_staff_feedback_storage_name(record.name):
+            continue
+        try:
+            if not stat.S_ISREG(record.lstat().st_mode):
+                continue
+            if referenced is None:
+                referenced = set(load_referenced_names())
+            _finish_pending_upload(record, root / record.name, committed=record.name in referenced)
+        except OSError as exc:
+            if failure is None:
+                failure = exc
+    if failure is not None:
+        raise failure
+
+
 class MediaStore:
     """Local 0700/0600 raster image store with strict path containment and magic-byte validation."""
 
@@ -475,8 +551,9 @@ class MediaStore:
         *,
         outbound_wechat_only: bool = False,
         storage_name: str | None = None,
+        pending: bool = False,
     ) -> StoredMediaFile:
-        """Validate and atomically persist image bytes with mode 0600."""
+        """Persist a private image; pending uploads need their database outcome recorded."""
         mime_type, ext = validate_image_bytes(
             data,
             max_bytes=self.max_bytes,
@@ -493,7 +570,7 @@ class MediaStore:
         else:
             final_name = f"{uuid.uuid4().hex}{ext}"
 
-        self._write_new_file(self._ensure_dir() / final_name, raw)
+        self._write_new_file(self._ensure_dir() / final_name, raw, pending=pending)
         digest = hashlib.sha256(raw).hexdigest()
         return StoredMediaFile(
             storage_name=final_name,
@@ -504,8 +581,11 @@ class MediaStore:
         )
 
     @staticmethod
-    def _write_new_file(target: Path, raw: bytes) -> None:
-        tmp_path = target.with_name(f".tmp-{uuid.uuid4().hex}")
+    def _write_new_file(target: Path, raw: bytes, *, pending: bool = False) -> None:
+        if pending:
+            tmp_path = _ensure_pending_upload_dir(target.parent) / target.name
+        else:
+            tmp_path = target.with_name(f".tmp-{uuid.uuid4().hex}")
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -513,10 +593,21 @@ class MediaStore:
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            # Publish atomically without replacing an attachment the database may still reference.
+            if pending:
+                MediaStore._fsync_directory(tmp_path.parent)
+                MediaStore._fsync_directory(target.parent)
+            # The retained hard link proves which file this upload published.
             os.link(tmp_path, target)
+            if pending:
+                MediaStore._fsync_directory(target.parent)
+        except BaseException:
+            if pending:
+                with suppress(OSError):
+                    _finish_pending_upload(tmp_path, target, committed=False)
+            raise
         finally:
-            tmp_path.unlink(missing_ok=True)
+            if not pending:
+                tmp_path.unlink(missing_ok=True)
 
     def read_bytes(self, storage_name: str) -> bytes | None:
         """Read validated local image bytes, returning None if missing or unsafe."""
@@ -1046,31 +1137,32 @@ class StaffFeedbackMediaStore:
             pass
         return self.root_dir.resolve()
 
-    def resolve_safe_path(self, storage_name: str, *, require_exists: bool = True) -> Path | None:
-        """Resolve `storage_name` safely inside `root_dir`, rejecting symlinks and path traversal."""
-        if not is_safe_staff_feedback_storage_name(storage_name):
+    def resolve_safe_path(
+        self, storage_name: str, *, require_exists: bool = True, feedback_id: int | None = None,
+    ) -> Path | None:
+        """Resolve a live attachment or its staged copy if the caller has its feedback row."""
+        if not is_safe_staff_feedback_storage_name(storage_name) or self.root_dir.is_symlink():
             return None
-        if require_exists and not self.root_dir.exists():
-            return None
-        if self.root_dir.is_symlink():
-            return None
-        root_resolved = self.root_dir.resolve()
-        candidate = root_resolved / storage_name
-        if candidate.parent != root_resolved:
-            return None
+        root = self.root_dir.resolve()
+        candidate = root / storage_name
         if candidate.is_symlink():
             return None
-        if require_exists and not candidate.is_file():
-            return None
-        return candidate
+        if not require_exists or candidate.is_file():
+            return candidate
+        if feedback_id is not None:
+            staged = root / self._staged_delete_name(feedback_id, storage_name)
+            if not staged.is_symlink() and staged.is_file():
+                return staged
+        return None
 
     def save_bytes(
         self,
         data: bytes,
         *,
         original_filename: str = "",
+        pending: bool = False,
     ) -> StoredStaffFeedbackFile:
-        """Validate attachment bytes and atomically persist them with mode 0600."""
+        """Persist a private attachment; pending uploads need their database outcome recorded."""
         kind, mime_type, ext = validate_staff_feedback_attachment(
             data,
             original_filename,
@@ -1082,26 +1174,7 @@ class StaffFeedbackMediaStore:
         safe_display = sanitize_attachment_display_name(original_filename, fallback_ext=ext)
         final_name = f"{uuid.uuid4().hex}{ext}"
 
-        root_resolved = self._ensure_dir()
-        target = root_resolved / final_name
-        tmp_path = root_resolved / f".tmp-{uuid.uuid4().hex}"
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(raw)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, target)
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                pass
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        MediaStore._write_new_file(self._ensure_dir() / final_name, raw, pending=pending)
 
         digest = hashlib.sha256(raw).hexdigest()
         return StoredStaffFeedbackFile(
@@ -1121,6 +1194,99 @@ class StaffFeedbackMediaStore:
                 return handle.read(max(1, int(nbytes)))
         except OSError:
             return b""
+
+    @staticmethod
+    def _staged_delete_name(feedback_id: int, name: str) -> str:
+        return f"{_STAFF_FEEDBACK_DELETE_PREFIX}{feedback_id}-{name}"
+
+    @staticmethod
+    def _stat_delete_file(directory_fd: int, name: str) -> os.stat_result | None:
+        try:
+            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("invalid_staff_feedback_attachment_file")
+        return info
+
+    def stage_delete(self, feedback_id: int, storage_names: Iterable[str]) -> None:
+        """Move attachments into hidden names that record their owner and original name."""
+        try:
+            directory_fd = os.open(self.root_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return
+        try:
+            for name in storage_names:
+                if not is_safe_staff_feedback_storage_name(name):
+                    raise OSError("invalid_staff_feedback_storage_name")
+                staged = self._staged_delete_name(feedback_id, name)
+                live = self._stat_delete_file(directory_fd, name)
+                isolated = self._stat_delete_file(directory_fd, staged)
+                if live is None:
+                    continue  # Missing, or already staged by an interrupted attempt.
+                if isolated is not None:
+                    if os.path.samestat(live, isolated):
+                        os.unlink(name, dir_fd=directory_fd)
+                        continue
+                    raise FileExistsError("staff_feedback_delete_stage_exists")
+                os.rename(name, staged, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
+    def staged_delete_ids(self) -> set[int]:
+        """Find feedback IDs with staged attachment files after a restart."""
+        try:
+            directory_fd = os.open(self.root_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return set()
+        try:
+            ids: set[int] = set()
+            with os.scandir(directory_fd) as entries:
+                for entry in entries:
+                    match = _STAFF_FEEDBACK_DELETE_RE.fullmatch(entry.name)
+                    if match and is_safe_staff_feedback_storage_name(match[2]):
+                        fid = int(match[1])
+                        if fid <= 2**63 - 1:
+                            ids.add(fid)
+            return ids
+        finally:
+            os.close(directory_fd)
+
+    def finish_staged_delete(
+        self, feedback_id: int, storage_names: Iterable[str], *, committed: bool,
+    ) -> None:
+        """Clean up committed deletes or restore indexed files without overwriting a live path."""
+        try:
+            directory_fd = os.open(self.root_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return
+        try:
+            failure: OSError | None = None
+            for name in storage_names:
+                if not is_safe_staff_feedback_storage_name(name):
+                    continue
+                staged = self._staged_delete_name(feedback_id, name)
+                try:
+                    isolated = self._stat_delete_file(directory_fd, staged)
+                    if isolated is None:
+                        continue
+                    if not committed:
+                        try:
+                            os.link(staged, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                        except FileExistsError:
+                            live = self._stat_delete_file(directory_fd, name)
+                            if live is None or not os.path.samestat(live, isolated):
+                                raise
+                    os.unlink(staged, dir_fd=directory_fd)
+                except OSError as exc:
+                    if failure is None:
+                        failure = exc
+            os.fsync(directory_fd)
+            if failure is not None:
+                raise failure
+        finally:
+            os.close(directory_fd)
 
     def delete_files(self, storage_names: Iterable[str], *, strict: bool = False) -> int:
         """Unlink named regular attachments, raising on unsafe paths or I/O errors in strict mode."""

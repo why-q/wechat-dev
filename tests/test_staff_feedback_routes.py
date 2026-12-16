@@ -488,7 +488,7 @@ class StaffFeedbackRoutesTests(unittest.TestCase):
         self.assertIn("result=deleted", adm_del.headers.get("location", ""))
         self.assertIsNone(self.store.get_staff_feedback(bob_fid))
 
-    def test_delete_routes_retry_after_partial_attachment_cleanup(self) -> None:
+    def test_delete_routes_retry_after_partial_attachment_staging(self) -> None:
         media_dir = self.db_path.parent / "staff-feedback-media"
         media_dir.mkdir()
         unrelated = media_dir / ("f" * 32 + ".txt")
@@ -497,7 +497,7 @@ class StaffFeedbackRoutesTests(unittest.TestCase):
             [("category", "bug"), ("title", "删除重试"), ("content", "两个截图")],
             [("attachments", name, "image/png", _PNG_1X1) for name in ("one.png", "two.png")],
         )
-        unlink = os.unlink
+        rename = os.rename
         for prefix, headers, success in (
             ("/dashboard/admin/staff-feedback", self.admin_headers, "deleted"),
             ("/dashboard/staff-feedback", self.alice_headers, "withdrawn"),
@@ -512,19 +512,32 @@ class StaffFeedbackRoutesTests(unittest.TestCase):
                 feedback = self.store.get_staff_feedback(fid)
                 first, blocked = feedback["attachments"]
 
-                def unlink_with_failure(path, *, dir_fd=None):
-                    if Path(path).name == blocked["storage_name"]:
-                        raise PermissionError("attachment unlink failed")
-                    return unlink(path, dir_fd=dir_fd)
+                def rename_with_failure(src, dst, **kwargs):
+                    if src == blocked["storage_name"]:
+                        raise PermissionError("attachment move failed")
+                    return rename(src, dst, **kwargs)
 
                 target = f"{prefix}/{fid}/delete"
-                with mock.patch("support_backend.media.os.unlink", side_effect=unlink_with_failure):
-                    failed = self.client.request("POST", target, body=b"confirm=yes", headers=headers)
-                self.assertEqual(failed.status_code, 303)
-                self.assertIn("result=storage-unavailable", failed.headers["location"])
+                with mock.patch("support_backend.media.os.rename", side_effect=rename_with_failure):
+                    move_failed = self.client.request("POST", target, body=b"confirm=yes", headers=headers)
+                with self.store._conn:
+                    self.store._conn.execute("""
+                        CREATE TEMP TRIGGER block_feedback_delete BEFORE DELETE ON staff_feedback_items
+                        BEGIN SELECT RAISE(ABORT, 'feedback delete failed'); END
+                    """)
+                try:
+                    db_failed = self.client.request("POST", target, body=b"confirm=yes", headers=headers)
+                finally:
+                    with self.store._conn:
+                        self.store._conn.execute("DROP TRIGGER block_feedback_delete")
+                for failed in (move_failed, db_failed):
+                    self.assertEqual(failed.status_code, 303)
+                    self.assertIn("result=storage-unavailable", failed.headers["location"])
                 self.assertEqual(self.store.get_staff_feedback(fid)["attachments"], [first, blocked])
-                self.assertFalse((media_dir / first["storage_name"]).exists())
-                self.assertEqual((media_dir / blocked["storage_name"]).read_bytes(), _PNG_1X1)
+                for attachment in (first, blocked):
+                    response = self.client.request("GET", attachment["url"], headers=headers)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.content, _PNG_1X1)
 
                 retried = self.client.request("POST", target, body=b"confirm=yes", headers=headers)
                 self.assertEqual(retried.status_code, 303)

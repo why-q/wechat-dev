@@ -3,6 +3,7 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -10,8 +11,11 @@ import unittest
 from unittest.mock import patch
 
 from support_backend import __main__ as cli
-from support_backend import eval_runner, eval_workspace
-from support_backend.eval_schema import EvalCase, serialize_eval_cases_jsonl
+from support_backend import eval_runner, eval_workspace, llm_client
+from support_backend.eval_schema import EvidenceRef, EvalCase, serialize_eval_cases_jsonl
+from support_backend.knowledge import build_tier2_index
+from support_backend.model_config import ModelRegistry
+from support_backend.shared import load_env_map
 
 
 class TestEvalCLI(unittest.TestCase):
@@ -30,6 +34,128 @@ class TestEvalCLI(unittest.TestCase):
         self.enterContext(patch.object(cli, "load_env_map", return_value={}))
         clock = self.enterContext(patch.object(cli, "datetime"))
         clock.now.return_value = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+
+    def test_model_layers_use_configured_models(self) -> None:
+        corpus_dir = self.root / "corpus"
+        corpus_dir.mkdir()
+        filename = "0. 借阅须知.md"
+        (corpus_dir / filename).write_text(
+            "---\ntitle: 借阅须知\nsource: https://example.org/borrowing\n---\n\n"
+            "## 借阅期限\n\n普通图书的借阅期限为30天。\n",
+            encoding="utf-8",
+        )
+        (self.root / "cases.jsonl").write_text(serialize_eval_cases_jsonl([
+            EvalCase(
+                case_id="borrowing", split="dev", category="answer",
+                intent_group="borrowing_period", question="请问借出的图书多久必须归还？",
+                expected_action="answer",
+                evidence_refs=(EvidenceRef(filename, "借阅期限"),),
+                must_include_any=(("30天",),),
+            ),
+        ]), encoding="utf-8")
+        env_config, explicit_config = (self.root / f"{name}.json" for name in ("env", "explicit"))
+        slots = (
+            ("rag_embedding", "embedding"),
+            ("tier1_decision", "decision"),
+            ("tier2_rag_chat", "chat"),
+        )
+        for config in (env_config, explicit_config):
+            config.write_text(json.dumps({
+                "providers": [{"id": "test", "base_url": "https://example.org/v1", "api_key": "test-key"}],
+                "models": [
+                    {"id": slot, "provider_id": "test", "model_name": f"{config.stem}-{capability}",
+                     "capabilities": [capability]}
+                    for slot, capability in slots
+                ],
+                "slots": {slot: {"primary": slot} for slot, _ in slots},
+            }), encoding="utf-8")
+        dotenv = self.root / "eval.env"
+        dotenv.write_text(f"SUPPORT_MODELS_CONFIG_PATH={env_config}\n", encoding="utf-8")
+        out = self.root / "report.json"
+        index_dir = self.root / "index"
+        calls = []
+
+        def embed(resolved, texts, **kwargs):
+            calls.append(resolved.model.model_name)
+            return [[1.0, 0.0] for _ in texts]
+
+        def chat(resolved, messages, **kwargs):
+            calls.append(resolved.model.model_name)
+            if resolved.id == "tier1_decision":
+                return json.dumps({
+                    "route": {"choice": "public_qa", "confidence": 0.95},
+                    "preset_id": {"choice": "none", "confidence": 0.95},
+                    "campus": {"choice": "none", "confidence": 0.95},
+                })
+            return json.dumps({"outcome": "answered", "source_index": 1, "answer": "借阅期限为30天。"})
+
+        with (
+            patch.dict(os.environ, {"RAG_NLTK_DATA_DIR": str(self.root / "nltk")}, clear=True),
+            patch.object(cli, "load_env_map", load_env_map),
+            patch.object(llm_client, "_default_openai_embedding_caller", side_effect=embed),
+            patch.object(llm_client, "_default_openai_chat_caller", side_effect=chat),
+            redirect_stderr(io.StringIO()),
+        ):
+            router = llm_client.UnifiedModelRouter(ModelRegistry(env_config, env={}))
+            build_tier2_index(corpus_dir=corpus_dir, index_dir=index_dir, env={}, model_router=router)
+            argv = [*self.args, "--corpus", str(corpus_dir), "--index-dir", str(index_dir), "--out", str(out)]
+            for layer, env, flags, roles, stage in (
+                ("retrieval", {"SUPPORT_MODELS_CONFIG_PATH": str(env_config)},
+                 [], ["embedding"], "retrieval_hit@1"),
+                ("e2e", {}, ["--env-file", str(dotenv)],
+                 ["decision", "embedding", "chat"], "tier2_short"),
+            ):
+                for config in (env_config, explicit_config):
+                    with self.subTest(layer=layer, config=config.stem), patch.dict(os.environ, env):
+                        calls.clear()
+                        override = ["--models-config", str(config)] if config == explicit_config else []
+                        self.assertEqual(cli.main([*argv, "--layer", layer, *flags, *override]), 0)
+                        report = json.loads(out.read_text(encoding="utf-8"))
+                        self.assertEqual(report["cases"][0]["stage_path"], stage)
+                        self.assertEqual(report["cases"][0]["status"], "pass")
+                        self.assertEqual(calls, [f"{config.stem}-{role}" for role in roles])
+
+    def test_model_layers_report_config_errors_without_replacing_report(self) -> None:
+        out = self.root / "report.json"
+        for filename, contents, reason in (
+            ("missing.json", None, "file not found"),
+            ("invalid-json.json", b"{", "Expecting property name"),
+            ("invalid-config.json", b'{"providers": {}}', "providers 字段必须为数组"),
+        ):
+            config = self.root / filename
+            if contents is not None:
+                config.write_bytes(contents)
+            for layer, env, flags in (
+                ("retrieval", {"SUPPORT_MODELS_CONFIG_PATH": str(config)}, []),
+                ("e2e", {}, ["--models-config", str(config)]),
+            ):
+                with self.subTest(layer=layer, filename=filename):
+                    out.write_text('{"previous": true}', encoding="utf-8")
+                    with (
+                        patch.object(cli, "load_env_map", return_value=env),
+                        redirect_stderr(io.StringIO()) as stderr,
+                        self.assertRaises(SystemExit) as error,
+                    ):
+                        cli.main([*self.args, "--layer", layer, "--out", str(out), *flags])
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn(str(config), stderr.getvalue())
+                    self.assertIn(reason, stderr.getvalue())
+                    self.assertEqual(out.read_text(encoding="utf-8"), '{"previous": true}')
+
+    def test_deterministic_ignores_model_paths(self) -> None:
+        (self.root / "cases.jsonl").write_text(serialize_eval_cases_jsonl([
+            EvalCase(
+                case_id="emergency", split="dev", category="filter_guard",
+                intent_group="emergency_fire", question="图书馆起火了！",
+                expected_action="emergency",
+            ),
+        ]), encoding="utf-8")
+        missing = self.root / "missing.json"
+        with patch.dict(os.environ, {"SUPPORT_MODELS_CONFIG_PATH": str(missing)}, clear=True):
+            self.assertEqual(cli.main([
+                *self.args, "--layer", "deterministic", "--models-config", str(missing), "--json",
+            ]), 0)
+        self.assertTrue(json.loads(self.stdout.getvalue())["passed"])
 
     def test_eval_limits_reject_over_limit_before_reading_cases(self) -> None:
         missing_cases = self.root / "missing.jsonl"

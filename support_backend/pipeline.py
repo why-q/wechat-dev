@@ -36,7 +36,7 @@ from .filters import (
     default_same_case_matcher,
     HUMAN_HANDOFF_REPLY,
 )
-from .media import MediaValidationError, validate_image_bytes
+from .media import MediaValidationError, finish_pending_uploads, validate_image_bytes
 from .runtime_logs import (
     format_exception_detail,
     log_debug,
@@ -1059,8 +1059,8 @@ class SupportPipeline:
             with self.store._lock:
                 if raw_bytes is None or cancelled.is_set() or self.store.maintenance_epoch != expected_epoch:
                     return
-                stored = media_store.save_bytes(raw_bytes)
-                updated = False
+                stored = media_store.save_bytes(raw_bytes, pending=True)
+                storage_names = (stored.storage_name,)
                 try:
                     updated = self.store.update_media_attachment_fetched(
                         attachment_id,
@@ -1074,12 +1074,10 @@ class SupportPipeline:
                         expected_event_seq=seq,
                         expected_wechat_media_id=wechat_media_id,
                     )
-                finally:
-                    if not updated:
-                        try:
-                            media_store.delete_files([stored.storage_name])
-                        except Exception:
-                            pass
+                except Exception:
+                    finish_pending_uploads(media_store.root_dir, storage_names, committed=False)
+                    raise
+                finish_pending_uploads(media_store.root_dir, storage_names, committed=updated)
             if not updated:
                 return
             log_info(
@@ -1967,7 +1965,10 @@ class SupportPipeline:
                     del self._pending_staff_sends[completion]
                 completion.set_result(None)
 
-    async def _staff_send_in_thread(self, fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+    async def _staff_send_in_thread(
+        self, fn: Callable[..., _T], /, *args: Any,
+        on_cancelled_finish: Callable[[], object] | None = None, **kwargs: Any,
+    ) -> _T:
         call = partial(copy_context().run, fn, *args, **kwargs)
         worker = asyncio.get_running_loop().run_in_executor(None, call)
         try:
@@ -1979,11 +1980,16 @@ class SupportPipeline:
                 self._pending_staff_sends[completion] = worker
 
             def finish(result: asyncio.Future[_T]) -> None:
-                if not result.cancelled():
-                    result.exception()
-                with self._staff_send_guard:
-                    del self._pending_staff_sends[completion]
-                completion.set_result(None)
+                try:
+                    if not result.cancelled():
+                        result.exception()
+                    # Startup recovery settles interrupted sends after shutdown.
+                    if on_cancelled_finish is not None and not self._stop_requested:
+                        on_cancelled_finish()
+                finally:
+                    with self._staff_send_guard:
+                        del self._pending_staff_sends[completion]
+                    completion.set_result(None)
 
             worker.add_done_callback(finish)
             raise
@@ -2389,7 +2395,8 @@ class SupportPipeline:
                             wechat_media_id = raw_media_id.strip()
                             break
                     try:
-                        stored = media_store.save_bytes(image_bytes, outbound_wechat_only=True)
+                        stored = media_store.save_bytes(image_bytes, outbound_wechat_only=True, pending=True)
+                        storage_names = (stored.storage_name,)
                         try:
                             att_id = self.store.create_outbound_image_attachment(
                                 account_id=account_id,
@@ -2402,11 +2409,9 @@ class SupportPipeline:
                                 fetch_status="ready",
                             )
                         except Exception:
-                            try:
-                                media_store.delete_files([stored.storage_name])
-                            except Exception:
-                                pass
+                            finish_pending_uploads(media_store.root_dir, storage_names, committed=False)
                             raise
+                        finish_pending_uploads(media_store.root_dir, storage_names, committed=True)
                     except Exception as exc:
                         log_warning(
                             "outbound",
@@ -2622,14 +2627,11 @@ class SupportPipeline:
         seq: int | None = None,
         batch_id: int | None = None,
         case_id: int | None = None,
+        expected_department: str | None = None,
         expected_maintenance_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Claim a stored shadow reply before sending it through custom/send."""
         epoch = self.store.maintenance_epoch if expected_maintenance_epoch is None else expected_maintenance_epoch
-        if trigger_kind == "campus_clarify" and case_id is not None:
-            case = await asyncio.to_thread(self.store.get_recent_campus_case, account_id, reader_id)
-            if case is None or case["case_id"] != case_id or case["campus"] is not None or case["campus_asked_at_epoch"] is not None:
-                return {"ok": False, "reply_id": reply_id, "status": "shadow", "errcode": None, "errmsg": "campus_question_stale"}
         reader_hash = mask_reader_id(reader_id)
         send = self.send_text_fn
         if send is None:
@@ -2658,13 +2660,25 @@ class SupportPipeline:
                 "errcode": None,
                 "errmsg": "send_client_unavailable",
             }
-        claimed, status = self.store.claim_shadow_reply(reply_id, expected_epoch=epoch)
+        claimed, status, campus_case_id = self.store.claim_shadow_reply(
+            reply_id, expected_epoch=epoch, expected_department=expected_department,
+        )
         if not claimed:
-            return {"ok": False, "reply_id": reply_id, "status": status, "errcode": None, "errmsg": "shadow_not_claimed"}
+            errmsg = "shadow_not_claimed"
+            if status == "campus_question_stale":
+                errmsg = status
+                status = "shadow"
+            return {"ok": False, "reply_id": reply_id, "status": status, "errcode": None, "errmsg": errmsg}
+        # Keep transfers blocked while a cancelled campus send is still in the transport thread.
+        cancelled_finish = (
+            partial(self.store.finish_unsent_shadow_reply, reply_id, expected_epoch=epoch, errmsg="delivery_unconfirmed")
+            if campus_case_id is not None else None
+        )
         try:
-            result = await self._staff_send_in_thread(send, reader_id, content)
+            result = await self._staff_send_in_thread(send, reader_id, content, on_cancelled_finish=cancelled_finish)
         except asyncio.CancelledError:
-            self.store.finish_unsent_shadow_reply(reply_id, expected_epoch=epoch, errmsg="delivery_unconfirmed")
+            if cancelled_finish is None:
+                self.store.finish_unsent_shadow_reply(reply_id, expected_epoch=epoch, errmsg="delivery_unconfirmed")
             raise
         except Exception as exc:
             self.store.finish_unsent_shadow_reply(reply_id, expected_epoch=epoch, errmsg=type(exc).__name__)
@@ -2717,7 +2731,7 @@ class SupportPipeline:
                 duration_ms=duration_ms,
                 operator_username=operator_username,
                 expected_epoch=epoch,
-                campus_case_id=case_id if trigger_kind == "campus_clarify" else None,
+                campus_case_id=campus_case_id,
             )
         else:
             rejected = errcode not in (None, 0)

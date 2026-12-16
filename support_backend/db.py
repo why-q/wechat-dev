@@ -108,6 +108,7 @@ STAFF_FEEDBACK_TITLE_MAX_LEN = 120
 STAFF_FEEDBACK_CONTENT_MAX_LEN = 4000
 STAFF_FEEDBACK_CONTEXT_MAX_LEN = 200
 STAFF_FEEDBACK_REPLY_MAX_LEN = 2000
+_STAFF_FEEDBACK_DELETE_KEY_PREFIX = "staff_feedback_delete:"
 # FK-safe child-before-parent deletion order for clearing operational conversation & triage history.
 OPERATIONAL_HISTORY_TABLES: tuple[str, ...] = (
     "media_attachments",
@@ -590,6 +591,7 @@ class SupportStore:
                         "恢复图片暂存清理失败，将在下次启动重试",
                         detail={"errno": exc.errno}, store=self,
                     )
+            self._recover_staff_feedback_deletes()
         except BaseException:
             self._conn.close()
             raise
@@ -4629,26 +4631,50 @@ class SupportStore:
                     reason=reason,
                 )
 
-    def claim_shadow_reply(self, reply_id: int, *, expected_epoch: int) -> tuple[bool, str]:
-        """Reserve one draft for transmission and report its current status."""
+    def _campus_question_sending_locked(self, case_id: int, account_id: str, reader_id: str) -> bool:
+        return self._conn.execute(
+            """SELECT 1 FROM outbound_replies
+               WHERE trigger_kind = 'campus_clarify' AND trigger_ref_id = ?
+                 AND account_id = ? AND reader_id = ? AND status = 'sending' LIMIT 1""",
+            (case_id, account_id, reader_id),
+        ).fetchone() is not None
+
+    def claim_shadow_reply(
+        self, reply_id: int, *, expected_epoch: int, expected_department: str | None = None,
+    ) -> tuple[bool, str, int | None]:
+        """Reserve a draft and return its status and any claimed campus case ID."""
         with self._lock, self._conn:
             if self._maintenance_epoch != expected_epoch:
-                return False, "cancelled"
+                return False, "cancelled", None
+            self._conn.execute("BEGIN IMMEDIATE")
+            reply = self._conn.execute(
+                """SELECT account_id, reader_id, trigger_kind, trigger_ref_id, status
+                   FROM outbound_replies WHERE reply_id = ?""",
+                (reply_id,),
+            ).fetchone()
+            if reply is None or reply["status"] != "shadow":
+                return False, reply["status"] if reply is not None else "missing", None
             now = self._clock()
-            cursor = self._conn.execute(
-                """
-                UPDATE outbound_replies
-                SET status = 'sending', created_at_epoch = ?, created_at_utc = ?
-                WHERE reply_id = ? AND status = 'shadow'
-                """,
+            campus_case_id = None
+            if reply["trigger_kind"] == "campus_clarify":
+                account_id, reader_id = reply["account_id"], reply["reader_id"]
+                case = self._recent_campus_case_locked(account_id, reader_id, now, 1800)
+                if case is None or case["case_id"] != reply["trigger_ref_id"]:
+                    return False, "campus_question_stale", None
+                if expected_department is not None and (not expected_department or case["department"] != expected_department):
+                    return False, "permission_denied", None
+                if case["campus"] is not None or case["campus_asked_at_epoch"] is not None:
+                    return False, "campus_question_stale", None
+                campus_case_id = case["case_id"]
+                if self._campus_question_sending_locked(campus_case_id, account_id, reader_id):
+                    return False, "sending", None
+            self._conn.execute(
+                """UPDATE outbound_replies
+                   SET status = 'sending', created_at_epoch = ?, created_at_utc = ?
+                   WHERE reply_id = ?""",
                 (now, _utc_iso(now), reply_id),
             )
-            if cursor.rowcount:
-                return True, "sending"
-            row = self._conn.execute(
-                "SELECT status FROM outbound_replies WHERE reply_id = ?", (reply_id,),
-            ).fetchone()
-            return False, row["status"] if row is not None else "missing"
+            return True, "sending", campus_case_id
 
     def finish_unsent_shadow_reply(
         self,
@@ -10017,7 +10043,7 @@ class SupportStore:
         actor: str, reason: str, is_admin: bool, now_val: float, expected_version: int | None,
     ) -> dict[str, Any] | None:
         row = self._conn.execute(
-            "SELECT department, transfer_version FROM staff_cases WHERE case_id = ?", (case_id,)
+            "SELECT account_id, reader_id, department, transfer_version FROM staff_cases WHERE case_id = ?", (case_id,)
         ).fetchone()
         if row is None:
             return None
@@ -10030,6 +10056,8 @@ class SupportStore:
             or (expected_version is not None and expected_version != int(row["transfer_version"]))
             or (current != "circulation" and (target_department != "circulation" or not reason))
             or (current == "circulation" and target_department == "circulation")):
+            return None
+        if self._campus_question_sending_locked(case_id, row["account_id"], row["reader_id"]):
             return None
         cursor = self._conn.execute(
             "UPDATE staff_cases SET department = ?, transfer_version = transfer_version + 1 WHERE case_id = ? AND department = ? AND transfer_version = ?",
@@ -13704,6 +13732,15 @@ class SupportStore:
                 return None
             return self._hydrate_staff_feedback_rows_locked([row])[0]
 
+    def list_staff_feedback_media_storage_names(self) -> list[str]:
+        """Return distinct storage names referenced by staff feedback attachments."""
+        with self._lock:
+            return [
+                str(row[0]) for row in self._conn.execute(
+                    "SELECT DISTINCT storage_name FROM staff_feedback_attachments"
+                )
+            ]
+
     def get_staff_feedback_attachment(self, attachment_id: int) -> dict[str, Any] | None:
         """Return attachment metadata joined with parent feedback submitter and status."""
         aid = int(attachment_id)
@@ -13981,6 +14018,61 @@ class SupportStore:
         with self._lock, self._conn:
             return self._mark_staff_feedback_replies_seen_locked(clean_user)
 
+    def _staff_feedback_storage_names_locked(self, feedback_id: int) -> list[str]:
+        return [row[0] for row in self._conn.execute(
+            "SELECT storage_name FROM staff_feedback_attachments WHERE feedback_id = ? ORDER BY attachment_id",
+            (feedback_id,),
+        )]
+
+    def _recover_staff_feedback_deletes(self, feedback_id: int | None = None) -> None:
+        media = self.staff_feedback_media_store
+        if media is None:
+            return
+        failure: OSError | sqlite3.Error | None = None
+        try:
+            with self._lock:
+                # Hold SQLite's writer lock while deciding whether staged files belong to a committed delete.
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if feedback_id is None:
+                        ids = media.staged_delete_ids()
+                        ids.update(int(row[0][len(_STAFF_FEEDBACK_DELETE_KEY_PREFIX):]) for row in self._conn.execute(
+                            "SELECT key FROM schema_meta WHERE key GLOB ?",
+                            (_STAFF_FEEDBACK_DELETE_KEY_PREFIX + "*",),
+                        ))
+                    else:
+                        ids = (feedback_id,)
+                    changed = False
+                    for fid in ids:
+                        key = f"{_STAFF_FEEDBACK_DELETE_KEY_PREFIX}{fid}"
+                        record = self._conn.execute("SELECT value FROM schema_meta WHERE key = ?", (key,)).fetchone()
+                        names = json.loads(record[0]) if record else self._staff_feedback_storage_names_locked(fid)
+                        try:
+                            if names:
+                                media.finish_staged_delete(fid, names, committed=record is not None)
+                        except OSError as exc:
+                            if failure is None:
+                                failure = exc
+                            continue
+                        if record is not None:
+                            changed |= self._conn.execute("DELETE FROM schema_meta WHERE key = ?", (key,)).rowcount > 0
+                    if changed:
+                        self._conn.commit()
+                    else:
+                        self._conn.rollback()
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.rollback()
+                    raise
+        except (OSError, sqlite3.Error) as exc:
+            failure = exc
+        if failure is not None:
+            log_warning(
+                "storage", "staff_feedback.delete_recovery_failed",
+                "馆员反馈附件暂存处理失败，将在重试删除或下次启动时继续处理",
+                detail={"feedback_id": feedback_id, "errno": getattr(failure, "errno", None)}, store=self,
+            )
+
     def delete_staff_feedback(
         self,
         feedback_id: int,
@@ -13988,37 +14080,42 @@ class SupportStore:
         only_if_submitter: str | None = None,
         only_if_open: bool = False,
     ) -> tuple[bool, list[str]]:
-        """Delete feedback and its index only after all attachment files have been cleaned up."""
+        """Stage attachments, commit feedback deletion, then clean up the staged files."""
         fid = int(feedback_id)
         if fid < 1:
             return False, []
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            row = self._conn.execute(
-                "SELECT submitter_username, status FROM staff_feedback_items WHERE feedback_id = ?",
-                (fid,),
-            ).fetchone()
-            if row is None:
-                return False, []
-            if only_if_submitter is not None and str(row["submitter_username"] or "") != str(only_if_submitter).strip():
-                return False, []
-            if only_if_open and str(row["status"] or "") != "open":
-                return False, []
-            att_rows = self._conn.execute(
-                "SELECT storage_name FROM staff_feedback_attachments WHERE feedback_id = ? ORDER BY attachment_id",
-                (fid,),
-            ).fetchall()
-            storage_names = [r["storage_name"] for r in att_rows]
-            if storage_names:
-                media_store = self.staff_feedback_media_store
-                if media_store is None:
-                    raise OSError("staff_feedback_media_store_unavailable")
-                media_store.delete_files(storage_names, strict=True)
-            self._conn.execute(
-                "DELETE FROM staff_feedback_items WHERE feedback_id = ?",
-                (fid,),
-            )
-        return True, storage_names
+        storage_names: list[str] = []
+        with self._lock:
+            try:
+                with self._conn:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    row = self._conn.execute(
+                        "SELECT submitter_username, status FROM staff_feedback_items WHERE feedback_id = ?",
+                        (fid,),
+                    ).fetchone()
+                    if row is not None:
+                        if only_if_submitter is not None and row["submitter_username"] != only_if_submitter.strip():
+                            return False, []
+                        if only_if_open and row["status"] != "open":
+                            return False, []
+                        storage_names = self._staff_feedback_storage_names_locked(fid)
+                        if storage_names:
+                            media = self.staff_feedback_media_store
+                            if media is None:
+                                raise OSError("staff_feedback_media_store_unavailable")
+                            media.stage_delete(fid, storage_names)
+                            self._conn.execute(
+                                "INSERT INTO schema_meta(key, value) VALUES (?, ?)",
+                                (f"{_STAFF_FEEDBACK_DELETE_KEY_PREFIX}{fid}", json.dumps(storage_names)),
+                            )
+                        self._conn.execute("DELETE FROM staff_feedback_items WHERE feedback_id = ?", (fid,))
+            except BaseException:
+                if storage_names:
+                    self._recover_staff_feedback_deletes(fid)
+                raise
+            if storage_names or row is None:
+                self._recover_staff_feedback_deletes(fid)
+        return row is not None, storage_names
 
     def poll_staff_feedback_notifications(
         self,
