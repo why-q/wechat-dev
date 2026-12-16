@@ -26,6 +26,11 @@ from support_backend import (
 from support_backend.dashboard import create_dashboard_router
 from support_backend.filters import FilterDecision, classify_message
 
+try:
+    from tests.test_dashboard_rag import _editor_revision
+except ImportError:
+    from test_dashboard_rag import _editor_revision
+
 
 class _CookieASGIClient:
     def __init__(self, app: FastAPI):
@@ -1947,6 +1952,8 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         self.assertTrue(any("冲突" in r for r in rejected_draft["ai_review_reasons"]))
 
         # 2) Concurrent publish vs direct admin preset edit adding the same alias
+        editor_url = "/dashboard/admin/rag/presets/edit?preset_id=preset_hours&tab=presets"
+        initial_editor = self.client.request("GET", editor_url, headers={"cookie": admin_cookie})
         d_c = self.store.create_preset_draft(
             source_question="朗读亭预约",
             staff_reply="朗读亭在一楼大厅，刷校园卡免费使用，每次 30 分钟。",
@@ -2006,6 +2013,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
                     "preset_id": "preset_hours",
                     "tab": "presets",
                     "action": "save",
+                    "revision": _editor_revision(initial_editor.text),
                     "markdown_content": edit_md,
                 }
             ).encode()
@@ -2042,6 +2050,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         )
         drb_id = int(d_rb["draft_id"])
         before_hours_md = (self.dynamic_presets / "1. 开馆时间.md").read_text(encoding="utf-8")
+        updated_editor = self.client.request("GET", editor_url, headers={"cookie": admin_cookie})
 
         with mock.patch.object(self.responder, "reload_presets", side_effect=ValueError("simulated collision")):
             rb_pub = self.client.request(
@@ -2068,6 +2077,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
                         "preset_id": "preset_hours",
                         "tab": "presets",
                         "action": "save",
+                        "revision": _editor_revision(updated_editor.text),
                         "markdown_content": (
                             '---\n'
                             'id: "preset_hours"\n'

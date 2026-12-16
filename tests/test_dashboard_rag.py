@@ -1067,6 +1067,7 @@ class DashboardRagTests(unittest.TestCase):
                     "preset_id": "opening-hours",
                     "tab": "presets",
                     "action": "save",
+                    "revision": _editor_revision(edit_get.text),
                     "markdown_content": invalid_md,
                 }
             ).encode("utf-8"),
@@ -1105,6 +1106,7 @@ class DashboardRagTests(unittest.TestCase):
                     "preset_id": "opening-hours",
                     "tab": "presets",
                     "action": "validate",
+                    "revision": _editor_revision(edit_get.text),
                     "markdown_content": valid_md,
                 }
             ).encode("utf-8"),
@@ -1130,6 +1132,7 @@ class DashboardRagTests(unittest.TestCase):
                     "preset_id": "opening-hours",
                     "tab": "presets",
                     "action": "save",
+                    "revision": _editor_revision(val_ok.text),
                     "markdown_content": valid_md,
                 }
             ).encode("utf-8"),
@@ -1193,6 +1196,10 @@ class DashboardRagTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.app.state.support_responder.policy_catalog = PolicyCatalog.from_dir(policies_dir)
+        editor = self.client.https_request(
+            "GET", "/dashboard/admin/rag/presets/edit", query="preset_id=opening-hours", headers=self.admin_auth
+        )
+        revision = _editor_revision(editor.text)
 
         blocked_cases = (
             (
@@ -1237,6 +1244,7 @@ class DashboardRagTests(unittest.TestCase):
                             "preset_id": "opening-hours",
                             "tab": "presets",
                             "action": action,
+                            "revision": revision,
                             "markdown_content": bad_md,
                         }
                     ).encode("utf-8"),
@@ -1271,6 +1279,7 @@ class DashboardRagTests(unittest.TestCase):
                     "preset_id": "opening-hours",
                     "tab": "presets",
                     "action": "save",
+                    "revision": revision,
                     "markdown_content": allowlisted_md,
                 }
             ).encode("utf-8"),

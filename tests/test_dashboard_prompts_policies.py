@@ -42,9 +42,9 @@ from support_backend.rag_pipeline import RagPromotionManager
 from support_backend.templates import TemplateCatalog
 
 try:
-    from tests.test_dashboard_rag import _HttpsASGIClient, _multipart_body
+    from tests.test_dashboard_rag import _HttpsASGIClient, _editor_revision, _multipart_body
 except ImportError:
-    from test_dashboard_rag import _HttpsASGIClient, _multipart_body
+    from test_dashboard_rag import _HttpsASGIClient, _editor_revision, _multipart_body
 
 
 _PUBLIC_ORIGIN = "https://dashboard.example.test"
@@ -342,6 +342,13 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
         self.assertIn("site_branding", pol_search.text)
         self.assertNotIn("learned_guardrails", pol_search.text)
 
+    def _asset_revision(self, tab: str, **query: str) -> str:
+        editor = self.client.https_request(
+            "GET", f"/dashboard/admin/rag/{tab}/edit", query=urlencode(query), headers=self.admin_auth
+        )
+        self.assertEqual(editor.status_code, 200)
+        return _editor_revision(editor.text)
+
     def test_prompt_crud_validation_protection_reset_delete_and_reload(self) -> None:
         # Prompts tab lists all 8 system slots and never shows delete button for system slots.
         prompts_tab = self.client.https_request("GET", "/dashboard/admin/rag", query="tab=prompts", headers=self.admin_auth)
@@ -383,6 +390,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
                     "prompt_id": "tier2_rag_synthesis",
                     "tab": "prompts",
                     "action": "save",
+                    "revision": _editor_revision(r_get_edit.text),
                     "markdown_content": bad_tier2_md,
                 }
             ).encode("utf-8"),
@@ -413,6 +421,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
                     "prompt_id": "tier1_decision",
                     "tab": "prompts",
                     "action": "save",
+                    "revision": self._asset_revision("prompts", prompt_id="tier1_decision"),
                     "markdown_content": bad_t1_md,
                 }
             ).encode("utf-8"),
@@ -441,6 +450,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
                     "prompt_id": "clarify_question",
                     "tab": "prompts",
                     "action": "save",
+                    "revision": self._asset_revision("prompts", prompt_id="clarify_question"),
                     "markdown_content": good_clarify_md,
                 }
             ).encode("utf-8"),
@@ -536,6 +546,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
             self._assert_csp_clean(r.text, r.headers)
 
         # Reject ReDoS regex in learned_guardrails (422).
+        learned_revision = self._asset_revision("policies", policy_id="learned_guardrails")
         bad_redos_cfg = dict(SYSTEM_POLICY_MAP["learned_guardrails"].default_config)
         bad_redos_cfg["personal_case_patterns"] = [r"(a+)+$"]
         bad_redos_md = render_policy_markdown(
@@ -555,6 +566,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
                     "policy_id": "learned_guardrails",
                     "tab": "policies",
                     "action": "save",
+                    "revision": learned_revision,
                     "markdown_content": bad_redos_md,
                 }
             ).encode("utf-8"),
@@ -584,6 +596,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
                     "policy_id": "learned_guardrails",
                     "tab": "policies",
                     "action": "save",
+                    "revision": learned_revision,
                     "markdown_content": bad_bounds_md,
                 }
             ).encode("utf-8"),
@@ -612,6 +625,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
                     "policy_id": "site_branding",
                     "tab": "policies",
                     "action": "save",
+                    "revision": self._asset_revision("policies", policy_id="site_branding"),
                     "markdown_content": bad_brand_md,
                 }
             ).encode("utf-8"),
@@ -640,6 +654,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
                     "policy_id": "learned_guardrails",
                     "tab": "policies",
                     "action": "save",
+                    "revision": learned_revision,
                     "markdown_content": good_md,
                 }
             ).encode("utf-8"),
@@ -736,6 +751,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
                     "policy_id": "site_branding",
                     "tab": "policies",
                     "action": "save",
+                    "revision": self._asset_revision("policies", policy_id="site_branding"),
                     "markdown_content": brand_md,
                 }
             ).encode("utf-8"),

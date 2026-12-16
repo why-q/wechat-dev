@@ -9,7 +9,7 @@ Inspects all knowledge layers without invoking embedding/LLM APIs:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -302,7 +302,7 @@ RAG_DRAWER_SCRIPT: str = (
             loadEditor(dialog, edit.href);
             return;
         }
-        const back = event.target.closest('[data-rag-inline-editor] .rag-editor-back, [data-rag-inline-editor] .rag-editor-actions a');
+        const back = event.target.closest('[data-rag-inline-editor] .rag-editor-back, [data-rag-inline-editor] .rag-editor-actions a:not([target="_blank"])');
         if (back) {
             event.preventDefault();
             back.closest('dialog').close();
@@ -3017,13 +3017,17 @@ def save_edited_preset_markdown(
     dynamic_presets_dir: Path,
     preset_id: str,
     raw_markdown: str,
+    expected_revision: str,
     policy_catalog: PolicyCatalog | None = None,
-) -> tuple[bool, PresetMarkdownValidation | None]:
-    """Validate preset Markdown strictly first, then atomically save dynamic preset overlay."""
+    reload_presets: Callable[[], object] | None = None,
+) -> tuple[bool, PresetMarkdownValidation]:
+    """Check the editor snapshot and atomically save while the caller holds the preset lock."""
     loaded = read_preset_markdown_by_id(corpus_dir, dynamic_presets_dir, preset_id)
     if loaded is None:
-        return False, None
-    preset, _, catalog = loaded
+        raise MarkdownEditConflictError
+    preset, current, catalog = loaded
+    if markdown_edit_revision(current, is_dynamic=preset.is_dynamic) != expected_revision:
+        raise MarkdownEditConflictError
     validation = validate_preset_markdown(
         raw_markdown,
         expected_preset_id=preset.preset_id,
@@ -3046,6 +3050,8 @@ def save_edited_preset_markdown(
         )
         eff_static, eff_dynamic = resolve_active_presets_dirs(corpus_dir, dynamic_presets_dir)
         PresetCatalog.from_corpus_dirs(eff_static, eff_dynamic)
+        if reload_presets is not None:
+            reload_presets()
     except ValueError:
         try:
             restore_dynamic_preset_files(
@@ -5029,17 +5035,23 @@ def render_admin_rag_page(
     )
 
 
-def _render_markdown_edit_conflict(filename: str, tab: str, editor: str) -> tuple[str, str]:
+def _render_markdown_edit_conflict(
+    asset_id: str, tab: str, editor: str, *, id_field: str = "filename"
+) -> tuple[str, str]:
     notice = render_notice_html(
         "保存冲突。文档已更新、移除，或此页面缺少版本。请打开最新版本，合并本页修改后再保存。",
         "error",
     )
-    href = f"/dashboard/admin/rag/{editor}/edit?filename={quote(filename, safe='')}&tab={tab}"
+    href = f"/dashboard/admin/rag/{editor}/edit?{id_field}={quote(asset_id, safe='')}&tab={tab}"
     reopen = (
         f'<a class="button button--primary" href="{_esc(href)}" target="_blank" rel="noopener">'
         '在新标签页打开最新版本</a>'
     )
     return notice, reopen
+
+
+def _render_asset_save_error() -> str:
+    return render_notice_html("无法确认保存结果。草稿已保留，请先打开最新版本核对保存状态。", "error")
 
 
 def render_staged_markdown_editor_page(
@@ -5178,9 +5190,13 @@ def render_preset_markdown_editor_page(
     validation: PresetMarkdownValidation | None = None,
     attempted_save: bool = False,
     create_mode: bool = False,
+    asset_id: str = "",
+    revision: str = "",
+    edit_conflict: bool = False,
+    save_error: bool = False,
 ) -> str:
     """Render admin editor for creating or editing a `1.` fixed-answer preset card."""
-    is_create = bool(create_mode or preset is None)
+    is_create = create_mode or (preset is None and not asset_id)
     safe_tab = return_tab if return_tab in VALID_RAG_TABS else "presets"
     back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
     if is_create:
@@ -5188,12 +5204,15 @@ def render_preset_markdown_editor_page(
         source_label = "确定性校验通过后直接写入动态预设并热重载"
         heading_title = "新建标准答案卡片（1.*）"
         preset_id_val = ""
-    else:
-        assert preset is not None
+    elif preset is not None:
         file_name = preset.source_path.name if preset.source_path is not None else f"1. {preset.title}.md"
         source_label = "动态热更" if preset.is_dynamic else "内置静态（保存后将以动态覆盖热重载）"
         heading_title = f"编辑固定答案卡片：{preset.title}"
         preset_id_val = preset.preset_id
+    else:
+        file_name = preset_id_val = asset_id
+        source_label = ""
+        heading_title = "编辑固定答案卡片"
 
     validation_html = ""
     if validation is not None:
@@ -5275,6 +5294,13 @@ def render_preset_markdown_editor_page(
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
+    if edit_conflict:
+        validation_html, action_buttons = _render_markdown_edit_conflict(
+            preset_id_val, safe_tab, "presets", id_field="preset_id"
+        )
+    elif save_error:
+        validation_html = _render_asset_save_error()
+
     id_badge = (
         f'<code class="rag-file-code" title="{_esc(preset_id_val)}">{_esc(preset_id_val)}</code>'
         if preset_id_val
@@ -5298,6 +5324,7 @@ def render_preset_markdown_editor_page(
         f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
         f'<input type="hidden" name="preset_id" value="{_esc(preset_id_val)}">'
         f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<input type="hidden" name="revision" value="{_esc(revision)}">'
         f'<textarea id="rag-preset-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="固定答案卡片 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
@@ -5473,13 +5500,17 @@ def render_template_markdown_editor_page(
     validation: TemplateMarkdownValidation | None = None,
     attempted_save: bool = False,
     create_mode: bool = False,
+    asset_id: str = "",
+    revision: str = "",
+    edit_conflict: bool = False,
+    save_error: bool = False,
 ) -> str:
     """Render admin editor for a system or custom fixed-reply template (`templates/*.md`)."""
-    is_create = bool(create_mode or template is None)
+    is_create = create_mode or (template is None and not asset_id)
     safe_tab = return_tab if return_tab in VALID_RAG_TABS else "templates"
     back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
-    tpl_id = "" if is_create else template.template_id
-    is_system = (not is_create) and (not template.is_custom)
+    tpl_id = "" if is_create else (template.template_id if template is not None else asset_id)
+    is_system = not is_create and template is not None and not template.is_custom
     body_limit = template_body_byte_limit(tpl_id)
 
     validation_html = ""
@@ -5533,8 +5564,15 @@ def render_template_markdown_editor_page(
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
+    if edit_conflict:
+        validation_html, action_buttons = _render_markdown_edit_conflict(
+            tpl_id, safe_tab, "templates", id_field="template_id"
+        )
+    elif save_error:
+        validation_html = _render_asset_save_error()
+
     reset_block = ""
-    if is_system and template is not None and template.is_modified_from_default:
+    if not edit_conflict and is_system and template is not None and template.is_modified_from_default:
         reset_block = action_dialog(
             "rag-editor-template-reset", "恢复系统默认文案",
             '<form method="post" action="/dashboard/admin/rag/templates/edit">'
@@ -5549,7 +5587,8 @@ def render_template_markdown_editor_page(
         if is_system
         else '<span class="rag-tier-tag rag-tier-tag--preset">自定义固定模板（不会自动发送）</span>'
     )
-    heading = "新建自定义固定模板" if is_create else f"编辑固定模板：{template.title}"
+    title = template.title if template is not None else tpl_id
+    heading = "新建自定义固定模板" if is_create else f"编辑固定模板：{title}"
     editor_panel = (
         '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
@@ -5568,6 +5607,7 @@ def render_template_markdown_editor_page(
         f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
         f'<input type="hidden" name="template_id" value="{_esc(tpl_id)}">'
         f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<input type="hidden" name="revision" value="{_esc(revision)}">'
         f'<textarea id="rag-template-md-editor" class="rag-editor-textarea" name="markdown_content" rows="20" spellcheck="false" required aria-label="固定模板 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
@@ -5588,12 +5628,16 @@ def render_filter_rule_editor_page(
     is_seed_rule: bool = False,
     test_sample: str = "",
     test_result: Mapping[str, Any] | None = None,
+    asset_id: str = "",
+    revision: str = "",
+    edit_conflict: bool = False,
+    save_error: bool = False,
 ) -> str:
     """Render admin editor for a filter rule (`filters/*.md`) with draft live tester and regression gate."""
-    is_create = bool(create_mode or rule is None)
+    is_create = create_mode or (rule is None and not asset_id)
     safe_tab = return_tab if return_tab in VALID_RAG_TABS else "filters"
     back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
-    rule_id_val = "" if is_create else rule.rule_id
+    rule_id_val = "" if is_create else (rule.rule_id if rule is not None else asset_id)
 
     has_regression_failures = bool(validation is not None and validation.regression_failures)
     validation_html = ""
@@ -5665,6 +5709,13 @@ def render_filter_rule_editor_page(
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
+    if edit_conflict:
+        validation_html, action_buttons = _render_markdown_edit_conflict(
+            rule_id_val, safe_tab, "filters", id_field="rule_id"
+        )
+    elif save_error:
+        validation_html = _render_asset_save_error()
+
     skip_reg_html = ""
     if has_regression_failures or regression_error:
         skip_label = (
@@ -5687,11 +5738,12 @@ def render_filter_rule_editor_page(
             '<button class="button" type="submit" name="action" value="reset">确认恢复默认</button>'
             "</form>",
         )
-        if (not is_create and is_seed_rule)
+        if not is_create and not edit_conflict and is_seed_rule
         else ""
     )
 
-    heading = "新建消息过滤规则" if is_create else f"编辑过滤规则：{rule.title}"
+    title = rule.title if rule is not None else rule_id_val
+    heading = "新建消息过滤规则" if is_create else f"编辑过滤规则：{title}"
     draft_tester = _render_filter_tester_panel(
         title="使用当前编辑草稿实时试测（不保存、不写入数据库）",
         sample_text=test_sample,
@@ -5718,6 +5770,7 @@ def render_filter_rule_editor_page(
         f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
         f'<input type="hidden" name="rule_id" value="{_esc(rule_id_val)}">'
         f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<input type="hidden" name="revision" value="{_esc(revision)}">'
         f'<textarea id="rag-filter-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="过滤规则 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f"{skip_reg_html}"
         f'<div class="rag-editor-actions">{action_buttons}</div>'
@@ -5774,13 +5827,17 @@ def render_prompt_markdown_editor_page(
     validation: PromptMarkdownValidation | None = None,
     attempted_save: bool = False,
     create_mode: bool = False,
+    asset_id: str = "",
+    revision: str = "",
+    edit_conflict: bool = False,
+    save_error: bool = False,
 ) -> str:
     """Render admin editor for a system or custom LLM prompt (`prompts/*.md`)."""
-    is_create = bool(create_mode or prompt is None)
+    is_create = create_mode or (prompt is None and not asset_id)
     safe_tab = return_tab if return_tab in VALID_RAG_TABS else "prompts"
     back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
-    prompt_id_val = "" if is_create else prompt.prompt_id
-    is_system = (not is_create) and (not prompt.is_custom)
+    prompt_id_val = "" if is_create else (prompt.prompt_id if prompt is not None else asset_id)
+    is_system = not is_create and prompt is not None and not prompt.is_custom
 
     validation_html = ""
     if validation is not None:
@@ -5816,8 +5873,15 @@ def render_prompt_markdown_editor_page(
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
+    if edit_conflict:
+        validation_html, action_buttons = _render_markdown_edit_conflict(
+            prompt_id_val, safe_tab, "prompts", id_field="prompt_id"
+        )
+    elif save_error:
+        validation_html = _render_asset_save_error()
+
     reset_block = ""
-    if is_system and prompt is not None and prompt.is_modified_from_default:
+    if not edit_conflict and is_system and prompt is not None and prompt.is_modified_from_default:
         reset_block = action_dialog(
             "rag-editor-prompt-reset", "恢复系统默认提示词",
             '<form method="post" action="/dashboard/admin/rag/prompts/edit">'
@@ -5832,7 +5896,8 @@ def render_prompt_markdown_editor_page(
         if is_system
         else '<span class="rag-tier-tag rag-tier-tag--preset">自定义 LLM 提示词（不参与模型调用）</span>'
     )
-    heading = "新建自定义 LLM 提示词" if is_create else f"编辑 LLM 提示词：{prompt.title}"
+    title = prompt.title if prompt is not None else prompt_id_val
+    heading = "新建自定义 LLM 提示词" if is_create else f"编辑 LLM 提示词：{title}"
     spec = SYSTEM_PROMPT_MAP.get(prompt_id_val)
     placeholder_hint = ""
     if spec is not None and spec.required_placeholders:
@@ -5857,6 +5922,7 @@ def render_prompt_markdown_editor_page(
         f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
         f'<input type="hidden" name="prompt_id" value="{_esc(prompt_id_val)}">'
         f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<input type="hidden" name="revision" value="{_esc(revision)}">'
         f'<textarea id="rag-prompt-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="LLM 提示词 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
@@ -5873,13 +5939,17 @@ def render_policy_markdown_editor_page(
     validation: PolicyMarkdownValidation | None = None,
     attempted_save: bool = False,
     create_mode: bool = False,
+    asset_id: str = "",
+    revision: str = "",
+    edit_conflict: bool = False,
+    save_error: bool = False,
 ) -> str:
     """Render admin editor for a system or custom policy rule (`policies/*.md`)."""
-    is_create = bool(create_mode or policy is None)
+    is_create = create_mode or (policy is None and not asset_id)
     safe_tab = return_tab if return_tab in VALID_RAG_TABS else "policies"
     back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
-    policy_id_val = "" if is_create else policy.policy_id
-    is_system = (not is_create) and (not policy.is_custom)
+    policy_id_val = "" if is_create else (policy.policy_id if policy is not None else asset_id)
+    is_system = not is_create and policy is not None and not policy.is_custom
 
     validation_html = ""
     if validation is not None:
@@ -5915,8 +5985,15 @@ def render_policy_markdown_editor_page(
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
+    if edit_conflict:
+        validation_html, action_buttons = _render_markdown_edit_conflict(
+            policy_id_val, safe_tab, "policies", id_field="policy_id"
+        )
+    elif save_error:
+        validation_html = _render_asset_save_error()
+
     reset_block = ""
-    if is_system and policy is not None and policy.is_modified_from_default:
+    if not edit_conflict and is_system and policy is not None and policy.is_modified_from_default:
         reset_block = action_dialog(
             "rag-editor-policy-reset", "恢复系统默认策略",
             '<form method="post" action="/dashboard/admin/rag/policies/edit">'
@@ -5931,7 +6008,8 @@ def render_policy_markdown_editor_page(
         if is_system
         else '<span class="rag-tier-tag rag-tier-tag--preset">自定义策略规则（不会自动执行）</span>'
     )
-    heading = "新建自定义策略规则" if is_create else f"编辑策略规则：{policy.title}"
+    title = policy.title if policy is not None else policy_id_val
+    heading = "新建自定义策略规则" if is_create else f"编辑策略规则：{title}"
     editor_panel = (
         '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
@@ -5950,6 +6028,7 @@ def render_policy_markdown_editor_page(
         f'<input type="hidden" name="mode" value="{"create" if is_create else "edit"}">'
         f'<input type="hidden" name="policy_id" value="{_esc(policy_id_val)}">'
         f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
+        f'<input type="hidden" name="revision" value="{_esc(revision)}">'
         f'<textarea id="rag-policy-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="策略规则 Markdown 内容">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"

@@ -693,6 +693,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
                 body=urlencode({
                     "mode": "edit", "template_id": "ai_disclosure", "tab": "templates",
                     "action": "save", "markdown_content": markdown,
+                    "revision": _editor_revision(editor.text),
                 }).encode("utf-8"),
                 headers=self.admin_post_headers,
             )
@@ -716,6 +717,10 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertNotIn('<input type="hidden" name="action" value="delete">', tab_resp.text)
 
         # Reject >1800 bytes and <script> on template edit.
+        greeting_editor = self.client.https_request(
+            "GET", "/dashboard/admin/rag/templates/edit", query="template_id=greeting", headers=self.admin_auth
+        )
+        greeting_revision = _editor_revision(greeting_editor.text)
         for bad_body in ("超长正文内容" * 200, "<script>alert(1)</script>"):
             bad_md = render_template_markdown(
                 template_id="greeting",
@@ -734,6 +739,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
                         "template_id": "greeting",
                         "tab": "templates",
                         "action": "save",
+                        "revision": greeting_revision,
                         "markdown_content": bad_md,
                     }
                 ).encode("utf-8"),
@@ -760,6 +766,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
                     "template_id": "greeting",
                     "tab": "templates",
                     "action": "save",
+                    "revision": greeting_revision,
                     "markdown_content": good_md,
                 }
             ).encode("utf-8"),
@@ -970,6 +977,9 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
             '  - "救命"\n'
             "---\n"
         )
+        emergency_editor = self.client.https_request(
+            "GET", "/dashboard/admin/rag/filters/edit", query="rule_id=emergency_safety", headers=self.admin_auth
+        )
         r_blocked = self.client.https_request(
             "POST",
             "/dashboard/admin/rag/filters/edit",
@@ -979,6 +989,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
                     "rule_id": "emergency_safety",
                     "tab": "filters",
                     "action": "save",
+                    "revision": _editor_revision(emergency_editor.text),
                     "markdown_content": broken_emergency,
                 }
             ).encode("utf-8"),
@@ -1010,6 +1021,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
                     "rule_id": "emergency_safety",
                     "tab": "filters",
                     "action": "save",
+                    "revision": _editor_revision(r_blocked.text),
                     "skip_regression": "1",
                     "markdown_content": broken_emergency,
                 }
@@ -1119,6 +1131,10 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         form = {"rule_id": rule_id, "markdown_content": rule_path.read_text(encoding="utf-8")}
         disabled_rule = render_filter_rule_markdown(rule, enabled=False).encode()
         rule_path.write_bytes(disabled_rule)
+        editor = self.client.https_request(
+            "GET", "/dashboard/admin/rag/filters/edit", query=urlencode({"rule_id": rule_id}), headers=self.admin_auth
+        )
+        form["revision"] = _editor_revision(editor.text)
 
         cases_path.unlink()
         migrate_runtime_assets(

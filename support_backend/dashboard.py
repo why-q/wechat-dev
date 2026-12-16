@@ -9717,6 +9717,7 @@ def create_dashboard_router(
                 preset=preset,
                 markdown_content=content,
                 return_tab=safe_tab,
+                revision=markdown_edit_revision(content, is_dynamic=preset.is_dynamic),
             )
         )
         return _response(
@@ -9752,6 +9753,7 @@ def create_dashboard_router(
         action = form.get("action", "validate").strip().lower()
         is_create = mode == "create" or action == "create"
         markdown_content = form.get("markdown_content", "")
+        revision = form.get("revision", "")
 
         store = _store_from_request(request)
         corpus_dir, _, dynamic_presets_dir, _, _, _ = _rag_paths_from_request(request, store)
@@ -9871,75 +9873,52 @@ def create_dashboard_router(
                 headers=_PAGE_SECURITY_HEADERS,
             )
 
-        loaded = await asyncio.to_thread(
-            read_preset_markdown_by_id,
-            corpus_dir,
-            dynamic_presets_dir,
-            preset_id,
-        )
-        if loaded is None:
+        if not preset_id:
             return _redirect_rag("not-found", tab=safe_tab)
-        preset, _, catalog = loaded
-
-        if action == "save":
+        attempted_save = action == "save"
+        validation = None
+        status_code = 200
+        if attempted_save:
             if dynamic_presets_dir is None:
                 return _redirect_rag("preset-no-dir", tab=safe_tab)
-            async with preset_publish_lock:
-                snapshot = await asyncio.to_thread(
-                    snapshot_dynamic_preset_files,
-                    dynamic_presets_dir,
-                    preset.preset_id,
-                )
-                saved_ok, validation = await asyncio.to_thread(
-                    save_edited_preset_markdown,
-                    corpus_dir=corpus_dir,
-                    dynamic_presets_dir=dynamic_presets_dir,
-                    preset_id=preset.preset_id,
-                    raw_markdown=markdown_content,
-                    policy_catalog=_active_policy_catalog(request, store),
-                )
-                if validation is None:
-                    return _redirect_rag("not-found", tab=safe_tab)
-                if saved_ok:
-                    try:
-                        responder = _responder_from_request(request)
-                        if responder is not None and hasattr(responder, "reload_presets"):
-                            await asyncio.to_thread(responder.reload_presets)
-                    except (ValueError, OSError) as exc:
-                        try:
-                            await asyncio.to_thread(
-                                restore_dynamic_preset_files,
-                                dynamic_presets_dir,
-                                preset.preset_id,
-                                snapshot,
-                            )
-                        except OSError:
-                            pass
-                        err_msg = (
-                            "保存后检测到预设卡片 ID 或触发别名冲突，已自动回滚，请刷新后重试。"
-                            if isinstance(exc, ValueError)
-                            else "重载动态预设目录时发生磁盘异常，已自动回滚，请稍后重试。"
-                        )
-                        validation = dataclass_replace(
-                            validation,
-                            ok=False,
-                            errors=validation.errors + (err_msg,),
-                        )
-                        saved_ok = False
+            reload_presets = getattr(_responder_from_request(request), "reload_presets", None)
+            try:
+                async with preset_publish_lock:
+                    saved_ok, validation = await asyncio.to_thread(
+                        save_edited_preset_markdown,
+                        corpus_dir=corpus_dir,
+                        dynamic_presets_dir=dynamic_presets_dir,
+                        preset_id=preset_id,
+                        raw_markdown=markdown_content,
+                        expected_revision=revision,
+                        policy_catalog=_active_policy_catalog(request, store),
+                        reload_presets=reload_presets,
+                    )
+            except MarkdownEditConflictError:
+                status_code = 409
+            except OSError:
+                status_code = 500
+            else:
                 if saved_ok:
                     return _redirect_rag("preset-saved", tab=safe_tab)
-            attempted_save = True
-            status_code = 422
-        else:
-            validation = await asyncio.to_thread(
-                validate_preset_markdown,
-                markdown_content,
-                expected_preset_id=preset.preset_id,
-                catalog=catalog,
-                policy_catalog=_active_policy_catalog(request, store),
-            )
-            attempted_save = False
-            status_code = 200 if validation.ok else 422
+                status_code = 422
+
+        loaded = await asyncio.to_thread(
+            read_preset_markdown_by_id, corpus_dir, dynamic_presets_dir, preset_id
+        )
+        preset = loaded[0] if loaded is not None else None
+        if not attempted_save:
+            if loaded is None:
+                status_code = 409
+            else:
+                validation = await asyncio.to_thread(
+                    validate_preset_markdown,
+                    markdown_content,
+                    expected_preset_id=preset_id,
+                    catalog=loaded[2],
+                    policy_catalog=_active_policy_catalog(request, store),
+                )
+                status_code = 200 if validation.ok else 422
 
         main = (
             _compact_page_head(
@@ -9951,6 +9930,10 @@ def create_dashboard_router(
                 return_tab=safe_tab,
                 validation=validation,
                 attempted_save=attempted_save,
+                asset_id=preset_id,
+                revision=revision,
+                edit_conflict=status_code == 409,
+                save_error=status_code == 500,
             )
         )
         return _response(
@@ -9961,7 +9944,7 @@ def create_dashboard_router(
                 footer="编辑固定答案卡片",
                 extra_css=RAG_DOCS_EXTRA_CSS,
                 theme=_theme_from_request(request),
-                current_path=f"/dashboard/admin/rag/presets/edit?preset_id={quote(preset.preset_id, safe='')}&tab={safe_tab}",
+                current_path=f"/dashboard/admin/rag/presets/edit?preset_id={quote(preset_id, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
                 site_branding=_site_branding_from_request(request, store),
             ),
@@ -10073,7 +10056,7 @@ def create_dashboard_router(
             template=doc,
             markdown_content=doc.raw_markdown,
             return_tab=safe_tab,
-            create_mode=False,
+            revision=markdown_edit_revision(doc.raw_markdown, is_dynamic=doc.source_path is not None),
         )
         return _response(
             _page_frame(
@@ -10106,6 +10089,7 @@ def create_dashboard_router(
         tab = form.get("tab", "templates").strip().lower()
         safe_tab = tab if tab in VALID_RAG_TABS else "templates"
         markdown_content = form.get("markdown_content", "")
+        revision = form.get("revision", "")
 
         store = _store_from_request(request)
         templates_dir, _, _ = _extra_asset_paths_from_request(request, store)
@@ -10155,22 +10139,42 @@ def create_dashboard_router(
             return _redirect_rag("template-deleted", tab=safe_tab)
 
         is_create = mode == "create" or action == "create"
-        catalog = await asyncio.to_thread(TemplateCatalog.from_dir, templates_dir)
-        existing_doc = None if is_create else catalog.get(template_id)
-        if not is_create and existing_doc is None:
+        if not is_create and not template_id:
             return _redirect_rag("not-found", tab=safe_tab)
-
         attempted_save = action in {"save", "create"}
-        if attempted_save:
-            async with templates_lock:
-                ok_save, validation, _ = await asyncio.to_thread(
-                    save_template_markdown,
-                    templates_dir,
-                    markdown_content,
-                    expected_template_id=(None if is_create else existing_doc.template_id),  # type: ignore[union-attr]
-                    allow_overwrite=(not is_create),
-                )
-                if ok_save:
+        validation = None
+        existing_doc = None
+        try:
+            async with templates_lock if attempted_save else nullcontext():
+                catalog = await asyncio.to_thread(TemplateCatalog.from_dir, templates_dir)
+                existing_doc = None if is_create else catalog.get(template_id)
+                if not is_create and (
+                    existing_doc is None
+                    or (attempted_save and markdown_edit_revision(
+                        existing_doc.raw_markdown, is_dynamic=existing_doc.source_path is not None
+                    ) != revision)
+                ):
+                    raise MarkdownEditConflictError
+                expected_id = existing_doc.template_id if existing_doc is not None else None
+                if not attempted_save:
+                    validation = await asyncio.to_thread(
+                        validate_template_markdown,
+                        markdown_content,
+                        expected_template_id=expected_id,
+                        existing_ids={d.template_id for d in catalog.templates} if is_create else set(),
+                        allow_overwrite=not is_create,
+                    )
+                    status_code = 200 if validation.ok else 422
+                else:
+                    ok_save, validation, _ = await asyncio.to_thread(
+                        save_template_markdown,
+                        templates_dir,
+                        markdown_content,
+                        expected_template_id=expected_id,
+                        allow_overwrite=not is_create,
+                    )
+                    status_code = 422
+                if attempted_save and ok_save:
                     if responder is not None and hasattr(responder, "reload_templates"):
                         await asyncio.to_thread(responder.reload_templates)
                     if validation.template_id in EDITABLE_BUILTIN_TEMPLATE_IDS and store is not None:
@@ -10204,17 +10208,10 @@ def create_dashboard_router(
                         "template-created" if is_create else "template-saved",
                         tab=safe_tab,
                     )
-            status_code = 422
-        else:
-            existing_ids = {d.template_id for d in catalog.templates} if is_create else set()
-            validation = await asyncio.to_thread(
-                validate_template_markdown,
-                markdown_content,
-                expected_template_id=(None if is_create else existing_doc.template_id),  # type: ignore[union-attr]
-                existing_ids=existing_ids,
-                allow_overwrite=(not is_create),
-            )
-            status_code = 200 if validation.ok else 422
+        except MarkdownEditConflictError:
+            status_code = 409
+        except (OSError, ValueError):
+            status_code = 500
 
         page_title = "新建自定义固定模板" if is_create else "编辑固定回复模板"
         main = _compact_page_head(title=page_title) + render_template_markdown_editor_page(
@@ -10224,6 +10221,10 @@ def create_dashboard_router(
             validation=validation,
             attempted_save=attempted_save,
             create_mode=is_create,
+            asset_id=template_id,
+            revision=revision,
+            edit_conflict=status_code == 409,
+            save_error=status_code == 500,
         )
         return _response(
             _page_frame(
@@ -10292,7 +10293,7 @@ def create_dashboard_router(
             rule=rule_doc,
             markdown_content=rule_doc.raw_markdown,
             return_tab=safe_tab,
-            create_mode=False,
+            revision=markdown_edit_revision(rule_doc.raw_markdown, is_dynamic=rule_doc.source_path is not None),
             is_seed_rule=(rule_doc.rule_id in seed_ids),
         )
         return _response(
@@ -10327,6 +10328,7 @@ def create_dashboard_router(
         tab = form.get("tab", "filters").strip().lower()
         safe_tab = tab if tab in VALID_RAG_TABS else "filters"
         markdown_content = form.get("markdown_content", "")
+        revision = form.get("revision", "")
         skip_regression = form.get("skip_regression", "").strip().lower() in {"1", "true", "on", "yes"}
 
         store = _store_from_request(request)
@@ -10443,10 +10445,96 @@ def create_dashboard_router(
             return _redirect_rag("filter-deleted", tab=safe_tab)
 
         is_create = mode == "create" or action == "create"
-        cur_catalog = await asyncio.to_thread(FilterRuleCatalog.from_dir, filters_dir)
-        existing_rule = None if is_create else cur_catalog.get(rule_id)
-        if not is_create and existing_rule is None:
+        if not is_create and not rule_id:
             return _redirect_rag("not-found", tab=safe_tab)
+        attempted_save = action in {"save", "create"}
+        regression_error = ""
+        validation = None
+        existing_rule = None
+        try:
+            async with filters_lock if attempted_save else nullcontext():
+                cur_catalog = await asyncio.to_thread(FilterRuleCatalog.from_dir, filters_dir)
+                existing_rule = None if is_create else cur_catalog.get(rule_id)
+                if not is_create and (
+                    existing_rule is None
+                    or (attempted_save and markdown_edit_revision(
+                        existing_rule.raw_markdown, is_dynamic=existing_rule.source_path is not None
+                    ) != revision)
+                ):
+                    raise MarkdownEditConflictError
+                expected_id = existing_rule.rule_id if existing_rule is not None else None
+                existing_ids = {d.rule_id for d in cur_catalog.rules} if is_create else set()
+                validation = await asyncio.to_thread(
+                    validate_filter_rule_markdown,
+                    markdown_content,
+                    expected_rule_id=expected_id,
+                    existing_ids=existing_ids,
+                    allow_overwrite=not is_create,
+                )
+                should_gate = not skip_regression and (
+                    validation.category in HIGH_RISK_FILTER_CATEGORIES
+                    or (existing_rule is not None and existing_rule.category in HIGH_RISK_FILTER_CATEGORIES)
+                )
+                if attempted_save:
+                    await asyncio.to_thread(
+                        ensure_filters_dir_initialized, filters_dir, seed_assets_dir=seed_assets_dir
+                    )
+                    try:
+                        ok_save, validation, _ = await asyncio.to_thread(
+                            save_filter_rule_markdown,
+                            filters_dir,
+                            markdown_content,
+                            expected_rule_id=expected_id,
+                            allow_overwrite=not is_create,
+                            regression_check_fn=_regression_fn if should_gate else None,
+                        )
+                    except FilterEvalUnavailable as exc:
+                        ok_save, regression_error = False, str(exc)
+                    if ok_save:
+                        if responder is not None and hasattr(responder, "reload_filter_rules"):
+                            await asyncio.to_thread(responder.reload_filter_rules)
+                        log_info(
+                            "rag",
+                            "filter_rule.updated",
+                            f"管理员{'新建' if is_create else '更新'}过滤规则：{validation.rule_id}（{validation.title}）",
+                            flow_stage="知识与规则 → 保存过滤规则",
+                            detail={
+                                "operator": principal.username,
+                                "rule_id": validation.rule_id,
+                                "category": validation.category,
+                                "is_create": is_create,
+                                "skip_regression": skip_regression,
+                            },
+                            store=store,
+                        )
+                        return _redirect_rag(
+                            "filter-created" if is_create else "filter-saved",
+                            tab=safe_tab,
+                        )
+                    status_code = 422
+                else:
+                    if validation.ok and validation.document is not None and should_gate:
+                        preview_cat = cur_catalog.with_draft_override(validation.document)
+                        try:
+                            reg_fails = await asyncio.to_thread(_regression_fn, preview_cat)
+                        except FilterEvalUnavailable as exc:
+                            regression_error = str(exc)
+                        else:
+                            if reg_fails:
+                                validation = dataclass_replace(
+                                    validation,
+                                    ok=False,
+                                    errors=validation.errors + tuple(
+                                        f"regression_failed:{f.get('case_id')}:{f.get('reason')}"
+                                        for f in reg_fails
+                                    ),
+                                    regression_failures=tuple(reg_fails),
+                                )
+                    status_code = 200 if validation.ok and not regression_error else 422
+        except MarkdownEditConflictError:
+            status_code = 409
+        except (OSError, ValueError):
+            status_code = 500
 
         seed_ids = (
             frozenset(
@@ -10455,96 +10543,6 @@ def create_dashboard_router(
             if seed_assets_dir is not None and (seed_assets_dir / "filters").is_dir()
             else REQUIRED_SYSTEM_FILTER_RULE_IDS
         )
-        attempted_save = action in {"save", "create"}
-        regression_error = ""
-
-        if attempted_save:
-            async with filters_lock:
-                await asyncio.to_thread(
-                    ensure_filters_dir_initialized,
-                    filters_dir,
-                    seed_assets_dir=seed_assets_dir,
-                )
-                pre_val = await asyncio.to_thread(
-                    validate_filter_rule_markdown,
-                    markdown_content,
-                    expected_rule_id=(None if is_create else existing_rule.rule_id),  # type: ignore[union-attr]
-                    allow_overwrite=(not is_create),
-                )
-                eff_category = pre_val.category or (existing_rule.category if existing_rule else "")
-                should_gate = (not skip_regression) and (
-                    eff_category in HIGH_RISK_FILTER_CATEGORIES
-                    or (existing_rule is not None and existing_rule.category in HIGH_RISK_FILTER_CATEGORIES)
-                )
-                try:
-                    ok_save, validation, _ = await asyncio.to_thread(
-                        save_filter_rule_markdown,
-                        filters_dir,
-                        markdown_content,
-                        expected_rule_id=(None if is_create else existing_rule.rule_id),  # type: ignore[union-attr]
-                        allow_overwrite=(not is_create),
-                        regression_check_fn=(_regression_fn if should_gate else None),
-                    )
-                except FilterEvalUnavailable as exc:
-                    ok_save, validation, regression_error = False, pre_val, str(exc)
-                if ok_save:
-                    if responder is not None and hasattr(responder, "reload_filter_rules"):
-                        await asyncio.to_thread(responder.reload_filter_rules)
-                    log_info(
-                        "rag",
-                        "filter_rule.updated",
-                        f"管理员{'新建' if is_create else '更新'}过滤规则：{validation.rule_id}（{validation.title}）",
-                        flow_stage="知识与规则 → 保存过滤规则",
-                        detail={
-                            "operator": principal.username,
-                            "rule_id": validation.rule_id,
-                            "category": validation.category,
-                            "is_create": is_create,
-                            "skip_regression": skip_regression,
-                        },
-                        store=store,
-                    )
-                    return _redirect_rag(
-                        "filter-created" if is_create else "filter-saved",
-                        tab=safe_tab,
-                    )
-            status_code = 422
-        else:
-            existing_ids = {d.rule_id for d in cur_catalog.rules} if is_create else set()
-            validation = await asyncio.to_thread(
-                validate_filter_rule_markdown,
-                markdown_content,
-                expected_rule_id=(None if is_create else existing_rule.rule_id),  # type: ignore[union-attr]
-                existing_ids=existing_ids,
-                allow_overwrite=(not is_create),
-            )
-            if (
-                validation.ok
-                and validation.document is not None
-                and (not skip_regression)
-                and (
-                    validation.category in HIGH_RISK_FILTER_CATEGORIES
-                    or (existing_rule is not None and existing_rule.category in HIGH_RISK_FILTER_CATEGORIES)
-                )
-            ):
-                preview_cat = cur_catalog.with_draft_override(validation.document)
-                try:
-                    reg_fails = await asyncio.to_thread(_regression_fn, preview_cat)
-                except FilterEvalUnavailable as exc:
-                    regression_error = str(exc)
-                else:
-                    if reg_fails:
-                        validation = dataclass_replace(
-                            validation,
-                            ok=False,
-                            errors=validation.errors
-                            + tuple(
-                                f"regression_failed:{f.get('case_id')}:{f.get('reason')}"
-                                for f in reg_fails
-                            ),
-                            regression_failures=tuple(reg_fails),
-                        )
-            status_code = 200 if validation.ok and not regression_error else 422
 
         page_title = "新建消息过滤规则" if is_create else "编辑消息过滤规则"
         main = _compact_page_head(title=page_title) + render_filter_rule_editor_page(
@@ -10556,6 +10554,10 @@ def create_dashboard_router(
             attempted_save=attempted_save,
             create_mode=is_create,
             is_seed_rule=(existing_rule is not None and existing_rule.rule_id in seed_ids),
+            asset_id=rule_id,
+            revision=revision,
+            edit_conflict=status_code == 409,
+            save_error=status_code == 500,
         )
         return _response(
             _page_frame(
@@ -10725,7 +10727,7 @@ def create_dashboard_router(
             prompt=doc,
             markdown_content=doc.raw_markdown,
             return_tab=safe_tab,
-            create_mode=False,
+            revision=markdown_edit_revision(doc.raw_markdown, is_dynamic=doc.source_path is not None),
         )
         return _response(
             _page_frame(
@@ -10758,6 +10760,7 @@ def create_dashboard_router(
         tab = form.get("tab", "prompts").strip().lower()
         safe_tab = tab if tab in VALID_RAG_TABS else "prompts"
         markdown_content = form.get("markdown_content", "")
+        revision = form.get("revision", "")
 
         store = _store_from_request(request)
         prompts_dir, _ = _prompt_policy_dirs_from_request(request, store)
@@ -10803,22 +10806,42 @@ def create_dashboard_router(
             return _redirect_rag("prompt-deleted", tab=safe_tab)
 
         is_create = mode == "create" or action == "create"
-        catalog = await asyncio.to_thread(PromptCatalog.from_dir, prompts_dir)
-        existing_doc = None if is_create else catalog.get(prompt_id)
-        if not is_create and existing_doc is None:
+        if not is_create and not prompt_id:
             return _redirect_rag("not-found", tab=safe_tab)
-
         attempted_save = action in {"save", "create"}
-        if attempted_save:
-            async with prompts_lock:
-                ok_save, validation, _ = await asyncio.to_thread(
-                    save_prompt_markdown,
-                    prompts_dir,
-                    markdown_content,
-                    expected_prompt_id=(None if is_create else existing_doc.prompt_id),  # type: ignore[union-attr]
-                    allow_overwrite=(not is_create),
-                )
-                if ok_save:
+        validation = None
+        existing_doc = None
+        try:
+            async with prompts_lock if attempted_save else nullcontext():
+                catalog = await asyncio.to_thread(PromptCatalog.from_dir, prompts_dir)
+                existing_doc = None if is_create else catalog.get(prompt_id)
+                if not is_create and (
+                    existing_doc is None
+                    or (attempted_save and markdown_edit_revision(
+                        existing_doc.raw_markdown, is_dynamic=existing_doc.source_path is not None
+                    ) != revision)
+                ):
+                    raise MarkdownEditConflictError
+                expected_id = existing_doc.prompt_id if existing_doc is not None else None
+                if not attempted_save:
+                    validation = await asyncio.to_thread(
+                        validate_prompt_markdown,
+                        markdown_content,
+                        expected_prompt_id=expected_id,
+                        existing_ids={d.prompt_id for d in catalog.prompts} if is_create else set(),
+                        allow_overwrite=not is_create,
+                    )
+                    status_code = 200 if validation.ok else 422
+                else:
+                    ok_save, validation, _ = await asyncio.to_thread(
+                        save_prompt_markdown,
+                        prompts_dir,
+                        markdown_content,
+                        expected_prompt_id=expected_id,
+                        allow_overwrite=not is_create,
+                    )
+                    status_code = 422
+                if attempted_save and ok_save:
                     if responder is not None and hasattr(responder, "reload_prompts"):
                         await asyncio.to_thread(responder.reload_prompts)
                     event_name = "prompt.created" if is_create else "prompt.updated"
@@ -10838,17 +10861,10 @@ def create_dashboard_router(
                         "prompt-created" if is_create else "prompt-saved",
                         tab=safe_tab,
                     )
-            status_code = 422
-        else:
-            existing_ids = {d.prompt_id for d in catalog.prompts} if is_create else set()
-            validation = await asyncio.to_thread(
-                validate_prompt_markdown,
-                markdown_content,
-                expected_prompt_id=(None if is_create else existing_doc.prompt_id),  # type: ignore[union-attr]
-                existing_ids=existing_ids,
-                allow_overwrite=(not is_create),
-            )
-            status_code = 200 if validation.ok else 422
+        except MarkdownEditConflictError:
+            status_code = 409
+        except (OSError, ValueError):
+            status_code = 500
 
         page_title = "新建自定义 LLM 提示词" if is_create else "编辑 LLM 提示词"
         main = _compact_page_head(title=page_title) + render_prompt_markdown_editor_page(
@@ -10858,6 +10874,10 @@ def create_dashboard_router(
             validation=validation,
             attempted_save=attempted_save,
             create_mode=is_create,
+            asset_id=prompt_id,
+            revision=revision,
+            edit_conflict=status_code == 409,
+            save_error=status_code == 500,
         )
         return _response(
             _page_frame(
@@ -10919,7 +10939,7 @@ def create_dashboard_router(
             policy=doc,
             markdown_content=doc.raw_markdown,
             return_tab=safe_tab,
-            create_mode=False,
+            revision=markdown_edit_revision(doc.raw_markdown, is_dynamic=doc.source_path is not None),
         )
         return _response(
             _page_frame(
@@ -10952,6 +10972,7 @@ def create_dashboard_router(
         tab = form.get("tab", "policies").strip().lower()
         safe_tab = tab if tab in VALID_RAG_TABS else "policies"
         markdown_content = form.get("markdown_content", "")
+        revision = form.get("revision", "")
 
         store = _store_from_request(request)
         _, policies_dir = _prompt_policy_dirs_from_request(request, store)
@@ -10997,22 +11018,42 @@ def create_dashboard_router(
             return _redirect_rag("policy-deleted", tab=safe_tab)
 
         is_create = mode == "create" or action == "create"
-        catalog = await asyncio.to_thread(PolicyCatalog.from_dir, policies_dir)
-        existing_doc = None if is_create else catalog.get(policy_id)
-        if not is_create and existing_doc is None:
+        if not is_create and not policy_id:
             return _redirect_rag("not-found", tab=safe_tab)
-
         attempted_save = action in {"save", "create"}
-        if attempted_save:
-            async with policies_lock:
-                ok_save, validation, _ = await asyncio.to_thread(
-                    save_policy_markdown,
-                    policies_dir,
-                    markdown_content,
-                    expected_policy_id=(None if is_create else existing_doc.policy_id),  # type: ignore[union-attr]
-                    allow_overwrite=(not is_create),
-                )
-                if ok_save:
+        validation = None
+        existing_doc = None
+        try:
+            async with policies_lock if attempted_save else nullcontext():
+                catalog = await asyncio.to_thread(PolicyCatalog.from_dir, policies_dir)
+                existing_doc = None if is_create else catalog.get(policy_id)
+                if not is_create and (
+                    existing_doc is None
+                    or (attempted_save and markdown_edit_revision(
+                        existing_doc.raw_markdown, is_dynamic=existing_doc.source_path is not None
+                    ) != revision)
+                ):
+                    raise MarkdownEditConflictError
+                expected_id = existing_doc.policy_id if existing_doc is not None else None
+                if not attempted_save:
+                    validation = await asyncio.to_thread(
+                        validate_policy_markdown,
+                        markdown_content,
+                        expected_policy_id=expected_id,
+                        existing_ids={d.policy_id for d in catalog.policies} if is_create else set(),
+                        allow_overwrite=not is_create,
+                    )
+                    status_code = 200 if validation.ok else 422
+                else:
+                    ok_save, validation, _ = await asyncio.to_thread(
+                        save_policy_markdown,
+                        policies_dir,
+                        markdown_content,
+                        expected_policy_id=expected_id,
+                        allow_overwrite=not is_create,
+                    )
+                    status_code = 422
+                if attempted_save and ok_save:
                     if responder is not None and hasattr(responder, "reload_policies"):
                         await asyncio.to_thread(responder.reload_policies)
                     event_name = "policy.created" if is_create else "policy.updated"
@@ -11032,17 +11073,10 @@ def create_dashboard_router(
                         "policy-created" if is_create else "policy-saved",
                         tab=safe_tab,
                     )
-            status_code = 422
-        else:
-            existing_ids = {d.policy_id for d in catalog.policies} if is_create else set()
-            validation = await asyncio.to_thread(
-                validate_policy_markdown,
-                markdown_content,
-                expected_policy_id=(None if is_create else existing_doc.policy_id),  # type: ignore[union-attr]
-                existing_ids=existing_ids,
-                allow_overwrite=(not is_create),
-            )
-            status_code = 200 if validation.ok else 422
+        except MarkdownEditConflictError:
+            status_code = 409
+        except (OSError, ValueError):
+            status_code = 500
 
         page_title = "新建自定义策略规则" if is_create else "编辑策略规则"
         main = _compact_page_head(title=page_title) + render_policy_markdown_editor_page(
@@ -11052,6 +11086,10 @@ def create_dashboard_router(
             validation=validation,
             attempted_save=attempted_save,
             create_mode=is_create,
+            asset_id=policy_id,
+            revision=revision,
+            edit_conflict=status_code == 409,
+            save_error=status_code == 500,
         )
         return _response(
             _page_frame(

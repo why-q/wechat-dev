@@ -22,6 +22,11 @@ from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog, write_dynamic_preset
 from support_backend.responder import SupportResponder
 
+try:
+    from tests.test_dashboard_rag import _editor_revision
+except ImportError:
+    from test_dashboard_rag import _editor_revision
+
 
 def _basic_auth(username: str, password: str) -> str:
     token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
@@ -564,7 +569,7 @@ class LearnedTemplatePresetEditRollbackTests(unittest.TestCase):
 
     def test_preset_template_edit_serializes_with_preset_publish_lock(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            app, store, _, _, headers_post = self._make_two_preset_app(Path(td))
+            app, store, _, headers_get, headers_post = self._make_two_preset_app(Path(td))
             learned_entered = threading.Event()
             release_learned = threading.Event()
             rag_edit_entered = threading.Event()
@@ -591,6 +596,11 @@ class LearnedTemplatePresetEditRollbackTests(unittest.TestCase):
                         mock.patch.object(dashboard_module, "write_dynamic_preset", side_effect=blocking_write),
                         mock.patch.object(dashboard_module, "save_edited_preset_markdown", side_effect=tracked_rag_save),
                     ):
+                        editor = await client.get(
+                            "/dashboard/admin/rag/presets/edit",
+                            params={"preset_id": "preset_opening_hours"},
+                            headers=headers_get,
+                        )
                         task1 = asyncio.create_task(
                             client.post(
                                 "/dashboard/admin/learned-rules/templates/edit",
@@ -621,6 +631,7 @@ class LearnedTemplatePresetEditRollbackTests(unittest.TestCase):
                                             "preset_id": "preset_opening_hours",
                                             "tab": "presets",
                                             "action": "save",
+                                            "revision": _editor_revision(editor.text),
                                             "markdown_content": (
                                                 '---\n'
                                                 'id: "preset_opening_hours"\n'
