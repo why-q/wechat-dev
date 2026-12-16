@@ -474,6 +474,169 @@ class ExportEvalCandidatesTests(unittest.TestCase):
         self.assertEqual(rows[1]["question"], "我的账户莫名被扣了逾期费")
         self.assertEqual(rows[1]["suggested_action"], "staff")
 
+    def test_small_limit_streams_candidates_without_reading_ignored_history(self) -> None:
+        db_path = self._create_full_db()
+        self._seed_sample_db(db_path)
+        now = self.now_epoch
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute("UPDATE inbound_events SET ignored_at_epoch = ?, batch_id = 5", (now,))
+            conn.execute("UPDATE merge_batches SET merged_text = '　十天前的旧问题 ' WHERE batch_id = 5")
+            conn.execute("UPDATE staff_cases SET latest_message = '校外访客怎么进馆?', updated_at_epoch = ? WHERE case_id = 1", (now,))
+            conn.execute("UPDATE staff_cases SET updated_at_epoch = ? WHERE case_id = 2", (now - 300,))
+            conn.executemany(
+                """
+                INSERT INTO preset_drafts(source_question, created_at_epoch, created_at_utc,
+                                          updated_at_epoch, updated_at_utc)
+                VALUES (?, ?, '', ?, '')
+                """,
+                [("\t十天前的旧问题\n", now, now), ("借书证怎么办", now - 300, now - 300)]
+                + [(f"待复核问题 {idx // 2}", now - 400, now - 400) for idx in range(80)],
+            )
+
+        statements: list[str] = []
+        rows_read = 0
+        largest_fetch = 0
+        real_connect = sqlite3.connect
+
+        def count_row(cursor: sqlite3.Cursor, values: tuple) -> sqlite3.Row:
+            nonlocal rows_read
+            rows_read += 1
+            return sqlite3.Row(cursor, values)
+
+        class ExportCursor(sqlite3.Cursor):
+            def execute(self, sql: str, parameters: tuple = ()) -> sqlite3.Cursor:
+                self.is_candidate_query = any(
+                    table in sql
+                    for table in (
+                        "FROM triage_runs AS tr",
+                        "FROM triage_feedback AS tf",
+                        "FROM staff_cases AS sc",
+                        "FROM preset_drafts AS pd",
+                    )
+                )
+                return super().execute(sql, parameters)
+
+            def fetchall(self) -> list:
+                nonlocal largest_fetch
+                rows = super().fetchall()
+                if self.is_candidate_query:
+                    largest_fetch = max(largest_fetch, len(rows))
+                return rows
+
+            def fetchmany(self, size: int = 1) -> list:
+                nonlocal largest_fetch
+                if self.is_candidate_query:
+                    largest_fetch = max(largest_fetch, size)
+                return super().fetchmany(size)
+
+        class ExportConnection(sqlite3.Connection):
+            def execute(self, sql: str, parameters: tuple = ()) -> sqlite3.Cursor:
+                cursor = self.cursor(factory=ExportCursor)
+                cursor.row_factory = count_row
+                return cursor.execute(sql, parameters)
+
+        def spy_connect(*args, **kwargs) -> sqlite3.Connection:
+            conn = real_connect(*args, **kwargs, factory=ExportConnection)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        out_path = self.tmp_dir / "limited.jsonl"
+        with mock.patch("support_backend.eval_export.sqlite3.connect", side_effect=spy_connect):
+            before_summary = export_eval_candidates(
+                db_path=db_path, out_path=out_path, limit=3, now_epoch=now,
+            )
+        before_output = out_path.read_text(encoding="utf-8")
+        before_reads = len(statements), rows_read
+
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            old = now - 10 * 86400
+            conn.executemany(
+                """
+                INSERT INTO merge_batches(batch_id, account_id, reader_id, status,
+                    first_received_at_epoch, last_received_at_epoch, quiet_deadline_epoch,
+                    max_deadline_epoch, flush_at_epoch, merged_text)
+                VALUES (?, 'acct', 'reader', 'flushed', ?, ?, ?, ?, ?, ?)
+                """,
+                ((idx, old, old, old, old, old, f"无关旧消息 {idx}") for idx in range(100, 164)),
+            )
+            conn.execute(
+                """
+                INSERT INTO inbound_events(transport, received_at_epoch, received_at_utc,
+                    create_time, account_id, reader_id, msg_type, event, content,
+                    filter_category, filter_reason, batch_id, client_ip, wx_headers_json,
+                    raw_body, ignored_at_epoch)
+                SELECT 'http', first_received_at_epoch, '', '', account_id, reader_id,
+                    'text', '', merged_text, 'question', 'text', batch_id, '', '', '', ?
+                FROM merge_batches WHERE batch_id >= 100
+                """,
+                (now,),
+            )
+            conn.execute(
+                """
+                INSERT INTO batch_messages(batch_id, event_seq, received_at_epoch, text_content)
+                SELECT batch_id, seq, received_at_epoch, content FROM inbound_events WHERE batch_id >= 100
+                """,
+            )
+
+        statements.clear()
+        rows_read = 0
+        with mock.patch("support_backend.eval_export.sqlite3.connect", side_effect=spy_connect):
+            summary = export_eval_candidates(db_path=db_path, out_path=out_path, limit=3, now_epoch=now)
+        output = out_path.read_text(encoding="utf-8")
+        self.assertEqual(summary, before_summary)
+        self.assertEqual(output, before_output)
+        records = [json.loads(line) for line in output.splitlines()]
+        self.assertEqual(summary["exported_count"], 3)
+        self.assertEqual(summary["deduped_skipped"], 41)
+        self.assertEqual(records[0]["question"], "校外访客怎么进馆?")
+        self.assertEqual(records[0]["occurrence_count"], 2)
+        self.assertEqual(records[0]["sources"], ["preset_drafts", "staff_cases"])
+        self.assertEqual({rec["question"] for rec in records[1:]}, {"我的账户莫名被扣了逾期费", "借书证怎么办"})
+        self.assertLess(records[1]["candidate_id"], records[2]["candidate_id"])
+        with self.subTest("SQL statements do not grow with ignored history"):
+            self.assertEqual(len(statements), before_reads[0])
+        with self.subTest("unrelated ignored history stays out of Python"):
+            self.assertEqual(rows_read, before_reads[1])
+        with self.subTest("candidate fetches are bounded by export limit"):
+            self.assertEqual(largest_fetch, 3)
+
+    def test_export_uses_one_snapshot_across_sources(self) -> None:
+        db_path = self._create_full_db()
+        self._seed_sample_db(db_path)
+        out_path = self.tmp_dir / "snapshot.jsonl"
+        now = self.now_epoch
+        before_summary = export_eval_candidates(db_path=db_path, out_path=out_path, now_epoch=now)
+        before_output = out_path.read_text(encoding="utf-8")
+        changed = False
+        real_connect = sqlite3.connect
+
+        class SnapshotConnection(sqlite3.Connection):
+            def execute(self, sql: str, parameters: tuple = ()) -> sqlite3.Cursor:
+                nonlocal changed
+                cursor = super().execute(sql, parameters)
+                if self.in_transaction and cursor.description and not changed:
+                    with writer:
+                        writer.execute("UPDATE merge_batches SET merged_text = '新问题' WHERE batch_id = 4")
+                        writer.execute("UPDATE staff_cases SET status = 'ignored' WHERE case_id = 2")
+                    changed = True
+                return cursor
+
+        with closing(real_connect(db_path)) as writer:
+            writer.execute("PRAGMA journal_mode = WAL")
+            with mock.patch(
+                "support_backend.eval_export.sqlite3.connect",
+                side_effect=lambda *args, **kwargs: real_connect(*args, **kwargs, factory=SnapshotConnection),
+            ):
+                summary = export_eval_candidates(db_path=db_path, out_path=out_path, now_epoch=now)
+        self.assertEqual(summary, before_summary)
+        self.assertEqual(out_path.read_text(encoding="utf-8"), before_output)
+
+        after_summary = export_eval_candidates(db_path=db_path, out_path=out_path, now_epoch=now)
+        after_output = out_path.read_text(encoding="utf-8")
+        self.assertIn("新问题", after_output)
+        self.assertNotIn("我的账户莫名被扣了逾期费", after_output)
+        self.assertEqual(after_summary["exported_count"], before_summary["exported_count"] - 1)
+
     def test_read_only_uri_enforcement_and_file_not_found(self) -> None:
         missing_db = self.tmp_dir / "does-not-exist.db"
         with self.assertRaises(FileNotFoundError):

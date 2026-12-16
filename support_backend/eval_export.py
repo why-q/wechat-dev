@@ -287,73 +287,91 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(row["name"]) for row in rows}
 
 
-def _ignored_batch_texts(
-    conn: sqlite3.Connection, tables: set[str], inbound_cols: set[str]
-) -> dict[int, str]:
-    if "ignored_at_epoch" not in inbound_cols:
-        return {}
-    batch_cols = _table_columns(conn, "batch_messages") if "batch_messages" in tables else set()
-    linked = {"batch_id", "event_seq"} <= batch_cols and "seq" in inbound_cols
-    ignored_batches = set()
-    if "batch_id" in inbound_cols:
-        ignored_batches.update(row[0] for row in conn.execute(
-            "SELECT DISTINCT batch_id FROM inbound_events "
-            "WHERE ignored_at_epoch IS NOT NULL AND batch_id IS NOT NULL"
-        ))
-    if linked:
-        ignored_batches.update(row[0] for row in conn.execute(
-            "SELECT DISTINCT bm.batch_id FROM batch_messages AS bm "
-            "JOIN inbound_events AS ie ON ie.seq = bm.event_seq "
-            "WHERE ie.ignored_at_epoch IS NOT NULL"
-        ))
 
-    texts = dict.fromkeys(ignored_batches, "")
-    if linked and {"received_at_epoch", "text_content"} <= batch_cols:
-        for batch_id in ignored_batches:
-            rows = conn.execute(
-                """
-                SELECT bm.text_content FROM batch_messages AS bm
-                JOIN inbound_events AS ie ON ie.seq = bm.event_seq
-                WHERE bm.batch_id = ? AND ie.ignored_at_epoch IS NULL
-                ORDER BY bm.received_at_epoch, bm.event_seq
-                """,
-                (batch_id,),
-            )
-            texts[batch_id] = "\n".join(text for (text,) in rows if text.strip())
-    return texts
+def _iter_rows(cursor: sqlite3.Cursor, limit: int):
+    batch_size = min(256, limit)
+    while rows := cursor.fetchmany(batch_size):
+        yield from rows
 
 
-def _excluded_case_ids(
+def _is_ignored_event_sql(inbound_cols: set[str], event_ref: str) -> str:
+    if not {"seq", "ignored_at_epoch"} <= inbound_cols:
+        return "0"
+    return (
+        "EXISTS (SELECT 1 FROM inbound_events AS ignored_ie "
+        f"WHERE ignored_ie.seq = {event_ref} AND ignored_ie.ignored_at_epoch IS NOT NULL)"
+    )
+
+
+def _is_ignored_batch_sql(
     conn: sqlite3.Connection,
     tables: set[str],
     inbound_cols: set[str],
-    ignored_batch_ids: set[int],
-    ignored_event_ids: set[int],
-) -> set[int]:
+    batch_ref: str,
+) -> str:
+    if "ignored_at_epoch" not in inbound_cols:
+        return "0"
+    checks: list[str] = []
+    if "batch_id" in inbound_cols:
+        checks.append(
+            "EXISTS (SELECT 1 FROM inbound_events AS ignored_ie "
+            f"WHERE ignored_ie.batch_id = {batch_ref} "
+            "AND ignored_ie.ignored_at_epoch IS NOT NULL)"
+        )
+    batch_cols = _table_columns(conn, "batch_messages") if "batch_messages" in tables else set()
+    if {"seq", "ignored_at_epoch"} <= inbound_cols and {"batch_id", "event_seq"} <= batch_cols:
+        checks.append(
+            "EXISTS (SELECT 1 FROM batch_messages AS ignored_bm "
+            "JOIN inbound_events AS ignored_ie ON ignored_ie.seq = ignored_bm.event_seq "
+            f"WHERE ignored_bm.batch_id = {batch_ref} "
+            "AND ignored_ie.ignored_at_epoch IS NOT NULL)"
+        )
+    return f"({' OR '.join(checks)})" if checks else "0"
+
+
+def _not_ignored_case_sql(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    inbound_cols: set[str],
+    case_ref: str,
+) -> str:
     if "staff_cases" not in tables:
-        return set()
-    cols = _table_columns(conn, "staff_cases")
-    excluded = {row[0] for row in conn.execute("SELECT case_id FROM staff_cases WHERE status = 'ignored'")}
-    if "staff_case_id" in inbound_cols and ignored_event_ids:
-        excluded.update(row[0] for row in conn.execute(
-            "SELECT DISTINCT staff_case_id FROM inbound_events "
-            "WHERE ignored_at_epoch IS NOT NULL AND staff_case_id IS NOT NULL"
-        ))
-    if ignored_batch_ids or ignored_event_ids:
-        for table, batch_col, event_col in (
-            ("staff_cases", "source_batch_id", "source_event_seq"),
-            ("staff_case_messages", "batch_id", "event_seq"),
-        ):
-            if table in tables and {batch_col, event_col} <= (
-                cols if table == "staff_cases" else _table_columns(conn, table)
-            ):
-                excluded.update(
-                    case_id for case_id, batch_id, event_seq in conn.execute(
-                        f"SELECT DISTINCT case_id, {batch_col}, {event_col} FROM {table}"
-                    )
-                    if batch_id in ignored_batch_ids or event_seq in ignored_event_ids
-                )
-    return excluded
+        return "1"
+    case_cols = _table_columns(conn, "staff_cases")
+    case_checks: list[str] = []
+    if {"case_id", "status"} <= case_cols:
+        case_checks.append("blocked.status = 'ignored'")
+    if "source_batch_id" in case_cols:
+        case_checks.append(_is_ignored_batch_sql(conn, tables, inbound_cols, "blocked.source_batch_id"))
+    if "source_event_seq" in case_cols:
+        case_checks.append(_is_ignored_event_sql(inbound_cols, "blocked.source_event_seq"))
+    ignored_checks: list[str] = []
+    if case_checks:
+        ignored_checks.append(
+            "EXISTS (SELECT 1 FROM staff_cases AS blocked "
+            f"WHERE blocked.case_id = {case_ref} AND ({' OR '.join(case_checks)}))"
+        )
+    if {"staff_case_id", "ignored_at_epoch"} <= inbound_cols:
+        ignored_checks.append(
+            f"({case_ref} IS NOT NULL AND {case_ref} IN ("
+            "SELECT staff_case_id FROM inbound_events "
+            "WHERE ignored_at_epoch IS NOT NULL AND staff_case_id IS NOT NULL))"
+        )
+    if "staff_case_messages" in tables:
+        msg_cols = _table_columns(conn, "staff_case_messages")
+        message_checks: list[str] = []
+        if "batch_id" in msg_cols:
+            message_checks.append(_is_ignored_batch_sql(conn, tables, inbound_cols, "scm.batch_id"))
+        if "event_seq" in msg_cols:
+            message_checks.append(_is_ignored_event_sql(inbound_cols, "scm.event_seq"))
+        if message_checks:
+            ignored_checks.append(
+                "EXISTS (SELECT 1 FROM staff_case_messages AS scm "
+                f"WHERE scm.case_id = {case_ref} AND ({' OR '.join(message_checks)}))"
+            )
+    if not ignored_checks:
+        return "1"
+    return f"NOT ({' OR '.join(ignored_checks)})"
 
 
 def export_eval_candidates(
@@ -438,14 +456,33 @@ def export_eval_candidates(
         conn.execute("BEGIN")
         tables = _existing_tables(conn)
         inbound_cols = _table_columns(conn, "inbound_events") if "inbound_events" in tables else set()
-        ignored_batch_texts = _ignored_batch_texts(conn, tables, inbound_cols)
-        ignored_event_ids = (
-            {row[0] for row in conn.execute("SELECT seq FROM inbound_events WHERE ignored_at_epoch IS NOT NULL")}
-            if {"seq", "ignored_at_epoch"} <= inbound_cols else set()
-        )
-        excluded_case_ids = _excluded_case_ids(
-            conn, tables, inbound_cols, set(ignored_batch_texts), ignored_event_ids
-        )
+        batch_cols = _table_columns(conn, "batch_messages") if "batch_messages" in tables else set()
+        if (
+            {"seq", "ignored_at_epoch"} <= inbound_cols
+            and {"batch_id", "event_seq", "received_at_epoch", "text_content"} <= batch_cols
+        ):
+            conn.create_function(
+                "eval_export_nonblank",
+                1,
+                lambda text: int(bool(text and str(text).strip())),
+                deterministic=True,
+            )
+            ignored_text = """COALESCE((
+                SELECT group_concat(text_content, char(10))
+                FROM (
+                    SELECT bm.text_content
+                    FROM batch_messages AS bm
+                    JOIN inbound_events AS ie ON ie.seq = bm.event_seq
+                    WHERE bm.batch_id = tr.batch_id
+                      AND ie.ignored_at_epoch IS NULL
+                      AND eval_export_nonblank(bm.text_content)
+                    ORDER BY bm.received_at_epoch, bm.event_seq
+                )
+            ), '')"""
+        else:
+            ignored_text = "''"
+        ignored_batch = _is_ignored_batch_sql(conn, tables, inbound_cols, "tr.batch_id")
+        merged_text_expr = f"CASE WHEN {ignored_batch} THEN {ignored_text} ELSE mb.merged_text END"
 
         if "triage_runs" in tables and "merge_batches" in tables:
             placeholders = ", ".join("?" for _ in CANDIDATE_STAGE_PATHS)
@@ -462,8 +499,7 @@ def export_eval_candidates(
                 ):
                     if "staff_case_id" in col_set:
                         extra_clauses.append(
-                            f"NOT EXISTS (SELECT 1 FROM staff_cases AS sc "
-                            f"WHERE sc.case_id = {ref_expr} AND sc.status = 'ignored')"
+                            _not_ignored_case_sql(conn, tables, inbound_cols, ref_expr)
                         )
 
             extra_where = "".join(
@@ -476,7 +512,7 @@ def export_eval_candidates(
                     tr.decision_confidence,
                     tr.created_at_epoch,
                     tr.batch_id,
-                    mb.merged_text
+                    {merged_text_expr} AS merged_text
                 FROM triage_runs AS tr
                 LEFT JOIN merge_batches AS mb ON tr.batch_id = mb.batch_id
                 WHERE tr.created_at_epoch >= ?
@@ -487,9 +523,9 @@ def export_eval_candidates(
                 ORDER BY tr.created_at_epoch DESC, tr.run_id DESC
                 """,
                 (cutoff_epoch, *CANDIDATE_STAGE_PATHS, conf_threshold),
-            ).fetchall()
-            for row in rows:
-                merged_text = ignored_batch_texts.get(row["batch_id"], row["merged_text"])
+            )
+            for row in _iter_rows(rows, limit):
+                merged_text = row["merged_text"]
                 if not isinstance(merged_text, str) or not merged_text.strip():
                     continue
                 stage_path = str(row["stage_path"] or "").strip()
@@ -518,7 +554,7 @@ def export_eval_candidates(
                         tr.stage_path,
                         tr.decision_confidence,
                         tr.batch_id,
-                        mb.merged_text
+                        {merged_text_expr} AS merged_text
                     FROM triage_feedback AS tf
                     JOIN triage_runs AS tr ON tr.run_id = tf.run_id
                     LEFT JOIN merge_batches AS mb ON tr.batch_id = mb.batch_id
@@ -527,9 +563,9 @@ def export_eval_candidates(
                     ORDER BY tf.updated_at_epoch DESC, tf.run_id DESC
                     """,
                     (cutoff_epoch,),
-                ).fetchall()
-                for row in fb_rows:
-                    merged_text = ignored_batch_texts.get(row["batch_id"], row["merged_text"])
+                )
+                for row in _iter_rows(fb_rows, limit):
+                    merged_text = row["merged_text"]
                     if not isinstance(merged_text, str) or not merged_text.strip():
                         continue
                     exp_route = str(row["expected_route"] or "").strip()
@@ -549,7 +585,7 @@ def export_eval_candidates(
 
         if "staff_cases" in tables:
             rows = conn.execute(
-                """
+                f"""
                 SELECT
                     case_id,
                     case_kind,
@@ -557,16 +593,15 @@ def export_eval_candidates(
                     latest_message,
                     created_at_epoch,
                     updated_at_epoch
-                FROM staff_cases
+                FROM staff_cases AS sc
                 WHERE (created_at_epoch >= ? OR updated_at_epoch >= ?)
                   AND status <> 'ignored'
+                  AND {_not_ignored_case_sql(conn, tables, inbound_cols, 'sc.case_id')}
                 ORDER BY COALESCE(updated_at_epoch, created_at_epoch) DESC, case_id DESC
                 """,
                 (cutoff_epoch, cutoff_epoch),
-            ).fetchall()
-            for row in rows:
-                if row["case_id"] in excluded_case_ids:
-                    continue
+            )
+            for row in _iter_rows(rows, limit):
                 latest_msg = str(row["latest_message"] or "").strip()
                 summary_txt = str(row["summary"] or "").strip()
                 question_text = latest_msg or summary_txt
@@ -586,30 +621,45 @@ def export_eval_candidates(
                 )
 
         if "preset_drafts" in tables:
-            excluded_questions = {
-                str(text or "").strip()
-                for batch_id, text in conn.execute("SELECT batch_id, merged_text FROM merge_batches")
-                if batch_id in ignored_batch_texts
-            } if ignored_batch_texts and "merge_batches" in tables else set()
+            conn.create_function(
+                "eval_export_strip",
+                1,
+                lambda value: str(value or "").strip(),
+                deterministic=True,
+            )
+            draft_cols = _table_columns(conn, "preset_drafts")
+            draft_filters: list[str] = []
+            if "source_case_id" in draft_cols:
+                draft_filters.append(
+                    _not_ignored_case_sql(conn, tables, inbound_cols, "pd.source_case_id")
+                )
+            if {"source_event_seq"} <= draft_cols and {"seq", "ignored_at_epoch"} <= inbound_cols:
+                draft_filters.append(
+                    f"NOT ({_is_ignored_event_sql(inbound_cols, 'pd.source_event_seq')})"
+                )
+            if "merge_batches" in tables and {"batch_id", "merged_text"} <= _table_columns(
+                conn, "merge_batches"
+            ):
+                draft_filters.append(
+                    "NOT EXISTS (SELECT 1 FROM merge_batches AS ignored_mb "
+                    "WHERE eval_export_strip(ignored_mb.merged_text) = "
+                    "eval_export_strip(pd.source_question) "
+                    f"AND {_is_ignored_batch_sql(conn, tables, inbound_cols, 'ignored_mb.batch_id')})"
+                )
+            draft_where = "".join(f"\n                  AND {clause}" for clause in draft_filters)
             rows = conn.execute(
-                """
-                SELECT
-                    *
-                FROM preset_drafts
-                WHERE created_at_epoch >= ? OR updated_at_epoch >= ?
-                ORDER BY COALESCE(updated_at_epoch, created_at_epoch) DESC, draft_id DESC
+                f"""
+                SELECT pd.*
+                FROM preset_drafts AS pd
+                WHERE (pd.created_at_epoch >= ? OR pd.updated_at_epoch >= ?){draft_where}
+                ORDER BY COALESCE(pd.updated_at_epoch, pd.created_at_epoch) DESC, pd.draft_id DESC
                 """,
                 (cutoff_epoch, cutoff_epoch),
-            ).fetchall()
-            for row in rows:
+            )
+            for row in _iter_rows(rows, limit):
                 draft = dict(row)
                 src_q = str(draft["source_question"] or "").strip()
-                if (
-                    not src_q
-                    or draft.get("source_case_id") in excluded_case_ids
-                    or draft.get("source_event_seq") in ignored_event_ids
-                    or src_q in excluded_questions
-                ):
+                if not src_q:
                     continue
                 ts = (
                     float(row["updated_at_epoch"])
