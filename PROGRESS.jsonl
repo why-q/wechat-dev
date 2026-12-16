@@ -366,3 +366,4 @@
 {"date":"2026-12-16","event":"audit_debounce_maintenance","change":"默认合批允许不同读者并发分诊，同一读者按序提交。清空和恢复等待在途批次完成。","environment":"本地 Python 3.13、合成并发读者和临时 SQLite 数据库。","checks":"两项关键回归在旧版失败。修复后调度 50 项与历史维护 45 项通过，覆盖清空、恢复、同一读者顺序和失败分支。"}
 {"date":"2026-12-16","event":"audit_local_unknown_receipt","change":"微信发送超时后，旧单机看板、消息接口和日志统一标记送达状态未确认。","environment":"本地 Python 3.13 和 Chromium，回环服务与合成微信超时回调。","checks":"回调、应急队列与维护回退 75 项通过。浏览器核对未确认提示。"}
 {"date":"2026-12-16","event":"audit_article_bytes_and_regressions","change":"文章归档与试运行都按完整请求字节数和条数拆包。保留 L2 公告生命周期测试，增加 L3 同批静默断言。重启恢复用一个分诊槽位验证排队批次。","environment":"隔离工作树、本地 Python 3.13、Node 和合成文章。","checks":"b23a9bf 主服务 1259 项中 3 条旧断言失败，离线 40 项、种子题 68 题通过。更新后公告和应答 65 项通过，文章归档定向 37 项通过。"}
+{"date":"2026-12-16","event":"audit_late_fallback","change":"自动回复和分诊失败后补建工单时，在数据库写锁内核对原任务所属的历史代次。","environment":"本地 Python 3.13、隔离工作树、临时 SQLite 和合成传输结果。","checks":"微信拒收、超时和分诊异常三种场景在 b23a9bf 复现误建工单。修复后 18 项定向测试通过。"}

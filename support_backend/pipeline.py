@@ -1411,11 +1411,11 @@ class SupportPipeline:
                 return res
         return None
 
-    async def _escalate_failed_batch(self, outcome: FlushOutcome) -> None:
+    async def _escalate_failed_batch(self, outcome: FlushOutcome, *, expected_epoch: int | None = None) -> None:
         """Last-resort staff escalation when triage or commit fails so no reader message is silently dropped."""
         if outcome.route_stage != "ready_for_triage" or not outcome.batch.reader_id:
             return
-        epoch = self.store.maintenance_epoch
+        epoch = self.store.maintenance_epoch if expected_epoch is None else expected_epoch
         create_case = getattr(self.store, "create_staff_case", None)
         if not callable(create_case):
             return
@@ -1439,14 +1439,16 @@ class SupportPipeline:
                 source_batch_id=outcome.batch.batch_id,
                 source_event_seq=source_seq,
                 case_kind="staff_todo",
+                expected_maintenance_epoch=epoch,
             )
-            created_case_id = getattr(created_case, "case_id", None) if created_case is not None else None
+            if created_case is None:
+                return
+            created_case_id = created_case.case_id
             try:
                 from .responder import FALLBACK_TEMPLATE_REPLY
 
                 account_id, reader_id = outcome.batch.account_id, outcome.batch.reader_id
                 kind = "fallback_tier2_error"
-                ref_id = created_case_id if created_case_id is not None else outcome.batch.batch_id
                 content = self._resolve_template_reply("fallback", FALLBACK_TEMPLATE_REPLY)
                 run_id = None
                 if outcome.batch.status == "flushed" and not await self.auto_reply_shadow_reason(account_id, reader_id, kind):
@@ -1454,7 +1456,7 @@ class SupportPipeline:
                         self.store.record_triage_run, batch_id=outcome.batch.batch_id,
                         account_id=account_id, reader_id=reader_id, generation=outcome.batch.generation,
                         clarified_already=False, stage_path=kind, reply_preview=content,
-                        staff_case_id=created_case_id, outbound=(kind, ref_id, source_seq),
+                        staff_case_id=created_case_id, outbound=(kind, created_case_id, source_seq),
                         expected_maintenance_epoch=epoch,
                     )
                     if not run_id:
@@ -1463,7 +1465,7 @@ class SupportPipeline:
                     account_id=account_id,
                     reader_id=reader_id,
                     trigger_kind=kind,
-                    trigger_ref_id=ref_id,
+                    trigger_ref_id=created_case_id,
                     content=content,
                     outbox_run_id=run_id,
                     case_id=created_case_id,
@@ -1929,7 +1931,7 @@ class SupportPipeline:
                         extra={"_runtime_log_recorded": True},
                     )
             if (triage_failed or commit_failed) and not handoff_won:
-                await self._escalate_failed_batch(outcome)
+                await self._escalate_failed_batch(outcome, expected_epoch=epoch)
         if self.on_batch_flushed is not None:
             try:
                 hook_result = self.on_batch_flushed(outcome)
@@ -3048,6 +3050,7 @@ class SupportPipeline:
                 reply_id=reply_id,
                 reason=type(exc).__name__,
                 reply_content=content,
+                expected_epoch=epoch,
             )
             return reply_id
 
@@ -3130,6 +3133,7 @@ class SupportPipeline:
                 reply_id=reply_id,
                 reason=f"errcode_{errcode}" if errcode is not None else "rejected",
                 reply_content=content,
+                expected_epoch=epoch,
             )
         return reply_id
 
@@ -3145,6 +3149,7 @@ class SupportPipeline:
         reply_id: int,
         reason: str,
         reply_content: str,
+        expected_epoch: int,
     ) -> None:
         """Create a staff_todo when an automated reader reply fails to deliver and has no open case."""
         if case_id is not None or not reader_id:
@@ -3184,6 +3189,7 @@ class SupportPipeline:
                 source_batch_id=batch_id,
                 source_event_seq=seq,
                 case_kind="staff_todo",
+                expected_maintenance_epoch=expected_epoch,
             )
         except Exception as exc:
             log_warning(

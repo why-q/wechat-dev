@@ -139,6 +139,93 @@ class FallbackHardeningTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_failed_immediate_reply_does_not_create_ticket_after_restore(self):
+        async def exercise(store, failure):
+            loop = asyncio.get_running_loop()
+            entered = asyncio.Event()
+            finished = asyncio.Event()
+            release = threading.Event()
+            create_case = store.create_staff_case
+
+            def paused_create_case(**kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(timeout=5):
+                    raise TimeoutError("test did not release case creation")
+                result = create_case(**kwargs)
+                loop.call_soon_threadsafe(finished.set)
+                return result
+
+            def triage(outcome):
+                if failure == "triage":
+                    raise RuntimeError("triage failed")
+
+            def send_text(reader_id, content):
+                if failure == "timeout":
+                    raise TimeoutError("send timed out")
+                return {"ok": False, "errcode": 45015}
+
+            async def commit(outcome, plan):
+                if failure != "triage":
+                    await pipeline.deliver_reply(
+                        account_id=outcome.batch.account_id,
+                        reader_id=outcome.batch.reader_id,
+                        trigger_kind="tier2_short",
+                        trigger_ref_id=outcome.batch.batch_id,
+                        content="外文图书借阅规则说明。",
+                        batch_id=outcome.batch.batch_id,
+                        seq=outcome.event_seqs[-1],
+                    )
+
+            pipeline = SupportPipeline(
+                store=store,
+                auto_reply_enabled=True,
+                send_text_fn=send_text,
+                triage_fn=triage,
+                commit_handler=commit,
+            )
+            payload = {
+                "to_user": "gh_lib",
+                "from_user": "o_outfail",
+                "msg_type": "text",
+                "msg_id": "of_restore",
+                "content": "请问如何借阅外文图书？",
+            }
+            await pipeline.start()
+            try:
+                result = pipeline.ingest_sync(payload)
+                assert result.batch is not None
+                batch_id = result.batch.batch_id
+                backup = Path(self._tmp.name) / f"backup_{failure}.db"
+                store.export_sqlite_backup(backup)
+                with patch.object(store, "create_staff_case", side_effect=paused_create_case):
+                    await pipeline.process_ingest_side_effects(result, payload)
+                    try:
+                        await asyncio.wait_for(entered.wait(), timeout=2)
+                        await pipeline.restore_from_sqlite(backup)
+                        self.assertGreater(store.maintenance_epoch, result.maintenance_epoch)
+                    finally:
+                        release.set()
+                    await asyncio.wait_for(finished.wait(), timeout=2)
+
+                batch = store.get_batch(batch_id)
+                assert batch is not None
+                self.assertEqual(
+                    (store.list_staff_cases(), batch.staff_case_id,
+                     [(event["seq"], event["staff_case_id"]) for event in store.list_events()]),
+                    ([], None, [(result.seq, None)]),
+                )
+            finally:
+                release.set()
+                await pipeline.stop()
+
+        for failure in ("rejected", "timeout", "triage"):
+            with self.subTest(failure=failure):
+                store = SupportStore(self.db_path.with_name(f"{failure}.db"), merge_enabled=False)
+                try:
+                    asyncio.run(exercise(store, failure))
+                finally:
+                    store.close()
+
     def test_3_tier2_emergency_outcome_routes_to_emergency_case_and_reply(self):
         store = SupportStore(self.db_path, merge_enabled=False)
         try:

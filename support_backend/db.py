@@ -3193,9 +3193,12 @@ class SupportStore:
         source_event_seq: int | None = None,
         case_kind: str = "staff_todo",
         now_epoch: float | None = None,
-    ) -> StaffCaseSnapshot:
-        """Create a staff case (e.g., Fallback handoff to-do) and mark it open."""
+        expected_maintenance_epoch: int | None = None,
+    ) -> StaffCaseSnapshot | None:
+        """Create an open staff case unless its expected history epoch is stale."""
         with self._lock:
+            if expected_maintenance_epoch is not None and self._maintenance_epoch != expected_maintenance_epoch:
+                return None
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             with self._conn:
