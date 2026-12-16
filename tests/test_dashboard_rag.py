@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi import FastAPI
 
@@ -17,7 +19,9 @@ from support_backend.dashboard import create_dashboard_router
 from support_backend.dashboard_rag import (
     RAG_DOCS_EXTRA_CSS,
     delete_staged_markdown_file,
+    delete_staged_markdown_files,
     load_rag_document_inventory,
+    mark_staged_files_promoted,
     save_edited_staged_markdown_file,
     save_uploaded_markdown_files,
     validate_preset_markdown,
@@ -1390,6 +1394,62 @@ class DashboardRagTests(unittest.TestCase):
         resync_after_del = store.ingest_payload(batch)
         self.assertEqual((resync_after_del.created, resync_after_del.updated, resync_after_del.skipped), (0, 0, 1))
         self.assertEqual(list(self.staged_dir.glob("*.md")), [])
+
+    def test_staged_removal_restores_the_batch_when_manifest_replace_fails(self):
+        batch = {"articles": [
+            {"article_id": "first", "title": "入馆须知", "content": "<p>原正文一</p>"},
+            {"article_id": "second", "title": "借阅通知", "content": "<p>原正文二</p>"},
+        ]}
+        real_replace = os.replace
+        for remove, state in (
+            (delete_staged_markdown_files, "deleted"),
+            (mark_staged_files_promoted, "promoted"),
+        ):
+            with self.subTest(state=state):
+                root = self.staged_dir / state
+                archive = ArticleArchiveStore(root)
+                names = [row["filename"] for row in archive.ingest_payload(batch).processed]
+                before = {path.name: path.read_bytes() for path in root.iterdir()}
+
+                def fail_manifest_replace(source, target):
+                    if target == archive.manifest_path:
+                        raise OSError("manifest replace failed")
+                    return real_replace(source, target)
+
+                with patch("support_backend.shared.os.replace", side_effect=fail_manifest_replace):
+                    with self.assertRaisesRegex(OSError, "manifest replace failed"):
+                        remove(root, names)
+
+                self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
+                self.assertEqual(archive.ingest_payload(batch).unchanged, 2)
+
+                self.assertEqual(remove(root, [*names, names[0], "missing.md"]), 2)
+                resync = archive.ingest_payload(batch)
+                self.assertEqual([row["status"] for row in resync.processed], [f"skipped_{state}"] * 2)
+                self.assertEqual({path.name for path in root.iterdir()}, {"manifest.json", "sync-runs.jsonl"})
+
+    def test_batch_delete_keeps_failed_file_and_tombstones_successful_file(self):
+        archive = ArticleArchiveStore(self.staged_dir)
+        batch = {"articles": [
+            {"article_id": "remove", "title": "入馆须知", "content": "<p>可删除正文</p>"},
+            {"article_id": "keep", "title": "借阅通知", "content": "<p>应保留正文</p>"},
+        ]}
+        removed, kept = (self.staged_dir / row["filename"] for row in archive.ingest_payload(batch).processed)
+        kept_contents = kept.read_bytes()
+        real_rename = os.rename
+
+        def fail_one_rename(source, target):
+            if source == kept:
+                raise PermissionError("cannot move staged file")
+            return real_rename(source, target)
+
+        with patch("support_backend.dashboard_rag.os.rename", side_effect=fail_one_rename):
+            self.assertEqual(delete_staged_markdown_files(self.staged_dir, [removed.name, kept.name]), 1)
+
+        resync = archive.ingest_payload(batch)
+        self.assertEqual([row["status"] for row in resync.processed], ["skipped_deleted", "unchanged"])
+        self.assertFalse(removed.exists())
+        self.assertEqual(kept.read_bytes(), kept_contents)
 
     def test_validate_preset_markdown_allows_hr_and_numeric_ref_blocks_js_autolink_and_dead_css_removed(self):
         catalog = PresetCatalog.from_corpus_dirs(self.corpus_dir, self.dynamic_presets_dir)

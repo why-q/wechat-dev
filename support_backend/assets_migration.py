@@ -19,7 +19,13 @@ import tempfile
 import threading
 from typing import Any
 
-from .presets import _extract_preset_id, split_frontmatter
+from .presets import (
+    _extract_preset_id,
+    _preset_document,
+    render_preset_markdown,
+    safe_preset_filename,
+    split_frontmatter,
+)
 from .shared import FRONTMATTER_RE, atomic_write_text
 
 SEED_STATE_FILENAME = ".seed-state.json"
@@ -445,41 +451,67 @@ def _migrate_presets_category(
             "errors": errors,
         }
 
-    existing_filenames: set[str] = set()
+    existing_filenames = {path.name for path in existing_files}
+    empty_filenames: set[str] = set()
     existing_preset_ids: set[str] = set()
     for existing in existing_files:
-        existing_filenames.add(existing.name)
         try:
-            raw = existing.read_text(encoding="utf-8")
-            meta, _ = split_frontmatter(raw)
+            meta, body = split_frontmatter(existing.read_text(encoding="utf-8"))
         except Exception:
-            meta = {}
-        existing_preset_ids.add(_extract_preset_id(meta, existing))
+            continue
+        if body:
+            existing_preset_ids.add(_extract_preset_id(meta, existing))
+        else:
+            empty_filenames.add(existing.name)
 
-    for src_file in _list_matching_files(src_dir, "presets"):
+    def occupied(path: Path) -> bool:
+        return path.name in existing_filenames or path.exists() or path.is_symlink()
+
+    seed_files = _list_matching_files(src_dir, "presets")
+    seed_filenames = {path.name for path in seed_files}
+    for src_file in seed_files:
         dst_file = dst_dir / src_file.name
         try:
             raw = src_file.read_text(encoding="utf-8")
-            meta, _ = split_frontmatter(raw)
+            meta, body = split_frontmatter(raw)
             preset_id = _extract_preset_id(meta, src_file)
         except Exception as exc:
             errors.append(f"{src_file.name}: {type(exc).__name__}: {exc}")
             continue
 
-        if (
-            preset_id in existing_preset_ids
-            or src_file.name in existing_filenames
-            or dst_file.exists()
-            or dst_file.is_symlink()
-        ):
+        if preset_id in existing_preset_ids:
+            skipped_existing.append(src_file.name)
+            continue
+
+        use_alternate_path = bool(body) and dst_file.name in empty_filenames
+        if use_alternate_path:
+            # Keep the empty override in place and publish the seed under an unused name.
+            filename_title = src_file.stem.removeprefix("1.").strip()
+            index = 1
+            while dst_file.name in seed_filenames or occupied(dst_file):
+                dst_file = dst_dir / safe_preset_filename(f"seed-{index} {filename_title}", preset_id)
+                index += 1
+            if not all(isinstance(meta.get(key), str) and str(meta[key]).strip() for key in ("id", "title")):
+                preset = _preset_document(meta, body, src_file, is_dynamic=False)
+                raw = render_preset_markdown(
+                    preset_id=preset_id,
+                    title=preset.title,
+                    aliases=preset.aliases,
+                    applicability=preset.applicability,
+                    body=body,
+                )
+        elif occupied(dst_file):
             skipped_existing.append(src_file.name)
             continue
 
         try:
             if dry_run or _create_asset_file(dst_file, raw, mode=file_mode, dir_mode=dir_mode):
-                copied.append(src_file.name)
-                existing_preset_ids.add(preset_id)
-                existing_filenames.add(src_file.name)
+                copied.append(dst_file.name)
+                if body:
+                    existing_preset_ids.add(preset_id)
+                existing_filenames.add(dst_file.name)
+            elif use_alternate_path:
+                errors.append(f"{dst_file.name}: seed destination appeared during migration")
             else:
                 skipped_existing.append(src_file.name)
         except OSError as exc:

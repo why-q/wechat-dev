@@ -8,14 +8,18 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict, deque
-from contextlib import asynccontextmanager
+from collections.abc import Callable
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from ipaddress import IPv6Address, ip_address
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener, urlopen
@@ -143,6 +147,7 @@ _FORWARD_ALLOW_TEST_REPLY = _env_flag("WECHAT_FORWARD_ALLOW_TEST_REPLY", False)
 _CLOUD_PUSH_ENABLED, _AUTO_REPLY_ENABLED, _DASHBOARD_ENABLED = _resolve_runtime_modes(
     _FORWARD_URL, _TOKEN
 )
+_LOCAL_REPLY_STATE_DIR = os.environ.get("WECHAT_LOCAL_REPLY_STATE_DIR", "").strip()
 _CLOUD_EXPECTED_SOURCE = os.environ.get("WECHAT_CLOUD_EXPECTED_SOURCE", "").strip()
 _CLOUD_EXPECTED_ENV = os.environ.get("WECHAT_CLOUD_EXPECTED_ENV", "").strip()
 _CLOUD_EXPECTED_APPID = os.environ.get("WECHAT_CLOUD_EXPECTED_APPID", "").strip()
@@ -182,6 +187,7 @@ _HTTP_TIMEOUT_SECONDS = 5
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
     application.state.rag_responder = None
+    application.state.local_reply_queue = None
     header_checks = sum(
         1
         for item in (_CLOUD_EXPECTED_SOURCE, _CLOUD_EXPECTED_ENV, _CLOUD_EXPECTED_APPID)
@@ -217,7 +223,28 @@ async def _lifespan(application: FastAPI):
             _LOGGER.info("RAG startup initialized")
     else:
         _LOGGER.info("RAG startup disabled")
-    yield
+
+    local_reply_worker = None
+    if (
+        _LOCAL_REPLY_STATE_DIR
+        and not _FORWARD_URL
+        and not _CLOUD_PUSH_ENABLED
+        and application.state.rag_responder is not None
+    ):
+        queue = _LocalReplyQueue(Path(_LOCAL_REPLY_STATE_DIR) / "local-replies.sqlite3", asyncio.Event())
+        await asyncio.to_thread(_initialize_local_reply_db, queue.database)
+        application.state.local_reply_queue = queue
+        local_reply_worker = asyncio.create_task(
+            _resume_local_replies(queue, application.state.rag_responder)
+        )
+    try:
+        yield
+    finally:
+        if local_reply_worker is not None:
+            application.state.local_reply_queue = None
+            local_reply_worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await local_reply_worker
 
 
 app = FastAPI(
@@ -467,7 +494,9 @@ def _resolve_open_api_mode(override: bool | None = None) -> bool:
     return False
 
 
-def _send_customer_message(to_user: str, content: str) -> bool | None:
+def _send_customer_message(
+    to_user: str, content: str, *, before_send: Callable[[], bool] | None = None
+) -> bool | None:
     payload = {
         "touser": to_user,
         "msgtype": "text",
@@ -489,6 +518,8 @@ def _send_customer_message(to_user: str, content: str) -> bool | None:
                 access_token = _get_access_token()
                 query = urlencode({"access_token": access_token})
                 url = f"https://api.weixin.qq.com/cgi-bin/message/custom/send?{query}"
+            if attempt == 0 and before_send is not None and not before_send():
+                return False
             send_started = True
             result = _request_json(url, payload)
         except Exception as exc:
@@ -537,7 +568,12 @@ def _send_customer_message(to_user: str, content: str) -> bool | None:
 
 
 async def _answer_then_send(
-    responder, question: str, to_user: str, record_id: int
+    responder,
+    question: str,
+    to_user: str,
+    record_id: int,
+    *,
+    before_send: Callable[[], bool] | None = None,
 ) -> None:
     started_at = time.monotonic()
     _LOGGER.info("WeChat reply task started: record_id=%d", record_id)
@@ -564,8 +600,11 @@ async def _answer_then_send(
             )
 
         _LOGGER.info("WeChat reply send started: record_id=%d", record_id)
+        send = _send_customer_message
+        if before_send is not None:
+            send = partial(send, before_send=before_send)
         try:
-            sent = await asyncio.to_thread(_send_customer_message, to_user, reply)
+            sent = await asyncio.to_thread(send, to_user, reply)
         except Exception as exc:
             _LOGGER.warning(
                 "WeChat reply failed: reason=worker_error error_type=%s record_id=%d",
@@ -792,6 +831,118 @@ def _parse_cloud_callback_fields(body: bytes) -> _ParsedCallback | None:
         )
 
     return _parse_xml_callback_fields(body, allow_check=True)
+
+
+_LOCAL_REPLY_RECEIPT_TTL_SECONDS = 24 * 60 * 60
+_LOCAL_REPLY_MAX_RECEIPTS = 4096
+
+
+@dataclass(frozen=True)
+class _LocalReplyQueue:
+    database: Path
+    wakeup: asyncio.Event
+
+
+@contextmanager
+def _open_local_reply_db(path: Path):
+    with closing(sqlite3.connect(path, timeout=0.25)) as db, db:
+        db.execute("PRAGMA synchronous = EXTRA")
+        db.execute("PRAGMA secure_delete = ON")
+        yield db
+
+
+def _expire_local_reply_receipts(db: sqlite3.Connection) -> None:
+    db.execute(
+        "DELETE FROM local_replies WHERE send_started_at <= ?",
+        (int(time.time()) - _LOCAL_REPLY_RECEIPT_TTL_SECONDS,),
+    )
+
+
+def _initialize_local_reply_db(path: Path) -> None:
+    with _open_local_reply_db(path) as db:
+        db.execute("PRAGMA journal_mode = DELETE")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS local_replies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                digest BLOB NOT NULL UNIQUE,
+                question TEXT,
+                recipient TEXT,
+                send_started_at INTEGER
+            )
+        """)
+        db.execute("CREATE INDEX IF NOT EXISTS local_replies_by_send ON local_replies(send_started_at)")
+        _expire_local_reply_receipts(db)
+
+
+def _enqueue_local_reply(path: Path, callback: _ParsedCallback, notify: Callable[[], object]) -> bool:
+    message_id = (callback.message_id or "").strip()
+    if message_id:
+        identity = ("id", callback.to_user, message_id)
+    else:
+        identity = ("text", callback.to_user, callback.from_user, callback.create_time, callback.content)
+    digest = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).digest()
+    with _open_local_reply_db(path) as db:
+        _expire_local_reply_receipts(db)
+        inserted = db.execute(
+            "INSERT INTO local_replies(digest, question, recipient) VALUES (?, ?, ?) "
+            "ON CONFLICT(digest) DO NOTHING",
+            (digest, callback.content, callback.from_user),
+        ).rowcount == 1
+    if inserted:
+        notify()
+    return inserted
+
+
+def _next_local_reply(path: Path, after_id: int) -> tuple[int, str, str] | None:
+    with _open_local_reply_db(path) as db:
+        return db.execute(
+            "SELECT id, question, recipient FROM local_replies "
+            "WHERE send_started_at IS NULL AND id > ? ORDER BY id LIMIT 1",
+            (after_id,),
+        ).fetchone()
+
+
+def _claim_local_reply_send(path: Path, reply_id: int) -> bool:
+    # Once the POST can reach WeChat, a restart must not replay it.
+    with _open_local_reply_db(path) as db:
+        claimed = db.execute(
+            "UPDATE local_replies SET question = NULL, recipient = NULL, send_started_at = ? "
+            "WHERE id = ? AND send_started_at IS NULL",
+            (int(time.time()), reply_id),
+        ).rowcount == 1
+        if claimed:
+            _expire_local_reply_receipts(db)
+            db.execute(
+                "DELETE FROM local_replies WHERE id IN ("
+                "SELECT id FROM local_replies WHERE send_started_at IS NOT NULL "
+                "ORDER BY send_started_at DESC, id DESC LIMIT -1 OFFSET ?)",
+                (_LOCAL_REPLY_MAX_RECEIPTS,),
+            )
+    return claimed
+
+
+async def _resume_local_replies(queue: _LocalReplyQueue, responder) -> None:
+    # A pre-send failure stays pending for startup without blocking newer replies.
+    last_id = 0
+    while True:
+        queue.wakeup.clear()
+        try:
+            row = await asyncio.to_thread(_next_local_reply, queue.database, last_id)
+        except sqlite3.OperationalError as exc:
+            _LOGGER.warning("WeChat local reply queue read failed: error_type=%s", type(exc).__name__)
+            await asyncio.sleep(1)
+            continue
+        if row is None:
+            await queue.wakeup.wait()
+            continue
+        last_id, question, recipient = row
+        record_id = _store_message(question, None)
+        assert record_id is not None
+        _LOGGER.info("WeChat reply task scheduled: record_id=%d", record_id)
+        await _answer_then_send(
+            responder, question, recipient, record_id,
+            before_send=partial(_claim_local_reply_send, queue.database, last_id),
+        )
 
 
 _KNOWN_WECHAT_TYPES = {
@@ -1745,6 +1896,22 @@ async def receive_callback(
         if responder is None:
             _LOGGER.error("WeChat text callback rejected: reason=rag_not_ready")
             raise HTTPException(503, "RAG responder is not ready")
+        queue = getattr(app.state, "local_reply_queue", None)
+        if queue is not None:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    inserted = await asyncio.to_thread(
+                        _enqueue_local_reply,
+                        queue.database,
+                        parsed_fields,
+                        partial(loop.call_soon_threadsafe, queue.wakeup.set),
+                    )
+            except (TimeoutError, sqlite3.Error) as exc:
+                _LOGGER.warning("WeChat local reply enqueue failed: error_type=%s", type(exc).__name__)
+                raise HTTPException(503, "local reply queue unavailable") from None
+            if not inserted:
+                _LOGGER.warning("WeChat reply task skipped: reason=duplicate_message")
+            return PlainTextResponse("success", headers=_HEADERS)
         record_id = _store_message(question, message_id)
         if record_id is None:
             _LOGGER.warning("WeChat reply task skipped: reason=duplicate_message")

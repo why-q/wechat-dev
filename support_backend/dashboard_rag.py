@@ -24,6 +24,7 @@ import re
 import stat
 from typing import Any
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 import zipfile
 
 from .articles import (
@@ -35,6 +36,8 @@ from .articles import (
     _SAFE_SLUG_STRIP_RE,
     _TOMBSTONE_STATES,
     _normalize_article_url,
+    _remove_archive_file,
+    _restore_archive_file,
 )
 from .assets_migration import (
     resolve_active_corpus_dirs,
@@ -2221,33 +2224,41 @@ def delete_staged_markdown_files(
         return 0
 
     store = ArticleArchiveStore(root)
-    deleted_names: set[str] = set()
+    backups: dict[str, Path] = {}
     with store.locked():
         store.load_manifest()
-        for raw_name in filenames:
-            clean_name = str(raw_name or "").strip()
-            if (
-                not clean_name
-                or clean_name in deleted_names
-                or "/" in clean_name
-                or "\\" in clean_name
-                or ".." in clean_name
-                or clean_name.startswith(".")
-                or not clean_name.lower().endswith(".md")
-            ):
-                continue
-            target = (root / clean_name).resolve()
-            if target.parent != root or not target.is_file():
-                continue
-            try:
-                target.unlink()
-                deleted_names.add(clean_name)
-            except OSError:
-                continue
+        try:
+            for raw_name in filenames:
+                clean_name = str(raw_name or "").strip()
+                if (
+                    not clean_name
+                    or clean_name in backups
+                    or "/" in clean_name
+                    or "\\" in clean_name
+                    or ".." in clean_name
+                    or clean_name.startswith(".")
+                    or not clean_name.lower().endswith(".md")
+                ):
+                    continue
+                target = root / clean_name
+                try:
+                    if not stat.S_ISREG(target.lstat().st_mode):
+                        continue
+                    # Keep each original recoverable until the manifest write succeeds.
+                    backups[clean_name] = target.rename(root / f".staged-delete-{uuid4().hex}.bak")
+                except OSError:
+                    continue
 
-        if deleted_names:
-            store.mark_files_state(deleted_names, state=state)
-    return len(deleted_names)
+            if backups:
+                store.mark_files_state(list(backups), state=state)
+        except BaseException:
+            for name, backup in backups.items():
+                _restore_archive_file(backup, root / name)
+            raise
+
+        for backup in backups.values():
+            _remove_archive_file(backup)
+    return len(backups)
 
 
 def mark_staged_files_promoted(staged_dir: Path, filenames: Sequence[str]) -> int:

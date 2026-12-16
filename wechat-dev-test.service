@@ -16,6 +16,7 @@ StateDirectoryMode=0700
 Environment=HOME=/var/lib/private/wechat-dev-test
 EnvironmentFile=/root/Work/wechat_dev_test/.env
 EnvironmentFile=/root/Work/wechat_dev_test/rag-poc/.env
+Environment=WECHAT_LOCAL_REPLY_STATE_DIR=%S/wechat-dev-test
 Environment=RAG_INDEX_DIR=/srv/wechat-dev-test/index
 Environment=RAG_CORPUS_DIR=/srv/wechat-dev-test/rag-poc/corpus
 Environment=RAG_NLTK_DATA_DIR=/var/lib/private/wechat-dev-test/nltk_data

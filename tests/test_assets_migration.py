@@ -359,6 +359,84 @@ class AssetsMigrationTests(unittest.TestCase):
         self.assertFalse(is_category_seeded(self.runtime_root, "templates"))
         self.assertFalse(is_category_seeded(self.runtime_root, "filters"))
 
+    def test_empty_dynamic_presets_keep_seed_answers_and_original_bytes(self) -> None:
+        for same_filename in (False, True):
+            with self.subTest(same_filename=same_filename):
+                runtime = self.root / f"empty_preset_{same_filename}"
+                presets = runtime / "presets"
+                presets.mkdir(parents=True)
+                name = "1. 图书续借.md" if same_filename else "1. 未完成的续借覆写.md"
+                invalid_path = presets / name
+                invalid_raw = b'\xef\xbb\xbf---\r\nid: "preset_book_renewal"\r\n---\r\n \t\r\n'
+                invalid_path.write_bytes(invalid_raw)
+                options = dict(
+                    runtime_root=runtime,
+                    static_corpus_dir=self.static_corpus,
+                    dynamic_presets_dir=presets,
+                    categories=("presets",),
+                )
+
+                dry_run = migrate_runtime_assets(**options, dry_run=True)["categories"]["presets"]
+                self.assertEqual(len(dry_run["copied"]), 3)
+                self.assertEqual(dry_run["errors"], [])
+                self.assertEqual(invalid_path.read_bytes(), invalid_raw)
+                self.assertEqual(list(presets.iterdir()), [invalid_path])
+                self.assertFalse(is_category_seeded(runtime, "presets"))
+
+                result = migrate_runtime_assets(**options)["categories"]["presets"]
+                self.assertEqual(len(result["copied"]), 3)
+                self.assertEqual(result["errors"], [])
+                self.assertTrue(result["seeded_now"])
+                self.assertEqual(invalid_path.read_bytes(), invalid_raw)
+                static, dynamic = resolve_active_presets_dirs(self.static_corpus, presets)
+                self.assertIsNone(static)
+                catalog = PresetCatalog.from_corpus_dirs(static, dynamic)
+                self.assertEqual(len(catalog.presets), 3)
+                renewal = catalog.match_exact("续借")
+                self.assertIsNotNone(renewal)
+                self.assertEqual(renewal.preset_id, "preset_book_renewal")
+                self.assertEqual(renewal.body, "静态版续借说明：续期 15 天。")
+                self.assertEqual(
+                    renewal.source_path.read_bytes(),
+                    (self.static_corpus / "1. 图书续借.md").read_bytes(),
+                )
+                before = {path.name: path.read_bytes() for path in presets.iterdir()}
+                second = migrate_runtime_assets(**options)["categories"]["presets"]
+                self.assertTrue(second["already_seeded"])
+                self.assertEqual(second["copied"], [])
+                self.assertEqual(before, {path.name: path.read_bytes() for path in presets.iterdir()})
+
+    def test_empty_override_keeps_legacy_seed_identity_after_migration_retry(self) -> None:
+        name = "1. 旧版预设.md"
+        (self.static_corpus / name).write_text(
+            "---\naliases:\n  - 旧版预设\n---\n旧版预设正文。\n", encoding="utf-8"
+        )
+        expected = PresetCatalog.from_dir(self.static_corpus).match_exact("旧版预设")
+        presets = self.runtime_root / "presets"
+        presets.mkdir(parents=True)
+        invalid_path = presets / name
+        invalid_raw = b" \t\r\n"
+        invalid_path.write_bytes(invalid_raw)
+        options = dict(
+            runtime_root=self.runtime_root,
+            static_corpus_dir=self.static_corpus,
+            dynamic_presets_dir=presets,
+            categories=("presets",),
+        )
+
+        first = migrate_runtime_assets(**options)["categories"]["presets"]
+        self.assertTrue(first["seeded_now"])
+        (self.runtime_root / SEED_STATE_FILENAME).unlink()
+        retry = migrate_runtime_assets(**options)["categories"]["presets"]
+        self.assertTrue(retry["seeded_now"])
+        self.assertEqual(retry["copied"], [])
+        actual = PresetCatalog.from_dir(presets).match_exact("旧版预设")
+        self.assertIsNotNone(actual)
+        self.assertEqual(actual.preset_id, expected.preset_id)
+        self.assertEqual(actual.title, expected.title)
+        self.assertEqual(actual.body, expected.body)
+        self.assertEqual(invalid_path.read_bytes(), invalid_raw)
+
     def test_seed_migration_preserves_concurrently_created_assets(self) -> None:
         self._create_seed_templates_and_filters()
         filenames = {

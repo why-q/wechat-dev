@@ -110,40 +110,46 @@ def _load_presets_from_dir(corpus_dir: Path, *, is_dynamic: bool) -> list[Preset
         meta, body = split_frontmatter(raw)
         if not body:
             continue
-        preset_id = _extract_preset_id(meta, md_path)
-        if preset_id in seen_ids:
-            raise ValueError(f"Duplicate preset id: {preset_id}")
-        seen_ids.add(preset_id)
-        title = (
-            str(meta.get("title")).strip()
-            if isinstance(meta.get("title"), str) and str(meta.get("title")).strip()
-            else md_path.stem.removeprefix("1.").strip()
-        )
-        raw_aliases = meta.get("aliases") or []
-        aliases: list[str] = []
-        if isinstance(raw_aliases, list):
-            aliases = [
-                str(item).strip()
-                for item in raw_aliases
-                if isinstance(item, (str, int, float)) and str(item).strip()
-            ]
-        applicability = (
-            str(meta.get("applicability")).strip()
-            if isinstance(meta.get("applicability"), str)
-            else ""
-        )
-        presets.append(
-            PresetDocument(
-                preset_id=preset_id,
-                title=title,
-                aliases=tuple(aliases),
-                applicability=applicability,
-                body=body,
-                source_path=md_path,
-                is_dynamic=is_dynamic,
-            )
-        )
+        preset = _preset_document(meta, body, md_path, is_dynamic=is_dynamic)
+        if preset.preset_id in seen_ids:
+            raise ValueError(f"Duplicate preset id: {preset.preset_id}")
+        seen_ids.add(preset.preset_id)
+        presets.append(preset)
     return presets
+
+
+def _preset_document(
+    meta: dict[str, object], body: str, md_path: Path, *, is_dynamic: bool
+) -> PresetDocument:
+    title = (
+        str(meta.get("title")).strip()
+        if isinstance(meta.get("title"), str) and str(meta.get("title")).strip()
+        else md_path.stem.removeprefix("1.").strip()
+    )
+    raw_aliases = meta.get("aliases")
+    aliases = (
+        tuple(
+            str(item).strip()
+            for item in raw_aliases
+            if isinstance(item, (str, int, float)) and str(item).strip()
+        )
+        if isinstance(raw_aliases, list)
+        else ()
+    )
+    applicability = (
+        str(meta.get("applicability")).strip()
+        if isinstance(meta.get("applicability"), str)
+        else ""
+    )
+    return PresetDocument(
+        preset_id=_extract_preset_id(meta, md_path),
+        title=title,
+        aliases=aliases,
+        applicability=applicability,
+        body=body,
+        source_path=md_path,
+        is_dynamic=is_dynamic,
+    )
 
 
 def render_preset_markdown(
