@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import heapq
 import hmac
 import json
 import logging
@@ -838,6 +839,8 @@ def _parse_cloud_callback_fields(body: bytes) -> _ParsedCallback | None:
 
 _LOCAL_REPLY_RECEIPT_TTL_SECONDS = 24 * 60 * 60
 _LOCAL_REPLY_MAX_RECEIPTS = 4096
+_LOCAL_REPLY_RETRY_BASE_SECONDS = 1.0
+_LOCAL_REPLY_RETRY_MAX_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -905,6 +908,15 @@ def _next_local_reply(path: Path, after_id: int) -> tuple[int, str, str] | None:
         ).fetchone()
 
 
+def _local_reply_by_id(path: Path, reply_id: int) -> tuple[int, str, str] | None:
+    with _open_local_reply_db(path) as db:
+        return db.execute(
+            "SELECT id, question, recipient FROM local_replies "
+            "WHERE id = ? AND send_started_at IS NULL",
+            (reply_id,),
+        ).fetchone()
+
+
 def _claim_local_reply_send(path: Path, reply_id: int) -> bool:
     # Once the POST can reach WeChat, a restart must not replay it.
     with _open_local_reply_db(path) as db:
@@ -925,27 +937,63 @@ def _claim_local_reply_send(path: Path, reply_id: int) -> bool:
 
 
 async def _resume_local_replies(queue: _LocalReplyQueue, responder) -> None:
-    # A pre-send failure stays pending for startup without blocking newer replies.
     last_id = 0
+    retry_deadlines: list[tuple[float, int]] = []
+    retry_delays: dict[int, float] = {}
+    loop = asyncio.get_running_loop()
     while True:
         queue.wakeup.clear()
         try:
             row = await asyncio.to_thread(_next_local_reply, queue.database, last_id)
+            if row is None and retry_deadlines and retry_deadlines[0][0] <= loop.time():
+                _, retry_id = retry_deadlines[0]
+                row = await asyncio.to_thread(_local_reply_by_id, queue.database, retry_id)
+                heapq.heappop(retry_deadlines)
+                if row is None:
+                    retry_delays.pop(retry_id, None)
         except sqlite3.OperationalError as exc:
             _LOGGER.warning("WeChat local reply queue read failed: error_type=%s", type(exc).__name__)
             await asyncio.sleep(1)
             continue
         if row is None:
-            await queue.wakeup.wait()
+            if retry_deadlines:
+                delay = max(0.0, retry_deadlines[0][0] - loop.time())
+                try:
+                    await asyncio.wait_for(queue.wakeup.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+            else:
+                await queue.wakeup.wait()
             continue
-        last_id, question, recipient = row
+        reply_id, question, recipient = row
+        last_id = max(last_id, reply_id)
         record_id = _store_message(question, None)
         assert record_id is not None
         _LOGGER.info("WeChat reply task scheduled: record_id=%d", record_id)
+        claim_succeeded = False
+
+        def claim_send() -> bool:
+            nonlocal claim_succeeded
+            claim_succeeded = _claim_local_reply_send(queue.database, reply_id)
+            return claim_succeeded
+
         await _answer_then_send(
-            responder, question, recipient, record_id,
-            before_send=partial(_claim_local_reply_send, queue.database, last_id),
+            responder, question, recipient, record_id, before_send=claim_send,
         )
+        if claim_succeeded:
+            retry_delays.pop(reply_id, None)
+            continue
+        try:
+            pending = await asyncio.to_thread(_local_reply_by_id, queue.database, reply_id)
+        except sqlite3.OperationalError as exc:
+            _LOGGER.warning("WeChat local reply retry check failed: error_type=%s", type(exc).__name__)
+            pending = row
+        if pending is None:
+            retry_delays.pop(reply_id, None)
+            continue
+        delay = retry_delays.get(reply_id, _LOCAL_REPLY_RETRY_BASE_SECONDS)
+        heapq.heappush(retry_deadlines, (loop.time() + delay, reply_id))
+        retry_delays[reply_id] = min(delay * 2, _LOCAL_REPLY_RETRY_MAX_SECONDS)
 
 
 _KNOWN_WECHAT_TYPES = {

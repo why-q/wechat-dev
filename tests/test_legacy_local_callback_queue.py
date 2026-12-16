@@ -138,6 +138,89 @@ class LegacyLocalReplyQueueTests(unittest.IsolatedAsyncioTestCase):
             payload, _ = await self._sent()
             self.assertEqual(payload["touser"], "reader-id-not-for-display")
 
+    async def test_pre_send_failure_retries_in_process_without_blocking_new_readers(self):
+        failed = asyncio.Event()
+        token_attempts = 0
+
+        def fail_once():
+            nonlocal token_attempts
+            token_attempts += 1
+            if token_attempts == 1:
+                self.loop.call_soon_threadsafe(failed.set)
+                raise TimeoutError("synthetic token fetch timeout")
+            return "test-access-token"
+
+        with (
+            patch.object(wechat_app, "_get_access_token", side_effect=fail_once),
+            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_BASE_SECONDS", 0.5, create=True),
+            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_MAX_SECONDS", 0.5, create=True),
+        ):
+            async with wechat_app._lifespan(wechat_app.app):
+                await self._post_ok(_message_xml("text", reader="retry-reader", message_id="retry-id"))
+                await asyncio.wait_for(failed.wait(), timeout=2)
+                await self._post_ok(_message_xml("text", reader="new-reader", message_id="new-id"))
+
+                payload, _ = await asyncio.wait_for(self._sent(), timeout=0.4)
+                self.assertEqual(payload["touser"], "new-reader")
+                payload, _ = await self._sent()
+                self.assertEqual(payload["touser"], "retry-reader")
+
+        self.assertEqual(token_attempts, 3)
+        self.assertEqual(self.send.call_count, 2)
+
+    async def test_repeated_pre_send_failures_back_off_and_remain_pending(self):
+        attempts = asyncio.Queue()
+        failure_enabled = True
+
+        def get_token():
+            nonlocal failure_enabled
+            if failure_enabled:
+                self.loop.call_soon_threadsafe(attempts.put_nowait, self.loop.time())
+                raise TimeoutError("synthetic token fetch timeout")
+            return "test-access-token"
+
+        with (
+            patch.object(wechat_app, "_get_access_token", side_effect=get_token),
+            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_BASE_SECONDS", 0.01, create=True),
+            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_MAX_SECONDS", 0.02, create=True),
+        ):
+            async with wechat_app._lifespan(wechat_app.app):
+                await self._post_ok(_message_xml("text", reader="pending-reader", message_id="pending-id"))
+                times = [await asyncio.wait_for(attempts.get(), timeout=2) for _ in range(5)]
+                self.assertGreaterEqual(times[-1] - times[-2], 0.015)
+                self.assertLess(times[-1] - times[-2], 0.06)
+                self.assertEqual([row[1:] for row in self._rows()], [("你好", "pending-reader", None)])
+                self.send.assert_not_called()
+
+                failure_enabled = False
+                await self._post_ok(_message_xml("text", reader="new-reader", message_id="new-id"))
+                payload, _ = await self._sent()
+                self.assertEqual(payload["touser"], "new-reader")
+                payload, _ = await self._sent()
+                self.assertEqual(payload["touser"], "pending-reader")
+
+    async def test_unknown_send_is_not_retried_in_process(self):
+        self.send_error = TimeoutError("synthetic send with unknown outcome")
+        with (
+            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_BASE_SECONDS", 0.01, create=True),
+            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_MAX_SECONDS", 0.01, create=True),
+        ):
+            async with wechat_app._lifespan(wechat_app.app):
+                await self._post_ok(_message_xml("text", reader="unknown-reader", message_id="unknown-id"))
+                payload, rows = await self._sent()
+                self.assertEqual(payload["touser"], "unknown-reader")
+                self.assertIsNotNone(rows[0][3])
+                self.send_error = None
+                await asyncio.sleep(0.05)
+                self.assertTrue(self.sent.empty())
+
+                await self._post_ok(_message_xml("text", reader="new-reader", message_id="new-id"))
+                payload, _ = await self._sent()
+                self.assertEqual(payload["touser"], "new-reader")
+
+        self.assertEqual(self.send.call_count, 2)
+
+
     async def test_enqueue_that_finishes_after_deadline_still_drains(self):
         release = threading.Event()
         enqueue = wechat_app._enqueue_local_reply
