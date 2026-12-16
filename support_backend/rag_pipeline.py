@@ -556,7 +556,7 @@ class RagPromotionManager:
     def resume_pending_index_rebuild(
         self, *, reason: str = "history_restore_recovery",
     ) -> IndexRebuildStatus | None:
-        """Acknowledge a matching published index or retry its durable rebuild request."""
+        """Resume a pending rebuild or reuse an index published before a crash."""
         if self.db_path is None:
             return None
         generation = pending_corpus_index_rebuild(self.db_path)

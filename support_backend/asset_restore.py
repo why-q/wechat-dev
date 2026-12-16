@@ -211,7 +211,7 @@ def _read_corpus_rebuild_request(db_path: Path) -> int | None:
         return None
     except (UnicodeError, ValueError):
         raise OSError("invalid_corpus_index_request") from None
-    if generation < 1:
+    if generation == 0:
         raise OSError("invalid_corpus_index_request")
     return generation
 
@@ -292,11 +292,12 @@ def pending_corpus_index_mutation(
             except OSError:
                 _quarantine_invalid_marker(rebuild_path)
                 generation = None
+            recovery_generation = min(
+                generation if generation is not None and generation < 0 else 0,
+                published_generation if published_generation < 0 else 0,
+            ) - 1
             atomic_write_text(
-                rebuild_path,
-                f"{max(generation or 0, published_generation) + 1}\n",
-                mode=0o600,
-                dir_mode=0o700,
+                rebuild_path, f"{recovery_generation}\n", mode=0o600, dir_mode=0o700,
             )
             fsync_asset_directory(rebuild_path.parent)
             path = _corpus_index_mutation_path(db_path)

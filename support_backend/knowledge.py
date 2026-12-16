@@ -858,7 +858,7 @@ def tier2_index_restore_generation(index_dir: Path) -> int | None:
         generation = int((Path(index_dir) / _INDEX_RESTORE_GENERATION_FILE).read_text(encoding="ascii"))
     except (OSError, UnicodeError, ValueError):
         return None
-    return generation if generation >= 1 else None
+    return generation if generation != 0 else None
 
 
 @contextmanager
@@ -941,7 +941,7 @@ def build_tier2_index(
         )
         index.storage_context.persist(persist_dir=str(stage_dir))
         if restore_generation is not None:
-            if type(restore_generation) is not int or restore_generation < 1:
+            if type(restore_generation) is not int or restore_generation == 0:
                 raise ValueError("invalid_corpus_index_generation")
             atomic_write_text(stage_dir / _INDEX_RESTORE_GENERATION_FILE, f"{restore_generation}\n")
             fsync_asset_directory(stage_dir)

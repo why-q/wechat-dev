@@ -435,7 +435,7 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.assertEqual(status.state, "succeeded")
         self.assertFalse(marker.exists())
 
-    def test_startup_recovery_generation_exceeds_published_index_after_marker_crash(self):
+    def test_startup_recovery_generation_uses_separate_namespace_after_marker_crash(self):
         from support_backend.asset_restore import (
             pending_corpus_index_mutation,
             pending_corpus_index_rebuild,
@@ -467,7 +467,7 @@ class RagPromotionPipelineTests(unittest.TestCase):
         ):
             self.assertIsNone(self.manager.resume_pending_index_rebuild(reason="test_crash_gap"))
 
-        self.assertEqual(pending_corpus_index_rebuild(self.store.db_path), 2)
+        self.assertEqual(pending_corpus_index_rebuild(self.store.db_path), -1)
         restarted = RagPromotionManager(
             corpus_dir=self.corpus_dir,
             dynamic_corpus_dir=self.dynamic_corpus_dir,
@@ -479,8 +479,56 @@ class RagPromotionPipelineTests(unittest.TestCase):
         )
         restarted.resume_pending_index_rebuild(reason="test_restart_after_crash_gap")
         self.assertEqual(restarted.wait_for_idle(timeout=5.0).state, "succeeded")
-        self.assertEqual(tier2_index_restore_generation(self.runtime_index_dir), 2)
+        self.assertEqual(tier2_index_restore_generation(self.runtime_index_dir), -1)
         self.assertIn("待恢复索引内容", self._index_text(self.runtime_index_dir))
+
+    def test_startup_retries_history_request_after_recovery_generation(self):
+        from support_backend.asset_restore import pending_corpus_index_rebuild, request_corpus_index_rebuild
+        from support_backend.knowledge import tier2_index_restore_generation
+
+        self.manager.db_path = self.store.db_path
+        self.manager._build_index_fn(
+            corpus_dir=self.corpus_dir,
+            index_dir=self.runtime_index_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+        )
+        generation_file = self.runtime_index_dir / ".corpus-restore-generation"
+        generation_file.write_text("-1\n", encoding="ascii")
+        (self.dynamic_corpus_dir / "0. 后续恢复规则.md").write_text(
+            "---\ntitle: 后续恢复规则\n---\n\n后续恢复后的新内容。\n", encoding="utf-8",
+        )
+        request_corpus_index_rebuild(self.store.db_path, 2)
+
+        def fail_build(**kwargs):
+            raise RuntimeError("injected rebuild failure")
+
+        failed = RagPromotionManager(
+            corpus_dir=self.corpus_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+            runtime_index_dir=self.runtime_index_dir,
+            staged_dir=self.staged_dir,
+            build_index_fn=fail_build,
+            reload_index_fn=self.manager._reload_index_fn,
+            db_path=self.store.db_path,
+        )
+        failed.trigger_index_rebuild(reason="test_history_epoch_collision")
+        self.assertEqual(failed.wait_for_idle(timeout=5.0).state, "failed")
+        self.assertEqual(pending_corpus_index_rebuild(self.store.db_path), 2)
+        self.assertEqual(tier2_index_restore_generation(self.runtime_index_dir), -1)
+
+        restarted = RagPromotionManager(
+            corpus_dir=self.corpus_dir,
+            dynamic_corpus_dir=self.dynamic_corpus_dir,
+            runtime_index_dir=self.runtime_index_dir,
+            staged_dir=self.staged_dir,
+            build_index_fn=self.manager._build_index_fn,
+            reload_index_fn=self.manager._reload_index_fn,
+            db_path=self.store.db_path,
+        )
+        restarted.resume_pending_index_rebuild(reason="test_retry_history_epoch_collision")
+        self.assertEqual(restarted.wait_for_idle(timeout=5.0).state, "succeeded")
+        self.assertEqual(tier2_index_restore_generation(self.runtime_index_dir), 2)
+        self.assertIn("后续恢复后的新内容", self._index_text(self.runtime_index_dir))
 
     def test_background_corpus_changes_do_not_create_index_request(self):
         self.manager.db_path = self.store.db_path
