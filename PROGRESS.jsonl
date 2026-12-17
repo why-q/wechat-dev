@@ -398,3 +398,4 @@
 {"date":"2026-12-17","event":"security_review_low_risk_fixes","change":"下载备份限于可恢复的数据，微信错误日志移除上游原文，原始中继日志默认保留 30 天，馆员反馈已读改用同源 POST。","environment":"本地独立工作树，临时 SQLite，未部署。","checks":"备份恢复、微信错误脱敏、日志过期及反馈已读权限和页面。"}
 {"date":"2026-12-17","event":"security_review_medium_fixes","change":"删除云端文章同步。收紧并发登录、改密、外部模型连接和存储、上传并发、历史恢复、ZIP 导入和文章归档。","environment":"本地独立工作树，未部署。","checks":"按改动范围验证认证、模型、云回调、中继、文章、备份恢复、知识管理和代理配置。"}
 {"date":"2026-12-17","event":"security_review_full_regression","version":"8785e42","environment":"本地独立工作树，Python 3.13.5，rag-poc 虚拟环境，未部署。","checks":"unittest discover 全量测试通过：主项目 1381 项，rag-poc 44 项，无失败、错误或跳过。"}
+{"date":"2026-12-17","event":"production_security_release","version":"45591c5","backup":"/var/backups/wechat-relay/pre-45591c5-20261217-135218","checks":"SQLite 完整性、外键及校验和通过。重启后未缺失原有 4372 条入站记录、工单或附件记录。51 个 Python 文件匹配。Nginx 保留主机现有默认站点，配置校验与重载通过，健康和登录 200，旧归档入口 404。CloudBase 已接收推送，健康 200，旧同步路径仍为 405 Allow POST，云端新版本未确认。"}
