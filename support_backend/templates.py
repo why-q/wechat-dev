@@ -105,11 +105,11 @@ SYSTEM_TEMPLATE_SPECS: tuple[SystemTemplateSpec, ...] = (
     ),
     SystemTemplateSpec(
         template_id="reopened_case_followup",
-        title="工单续聊提示",
+        title="工单重开回执",
         slot="reopened_case_followup",
         description="读者在已回复或已结案工单窗口内追问并重开工单时的提示",
         default_body=(
-            "已收到您的补充追问，已自动关联至原咨询记录并重新提交馆员跟进，请稍候回复。"
+            "已收到您的补充，馆员会继续跟进。"
         ),
     ),
     SystemTemplateSpec(
@@ -713,6 +713,10 @@ class TemplateCatalog:
                 errored_filenames.add(md_path.name)
                 if validation.template_id:
                     errored_template_ids.add(validation.template_id)
+                continue
+
+            # Older installations still have the receipt from before the keyword toggled membership.
+            if validation.template_id == validation.slot == "gray_enroll_already":
                 continue
 
             seen_ids.add(validation.template_id)

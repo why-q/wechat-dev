@@ -103,9 +103,7 @@ _VALID_DECISION_ROUTES = frozenset(
     }
 )
 
-REOPENED_CASE_FOLLOWUP_REPLY = (
-    "已收到您的补充追问，已自动关联至原咨询记录并重新提交馆员跟进，请稍候回复。"
-)
+REOPENED_CASE_FOLLOWUP_REPLY = "已收到您的补充，馆员会继续跟进。"
 
 DEFAULT_CLARIFY_QUESTION = (
     "为了更准确地解答您的问题，方便补充一下具体情况吗（例如涉及哪个校区、具体业务名称或系统报错提示）？"

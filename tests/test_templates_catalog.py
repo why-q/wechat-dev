@@ -123,6 +123,18 @@ class TemplateCatalogTests(unittest.TestCase):
                 )
                 self.assertLessEqual(validation.body_utf8_bytes, MAX_TEMPLATE_BODY_BYTES)
 
+    def test_legacy_gray_receipt_is_not_listed_as_custom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl_dir = _copy_seed_dir(Path(tmp))
+            removed = tpl_dir / "gray_enroll_removed.md"
+            legacy = removed.read_text(encoding="utf-8").replace("gray_enroll_removed", "gray_enroll_already")
+            removed.unlink()
+            (tpl_dir / "gray_enroll_already.md").write_text(legacy, encoding="utf-8")
+            catalog = TemplateCatalog.from_dir(tpl_dir)
+            self.assertEqual(catalog.load_errors, ())
+            self.assertIsNone(catalog.get("gray_enroll_already"))
+            self.assertEqual(catalog.get("gray_enroll_removed").body, filters.GRAY_ENROLL_REMOVED_REPLY)
+
     def test_catalog_loads_seed_dir_cleanly(self) -> None:
         catalog = TemplateCatalog.from_dir(SEED_TEMPLATES_DIR)
 
