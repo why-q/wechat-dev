@@ -459,8 +459,9 @@ class AssetsMigrationTests(unittest.TestCase):
             def publish_with_race(src, dst, *args, **kwargs):
                 if Path(dst) in targets:
                     subprocess.run(
-                        [sys.executable, "-c", "import sys; from pathlib import Path; "
-                         "open(Path(sys.argv[1]), 'x', encoding='utf-8').write(sys.argv[2])",
+                        [sys.executable, "-c", "import sys\n"
+                         "with open(sys.argv[1], 'x', encoding='utf-8') as file:\n"
+                         "    file.write(sys.argv[2])",
                          str(dst), admin_content],
                         check=True,
                         timeout=5,
