@@ -6249,7 +6249,6 @@ class SupportStore:
         expected_maintenance_epoch: int | None,
         stage_path: str,
         reply_preview: str,
-        reopened_reply_preview: str | None,
         clarify_ttl_seconds: float,
         closed_reopen_window_seconds: float,
         persist_outbound: bool,
@@ -6447,10 +6446,7 @@ class SupportStore:
                 "reopened_closed_case_followup" if reopened_existing and plan.create_staff_todo
                 and plan.stage_path != "reopened_closed_case_followup" else stage_path
             )
-            effective_reply_preview = (
-                "" if ack_close_skipped else
-                reopened_reply_preview if reopened_existing and reopened_reply_preview is not None else reply_preview
-            )
+            effective_reply_preview = "" if ack_close_skipped or reopened_existing else reply_preview
             cursor = self._conn.execute(
                 """INSERT INTO triage_runs(
                        batch_id, account_id, reader_id, generation, clarified_already,

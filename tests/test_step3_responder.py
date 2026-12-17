@@ -659,7 +659,6 @@ class Step3OrchestrationTests(unittest.TestCase):
 
     def test_joint_systemone_case_relation_followup_new_topic_ack_exact_alias_and_timeout_fallback(self):
         from support_backend.decision_client import DecisionAnswer, DecisionClientError
-        from support_backend.responder import REOPENED_CASE_FOLLOWUP_REPLY
 
         async def scenario():
             store = SupportStore(
@@ -757,10 +756,11 @@ class Step3OrchestrationTests(unittest.TestCase):
                     "preset_id": DecisionAnswer(choice="none", confidence=0.90),
                     "case_relation": DecisionAnswer(choice="same_case_followup", confidence=0.5),
                 }
+                sent_before_followup = len(sent)
                 res2, p2 = self._run_question(pipeline, "rel_2", "o_rel", "那周末也能约吗？")
                 await pipeline.process_ingest_side_effects(res2, p2)
                 await pipeline.wait_for_idle(timeout=2.0)
-                self.assertEqual(sent[-1][1], REOPENED_CASE_FOLLOWUP_REPLY)
+                self.assertEqual(len(sent), sent_before_followup)
                 open_cases = store.list_staff_cases(status="open")
                 self.assertEqual(len(open_cases), 1)
                 self.assertEqual(open_cases[0]["case_id"], case.case_id)
@@ -812,10 +812,11 @@ class Step3OrchestrationTests(unittest.TestCase):
                 self.assertEqual(len(store.list_staff_cases(status="replied")), 1)
 
                 # Explicit follow-up marker during timeout -> attaches to case2 & flips replied -> open
+                sent_before_followup = len(sent)
                 res5, p5 = self._run_question(pipeline, "rel_5", "o_rel_timeout", "试过了还是不行")
                 await pipeline.process_ingest_side_effects(res5, p5)
                 await pipeline.wait_for_idle(timeout=2.0)
-                self.assertEqual(sent[-1][1], REOPENED_CASE_FOLLOWUP_REPLY)
+                self.assertEqual(len(sent), sent_before_followup)
                 open_after = store.list_staff_cases(status="open")
                 self.assertEqual(len(open_after), 1)
                 self.assertEqual(open_after[0]["case_id"], case2.case_id)
@@ -1811,7 +1812,6 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         from support_backend.filters import classify_message
         from support_backend.responder import (
             DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
-            REOPENED_CASE_FOLLOWUP_REPLY,
         )
         from support_backend.schema import FlushOutcome
 
@@ -1928,7 +1928,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 self.assertEqual(plan_fb.stage_path, "fallback_case_followup")
                 self.assertTrue(plan_fb.append_to_staff_case)
                 self.assertEqual(plan_fb.target_staff_case_id, closed_case.case_id)
-                self.assertEqual(plan_fb.reply_text, REOPENED_CASE_FOLLOWUP_REPLY)
+                self.assertEqual(plan_fb.reply_text, "")
 
                 # 3) same_case_followup on closed case -> reopens to open & appends message!
                 decision_mode["mode"] = "followup"
@@ -1940,12 +1940,12 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 plan_fu = asyncio.run(responder.triage(out_fu))
                 self.assertEqual(plan_fu.stage_path, "decision_case_followup")
                 self.assertTrue(plan_fu.append_to_staff_case)
-                self.assertEqual(plan_fu.reply_text, REOPENED_CASE_FOLLOWUP_REPLY)
+                self.assertEqual(plan_fu.reply_text, "")
                 self.assertEqual(plan_fu.trigger_kind, "staff_case_reopened")
                 asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out_fu), plan_fu, deliver_reply_fn=fake_deliver))
                 open_cases = store.list_staff_cases(status="open")
                 self.assertEqual([c["case_id"] for c in open_cases], [closed_case.case_id])
-                self.assertEqual(delivered[-1]["content"], REOPENED_CASE_FOLLOWUP_REPLY)
+                self.assertEqual(delivered, [])
 
             # 4) Layer 2 fallback on `replied` case 6h old (> 1800s, < 24h) MUST attach.
             replied_at = now[0] - 6 * 3600.0
@@ -1995,7 +1995,6 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
     def test_closed_case_new_topic_does_not_reopen_on_clarify_staff_or_tier2_fallback(self):
         from support_backend.decision_client import DecisionAnswer
         from support_backend.filters import classify_message
-        from support_backend.responder import REOPENED_CASE_FOLLOWUP_REPLY
         from support_backend.schema import FlushOutcome
 
         now = [1_764_500_000.0]
@@ -2171,9 +2170,10 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             )
             out5 = FlushOutcome(batch=res5.batch, event_seqs=(res5.seq,), route_stage="ready_for_triage")
             plan5 = asyncio.run(responder.triage(out5))
+            delivered.clear()
             self.assertTrue(plan5.allow_closed_case_reopen)
             asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out5), plan5, deliver_reply_fn=fake_deliver))
-            self.assertEqual(delivered[-1]["content"], REOPENED_CASE_FOLLOWUP_REPLY)
+            self.assertEqual(delivered, [])
             reopened = store.get_staff_case_with_messages(case_low_conf)
             assert reopened is not None
             self.assertEqual(reopened["status"], "open")
@@ -2326,7 +2326,6 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
     def test_turn2_clarification_synthetic_prefix_never_hijacks_closed_case_on_timeout_or_low_conf(self):
         from support_backend.decision_client import DecisionAnswer, DecisionClientError
         from support_backend.filters import classify_message
-        from support_backend.responder import REOPENED_CASE_FOLLOWUP_REPLY
         from support_backend.schema import FlushOutcome
 
         now = [1_764_500_000.0]
@@ -2456,9 +2455,10 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             )
             out3 = FlushOutcome(batch=res3.batch, event_seqs=(res3.seq,), route_stage="ready_for_triage")
             plan3 = asyncio.run(responder.triage(out3))
+            delivered.clear()
             self.assertTrue(plan3.allow_closed_case_reopen)
             asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out3), plan3, deliver_reply_fn=fake_deliver))
-            self.assertEqual(delivered[-1]["content"], REOPENED_CASE_FOLLOWUP_REPLY)
+            self.assertEqual(delivered, [])
             reopened = store.get_staff_case_with_messages(case_lowconf_real)
             assert reopened is not None
             self.assertEqual(reopened["status"], "open")

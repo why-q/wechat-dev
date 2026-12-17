@@ -103,8 +103,6 @@ _VALID_DECISION_ROUTES = frozenset(
     }
 )
 
-REOPENED_CASE_FOLLOWUP_REPLY = "已收到您的补充，馆员会继续跟进。"
-
 DEFAULT_CLARIFY_QUESTION = (
     "为了更准确地解答您的问题，方便补充一下具体情况吗（例如涉及哪个校区、具体业务名称或系统报错提示）？"
 )
@@ -1105,11 +1103,7 @@ class SupportResponder:
                     stage_path="decision_case_followup",
                     clarified_already=clarified_already,
                     combined_question=combined_question,
-                    reply_text=(
-                        (self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY)
-                        if active_status in ("replied", "closed")
-                        else ""
-                    ),
+                    reply_text="",
                     trigger_kind="staff_case_reopened",
                     decision_route=decision_route,
                     decision_preset_id=decision_preset_id,
@@ -1157,11 +1151,7 @@ class SupportResponder:
                     stage_path="fallback_case_followup",
                     clarified_already=clarified_already,
                     combined_question=combined_question,
-                    reply_text=(
-                        (self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY)
-                        if active_status in ("replied", "closed")
-                        else ""
-                    ),
+                    reply_text="",
                     trigger_kind="staff_case_reopened",
                     decision_route=decision_route,
                     decision_preset_id=decision_preset_id,
@@ -2007,10 +1997,6 @@ class SupportResponder:
         if expected_epoch is None:
             expected_epoch = self.store.maintenance_epoch
 
-        fallback_reply = self.get_builtin_reply("fallback") or FALLBACK_TEMPLATE_REPLY
-        reopened_reply = self.get_builtin_reply("reopened_case_followup") or REOPENED_CASE_FOLLOWUP_REPLY
-        replace_reopened_reply = plan.reply_text in (FALLBACK_TEMPLATE_REPLY, fallback_reply)
-
         def format_reply(text: str) -> str:
             if plan.stage_path not in {"tier2_short", "tier2_long"} or not text:
                 return text
@@ -2018,7 +2004,6 @@ class SupportResponder:
             return truncate_utf8(text, MAX_CUSTOMER_MESSAGE_BYTES - len(footer.encode("utf-8"))) + footer
 
         reply_preview = format_reply(plan.reply_text)
-        reopened_reply_preview = format_reply(reopened_reply) if replace_reopened_reply else None
         delivery_pipeline = getattr(deliver_reply_fn, "__self__", None)
         shadow_reason_fn = getattr(delivery_pipeline, "auto_reply_shadow_reason", None)
         persist_outbound = bool(reply_preview and reader_id and callable(shadow_reason_fn))
@@ -2036,7 +2021,6 @@ class SupportResponder:
             expected_maintenance_epoch=expected_epoch,
             stage_path=plan.stage_path,
             reply_preview=reply_preview,
-            reopened_reply_preview=reopened_reply_preview,
             clarify_ttl_seconds=self.clarify_ttl_seconds,
             closed_reopen_window_seconds=self.closed_reopen_window_seconds,
             persist_outbound=persist_outbound,
@@ -2054,9 +2038,6 @@ class SupportResponder:
         trigger_ref_id = committed["trigger_ref_id"]
         run_id = committed["run_id"]
         outbound_reply = committed["reply_preview"]
-        reply_to_send = "" if ack_close_skipped else (
-            reopened_reply if reopened_existing and replace_reopened_reply else plan.reply_text
-        )
 
         if plan.close_case_on_ack and not ack_close_skipped and created_case_id is not None:
             await write_log_async(
@@ -2202,24 +2183,16 @@ class SupportResponder:
             if committed["outbound_status"] == "pending" and "outbox_run_id" in deliver_params:
                 deliver_kwargs["outbox_run_id"] = run_id
             latest_batch = await asyncio.to_thread(self.store.get_batch, batch_id)
-            if (
-                latest_batch is not None
-                and latest_batch.route_stage == "staff_case_appended"
-                and not (
-                    reopened_existing
-                    and created_case_id is not None
-                    and latest_batch.staff_case_id == created_case_id
-                )
-            ):
+            if latest_batch is not None and latest_batch.route_stage == "staff_case_appended":
                 return
             if await asyncio.to_thread(self.store.has_open_explicit_handoff, account_id, reader_id):
                 return
             await deliver_reply_fn(**deliver_kwargs)
 
-        if self.rag_preset_scan_enabled and plan.stage_path in {"tier2_short", "tier2_long"} and reply_to_send:
+        if self.rag_preset_scan_enabled and plan.stage_path in {"tier2_short", "tier2_long"} and outbound_reply:
             await self._schedule_rag_preset_scan(
                 question=plan.combined_question,
-                reply_text=reply_to_send,
+                reply_text=plan.reply_text,
                 source_event_seq=source_event_seq,
             )
 

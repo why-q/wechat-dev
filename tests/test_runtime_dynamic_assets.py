@@ -220,7 +220,7 @@ class DynamicTemplatesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply_greeting, custom_bodies["greeting"])
 
                 # 6-10: Triage-stage templates via SupportResponder:
-                # fallback, unknown, vague_complaint, default_clarify, reopened_case_followup
+                # fallback, unknown, vague_complaint, default_clarify
                 def make_outcome(reader: str, text: str, bid: int) -> FlushOutcome:
                     now = store.now()
                     return FlushOutcome(
@@ -314,7 +314,7 @@ class DynamicTemplatesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     plan_reopen,
                     deliver_reply_fn=capture_deliver,
                 )
-                self.assertEqual(delivered[-1], custom_bodies["reopened_case_followup"])
+                self.assertEqual(delivered, [])
 
                 # Pipeline last-resort escalation also uses customized fallback template
                 sent_replies.clear()
@@ -1029,7 +1029,7 @@ class CLIMigrationAndLifespanTests(unittest.TestCase):
             self.assertTrue(dry_report["dry_run"])
             self.assertFalse((runtime_root / SEED_STATE_FILENAME).exists())
             self.assertIn("greeting", dry_report["categories"]["templates"]["inherited_overrides"])
-            self.assertEqual(len(dry_report["categories"]["templates"]["copied"]), 11)
+            self.assertEqual(len(dry_report["categories"]["templates"]["copied"]), len(SYSTEM_TEMPLATE_SPECS))
             self.assertEqual(len(dry_report["categories"]["filters"]["copied"]), 8)
 
             # 2) Real migrate-assets
@@ -1077,9 +1077,9 @@ class CLIMigrationAndLifespanTests(unittest.TestCase):
                 )
             self.assertEqual(rc3, 0)
             exp_report = json.loads(buf3.getvalue())
-            self.assertEqual(len(exp_report["categories"]["templates"]), 11)
+            self.assertEqual(len(exp_report["categories"]["templates"]), len(SYSTEM_TEMPLATE_SPECS))
             self.assertEqual(len(exp_report["categories"]["filters"]), 8)
-            self.assertEqual(exp_report["total_files"], 19)
+            self.assertEqual(exp_report["total_files"], len(SYSTEM_TEMPLATE_SPECS) + 8)
             self.assertTrue((export_dir / "templates" / "greeting.md").is_file())
             self.assertTrue((export_dir / "filters" / "emergency_safety.md").is_file())
 
@@ -1122,7 +1122,7 @@ class CLIMigrationAndLifespanTests(unittest.TestCase):
             self.assertEqual(captured["templates_dir"], db_path.parent / "templates")
             self.assertEqual(captured["filters_dir"], db_path.parent / "filters")
             self.assertEqual(captured["seed_assets_dir"], _SEED_ASSETS_DIR)
-            self.assertEqual(captured["template_count"], 11)
+            self.assertEqual(captured["template_count"], len(SYSTEM_TEMPLATE_SPECS))
             self.assertEqual(captured["filter_count"], 8)
             self.assertTrue(captured["store_has_getter"])
             self.assertTrue(captured["seeded_templates"])
