@@ -18,6 +18,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1728,7 +1729,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
                         archive.read("assets/templates/greeting.md"), asset_during_backup,
                     )
                     snapshot_db.write_bytes(archive.read("support.sqlite"))
-                with sqlite3.connect(snapshot_db) as snapshot:
+                with closing(sqlite3.connect(snapshot_db)) as snapshot:
                     snapshot_message = snapshot.execute(
                         "SELECT content FROM inbound_events WHERE msg_id = ?",
                         ("snapshot-version-message",),

@@ -18,7 +18,7 @@ import time
 import traceback
 import uuid
 from collections import deque
-from contextlib import AbstractContextManager, asynccontextmanager, closing
+from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -719,9 +719,13 @@ class RelayEventStore:
 
     def _open_index(self) -> sqlite3.Connection:
         index = sqlite3.connect(self._index_path)
-        index.row_factory = sqlite3.Row
-        index.execute("PRAGMA secure_delete = ON")
-        return index
+        try:
+            index.row_factory = sqlite3.Row
+            index.execute("PRAGMA secure_delete = ON")
+            return index
+        except BaseException:
+            index.close()
+            raise
 
     @staticmethod
     def _parse_line(line: bytes) -> dict[str, Any] | None:
@@ -1968,39 +1972,44 @@ async def _lifespan(application: FastAPI):
         )
         yield
     finally:
-        if support_store is not None:
-            log_info(
-                "system",
-                "system.shutdown",
-                "中继与客服后端服务正在停止",
-                flow_stage="系统关闭 → 优雅停机",
-                store=support_store,
-                also_stdlib=False,
-            )
-        if service_monitor is not None:
-            await service_monitor.stop()
-        if pipeline is not None:
-            await pipeline.stop()
-        if support_store is not None:
-            uninstall_stdlib_log_handler()
-            detach_log_store(support_store)
-            support_store.close()
-        application.state.service_monitor = None
-        application.state.support_responder = None
-        application.state.support_pipeline = None
-        application.state.model_router = None
-        application.state.model_registry = None
-        application.state.article_store = None
-        application.state.media_store = None
-        application.state.relay_store = None
-        application.state.rag_promotion_manager = None
-        application.state.eval_workspace = None
-        application.state.eval_dir = None
-        application.state.templates_dir = None
-        application.state.filters_dir = None
-        application.state.prompts_dir = None
-        application.state.policies_dir = None
-        application.state.seed_assets_dir = None
+        async with AsyncExitStack() as cleanup:
+            cleanup.callback(_clear_application_state, application)
+            if support_store is not None:
+                cleanup.callback(support_store.close)
+                cleanup.callback(detach_log_store, support_store)
+                cleanup.callback(uninstall_stdlib_log_handler)
+            if pipeline is not None:
+                cleanup.push_async_callback(pipeline.stop)
+            if service_monitor is not None:
+                cleanup.push_async_callback(service_monitor.stop)
+            if support_store is not None:
+                log_info(
+                    "system",
+                    "system.shutdown",
+                    "中继与客服后端服务正在停止",
+                    flow_stage="系统关闭 → 优雅停机",
+                    store=support_store,
+                    also_stdlib=False,
+                )
+
+
+def _clear_application_state(application: FastAPI) -> None:
+    application.state.service_monitor = None
+    application.state.support_responder = None
+    application.state.support_pipeline = None
+    application.state.model_router = None
+    application.state.model_registry = None
+    application.state.article_store = None
+    application.state.media_store = None
+    application.state.relay_store = None
+    application.state.rag_promotion_manager = None
+    application.state.eval_workspace = None
+    application.state.eval_dir = None
+    application.state.templates_dir = None
+    application.state.filters_dir = None
+    application.state.prompts_dir = None
+    application.state.policies_dir = None
+    application.state.seed_assets_dir = None
 
 
 app = FastAPI(

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -44,6 +45,15 @@ class RelayReceiverTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmpdir.cleanup()
+
+    def test_index_closes_connection_when_pragma_fails(self):
+        index = sqlite3.connect(":memory:")
+        self.addCleanup(index.close)
+        index.set_authorizer(lambda action, *_: sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_PRAGMA else sqlite3.SQLITE_OK)
+        with patch.object(sqlite3, "connect", return_value=index), self.assertRaises(sqlite3.DatabaseError):
+            relay_receiver.app.state.relay_store._open_index()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            index.execute("SELECT 1")
 
     def test_healthz_is_available_without_auth(self):
         response = self.client.request("GET", "/healthz")
@@ -1110,6 +1120,33 @@ class RelayReceiverTests(unittest.TestCase):
         self.assertEqual(json.loads(list_res.text), {"detail": "article manifest corrupt"})
         self.assertEqual(ingest_res.status_code, 503)
         self.assertEqual(json.loads(ingest_res.text), {"detail": "article manifest corrupt"})
+
+    def test_shutdown_closes_database_after_stop_failure(self):
+        async def exercise(component):
+            stop = component.stop
+
+            async def fail_after_stop(instance):
+                await stop(instance)
+                raise RuntimeError("stop failed")
+
+            with (
+                patch.object(relay_receiver, "_AUTH_TOKEN", "lifespan-token"),
+                patch.object(relay_receiver, "_LOG_PATH", self.log_path),
+                patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(self.log_path.with_suffix(".db"))),
+                patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", False),
+                patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
+                patch.object(component, "stop", fail_after_stop),
+                self.assertRaisesRegex(RuntimeError, "stop failed"),
+            ):
+                async with relay_receiver._lifespan(relay_receiver.app):
+                    connection = relay_receiver.app.state.support_pipeline.store._conn
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+            self.assertIsNone(relay_receiver.app.state.support_pipeline)
+
+        for component in (relay_receiver.ServiceMonitor, relay_receiver.SupportPipeline):
+            with self.subTest(component=component):
+                asyncio.run(exercise(component))
 
     def test_lifespan_cleans_up_on_partial_startup_failure(self):
         db_path = Path(self.tmpdir.name) / "relay" / "partial-fail.db"
