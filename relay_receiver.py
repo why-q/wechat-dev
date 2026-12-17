@@ -29,7 +29,7 @@ from urllib.parse import urlencode
 from urllib.request import Request as URLRequest, urlopen
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from support_backend import (
     ArticleArchiveStore,
@@ -2188,6 +2188,14 @@ def _verify_cloud_headers(payload: dict[str, Any]) -> None:
                 extra={"_runtime_log_recorded": True},
             )
             raise HTTPException(403, "invalid cloud push source")
+
+
+@app.post("/relay/heartbeat", status_code=204, response_class=Response)
+async def receive_cloud_heartbeat(request: Request) -> Response:
+    _verify_bearer_token(request, scope="ingest")
+    store = _require_support_pipeline(request.app).store
+    await asyncio.to_thread(store.record_cloud_heartbeat)
+    return Response(status_code=204, headers=_HEADERS)
 
 
 @app.post("/relay/wechat", response_class=JSONResponse)

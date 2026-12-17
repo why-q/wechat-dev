@@ -844,6 +844,10 @@ class SupportStore:
                     ON inbound_events(account_id, reader_id, context_consumed_at_epoch, received_at_epoch);
                     """
                 )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_inbound_cloud_received "
+                    "ON inbound_events(received_at_epoch) WHERE transport = 'cloud'"
+                )
                 self._conn.execute("DROP INDEX IF EXISTS idx_merge_open_reader;")
                 self._conn.execute(
                     """
@@ -11456,6 +11460,30 @@ class SupportStore:
     # ------------------------------------------------------------------
     # Service / API health-check persistence & monitor snapshots
     # ------------------------------------------------------------------
+
+    def record_cloud_heartbeat(self) -> None:
+        """Persist a heartbeat using the relay's clock."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO schema_meta(key, value) VALUES ('cloud_heartbeat_epoch', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                WHERE CAST(excluded.value AS REAL) > CAST(schema_meta.value AS REAL)
+                """,
+                (str(self._clock()),),
+            )
+
+    def cloud_activity_epochs(self) -> tuple[float, float]:
+        """Return the latest heartbeat and retained cloud inbound times, or zero for either missing value."""
+        with self._lock:
+            heartbeat, inbound = self._conn.execute(
+                """
+                SELECT COALESCE((SELECT value FROM schema_meta WHERE key = 'cloud_heartbeat_epoch'), 0.0),
+                       COALESCE((SELECT received_at_epoch FROM inbound_events
+                                 WHERE transport = 'cloud' ORDER BY received_at_epoch DESC LIMIT 1), 0.0)
+                """
+            ).fetchone()
+        return float(heartbeat), float(inbound)
 
     @staticmethod
     def _row_to_health_check(row: sqlite3.Row) -> ServiceHealthCheckSnapshot:

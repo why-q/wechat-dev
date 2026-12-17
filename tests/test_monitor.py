@@ -442,6 +442,28 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 store.close()
 
+    async def test_cloud_activity_and_public_gateway_are_independent(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            store = SupportStore(Path(root) / "support.db")
+            self.addCleanup(store.close)
+            response = HttpProbeResponse(status_code=423, body=b'{"code":"GATEWAY_ROUTE_DISABLED"}', latency_ms=10)
+            monitor = ServiceMonitor(store, env={"WECHAT_CLOUD_HOSTING_URL": "https://cloud.example.com"},
+                                     http_request_fn=lambda *args, **kwargs: response)
+            with patch.object(store, "now", return_value=1000), patch.object(store, "cloud_activity_epochs") as activity:
+                for epochs, expected in [((0, 0), "degraded"), ((820, 0), "ok"), ((819, 700), "ok"),
+                                         ((819, 699), "down"), ((0, 1001), "degraded")]:
+                    activity.return_value = epochs
+                    result = await monitor.probe_one("cloud_hosting")
+                    self.assertEqual(result["status"], expected, epochs)
+                    self.assertIn("路由已禁用", result["summary"])
+                response = HttpProbeResponse(status_code=423, body=b'locked', latency_ms=2)
+                self.assertEqual((await monitor.probe_one("cloud_hosting"))["status"], "down")
+                activity.return_value = (990, 0)
+                self.assertEqual((await monitor.probe_one("cloud_hosting"))["status"], "degraded")
+                response = HttpProbeResponse(status_code=200, body=b'ok', latency_ms=2)
+                activity.return_value = (810, 0)
+                self.assertEqual((await monitor.probe_one("cloud_hosting"))["error_code"], "heartbeat_stale")
+
     async def test_cloud_hosting_unconfigured_ok_and_503(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             store = SupportStore(Path(tmpdir) / "support.db")

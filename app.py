@@ -140,6 +140,7 @@ _FORWARD_TOKEN = os.environ.get("WECHAT_FORWARD_TOKEN", "")
 _FORWARD_TIMEOUT_SECONDS = _env_float(
     "WECHAT_FORWARD_TIMEOUT_SECONDS", 3.0, min_value=0.2, max_value=4.5
 )
+_FORWARD_HEARTBEAT_INTERVAL_SECONDS = 60
 _FORWARD_FAIL_OPEN = _env_flag("WECHAT_FORWARD_FAIL_OPEN", False)
 _FORWARD_ALLOW_TEST_REPLY = _env_flag("WECHAT_FORWARD_ALLOW_TEST_REPLY", False)
 _CLOUD_PUSH_ENABLED, _AUTO_REPLY_ENABLED, _DASHBOARD_ENABLED = _resolve_runtime_modes(
@@ -222,9 +223,16 @@ async def _lifespan(application: FastAPI):
         local_reply_worker = asyncio.create_task(
             _resume_local_replies(queue, application.state.rag_responder)
         )
+    heartbeat_worker = None
+    if _FORWARD_URL and _FORWARD_TOKEN:
+        heartbeat_stop = asyncio.Event()
+        heartbeat_worker = asyncio.create_task(_run_forward_heartbeat(heartbeat_stop))
     try:
         yield
     finally:
+        if heartbeat_worker is not None:
+            heartbeat_stop.set()
+            await heartbeat_worker
         if local_reply_worker is not None:
             application.state.local_reply_queue = None
             local_reply_worker.cancel()
@@ -1000,6 +1008,38 @@ def _build_forward_envelope(
         "wx_headers": wx_headers,
         "raw_body": raw_body.decode("utf-8", errors="replace"),
     }
+
+
+def _send_forward_heartbeat(url: str, token: str) -> None:
+    try:
+        request = URLRequest(
+            url, data=b"", headers={"Authorization": f"Bearer {token}"}, method="POST"
+        )
+        try:
+            response = _forward_urlopen(request, timeout=_FORWARD_TIMEOUT_SECONDS)
+        except HTTPError as exc:
+            response = exc
+        with response:
+            status = response.status
+    except Exception:
+        _LOGGER.warning("WeChat forward heartbeat failed")
+        return
+    if status != 204:
+        _LOGGER.warning("WeChat forward heartbeat failed: status=%d", status)
+
+
+async def _run_forward_heartbeat(stop: asyncio.Event) -> None:
+    url = urlsplit(_FORWARD_URL)._replace(path="/relay/heartbeat", query="", fragment="").geturl()
+    token = _FORWARD_TOKEN
+    loop = asyncio.get_running_loop()
+    while not stop.is_set():
+        deadline = loop.time() + _FORWARD_HEARTBEAT_INTERVAL_SECONDS
+        await asyncio.to_thread(_send_forward_heartbeat, url, token)
+        try:
+            async with asyncio.timeout_at(deadline):
+                await stop.wait()
+        except TimeoutError:
+            pass
 
 
 _FORWARD_DEFINITE_REJECTION_STATUSES = frozenset({400, 401, 403, 404, 405, 413, 422})

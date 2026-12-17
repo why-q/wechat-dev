@@ -128,6 +128,36 @@ class RelayReceiverTests(unittest.TestCase):
         self.assertEqual(wrong.status_code, 401)
         self.assertEqual(listing_unauth.status_code, 401)
 
+    def test_cloud_heartbeat_uses_ingest_auth_without_recording_an_inbound_event(self):
+        now = 1_700_000_000.0
+        path = "/relay/heartbeat"
+        with (
+            relay_receiver.SupportStore(Path(self.tmpdir.name) / "support.db", clock=lambda: now) as store,
+            patch.object(relay_receiver, "_AUTH_TOKEN", "shared-secret"),
+            patch.object(relay_receiver, "_INGEST_TOKEN", "ingest-only-secret"),
+            patch.object(relay_receiver, "_ADMIN_TOKEN", "admin-only-secret"),
+            patch.object(
+                relay_receiver.app.state, "support_pipeline", relay_receiver.SupportPipeline(store), create=True,
+            ),
+        ):
+            for headers in ({}, {"authorization": "Bearer wrong-secret"},
+                            {"authorization": "Bearer admin-only-secret"},
+                            {"authorization": "Bearer shared-secret"}):
+                self.assertEqual(self.client.request("POST", path, headers=headers).status_code, 401)
+            self.assertEqual(store.cloud_activity_epochs(), (0.0, 0.0))
+
+            response = self.client.request("POST", path, headers={"authorization": "Bearer ingest-only-secret"})
+            self.assertEqual((response.status_code, response.body), (204, b""))
+            self.assertEqual(store.cloud_activity_epochs(), (now, 0.0))
+
+            now += 60
+            with patch.object(relay_receiver, "_INGEST_TOKEN", ""):
+                response = self.client.request("POST", path, headers={"authorization": "Bearer shared-secret"})
+            self.assertEqual((response.status_code, response.body), (204, b""))
+            self.assertEqual(store.cloud_activity_epochs(), (now, 0.0))
+            self.assertFalse(store.list_events())
+            self.assertFalse(relay_receiver.app.state.relay_store.recent_events())
+
     def test_persists_jsonl_with_restrictive_permissions_and_deduplicates_after_reload(self):
         first = json.dumps(
             {

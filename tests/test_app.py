@@ -909,6 +909,153 @@ class CallbackDashboardTests(unittest.TestCase):
             self.assertEqual(wechat_app._forward_callback({"msg_type": "text"}), (None, None))
             insecure.assert_not_called()
 
+    def test_forward_heartbeat_requires_forward_url_and_token(self):
+        async def start():
+            async with wechat_app._lifespan(wechat_app.app):
+                await asyncio.sleep(0)
+
+        for url, token in (("https://receiver.invalid/relay/wechat", ""), ("", "relay-secret")):
+            with (
+                self.subTest(url=url, has_token=bool(token)),
+                patch.object(wechat_app, "_FORWARD_URL", url),
+                patch.object(wechat_app, "_FORWARD_TOKEN", token),
+                patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False),
+                patch.object(wechat_app, "_forward_urlopen") as outbound,
+            ):
+                asyncio.run(start())
+                outbound.assert_not_called()
+
+    def test_forward_heartbeat_repeats_after_failure_and_drains_on_shutdown(self):
+        endpoint = "https://receiver.invalid:8443/relay/wechat?private=query#fragment"
+        token = "relay-secret"
+        attempts = []
+
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            first_started = asyncio.Event()
+            second_started = asyncio.Event()
+            close_lifespan = asyncio.Event()
+            closing = asyncio.Event()
+            first_finish = threading.Event()
+            second_finish = threading.Event()
+
+            def open_request(request, *, timeout):
+                if urlsplit(request.full_url).path == "/relay/wechat":
+                    response = io.BytesIO(b'{"ok":true,"accepted":true}')
+                    response.status = 200
+                    return response
+                attempts.append((
+                    request.full_url, request.get_method(), request.data,
+                    request.get_header("Authorization"), timeout,
+                ))
+                if len(attempts) == 1:
+                    loop.call_soon_threadsafe(first_started.set)
+                    first_finish.wait(5)
+                    raise URLError(f"{endpoint} {token}")
+                loop.call_soon_threadsafe(second_started.set)
+                second_finish.wait(5)
+                response = io.BytesIO()
+                response.status = 204
+                return response
+
+            async def serve():
+                async with wechat_app._lifespan(wechat_app.app):
+                    await close_lifespan.wait()
+                    closing.set()
+
+            with patch.object(wechat_app, "_forward_urlopen", side_effect=open_request):
+                running = asyncio.create_task(serve())
+                try:
+                    await asyncio.wait_for(first_started.wait(), timeout=2)
+                    response = await asyncio.wait_for(self.client.async_request(
+                        "POST", "/wechat", query=_signed_query(), body=_message_xml("event")
+                    ), timeout=2)
+                    self.assertEqual((response.status_code, response.text), (200, "success"))
+                    first_finish.set()
+                    await asyncio.wait_for(second_started.wait(), timeout=2)
+                    close_lifespan.set()
+                    await asyncio.wait_for(closing.wait(), timeout=2)
+                    self.assertFalse(running.done())
+                finally:
+                    first_finish.set()
+                    second_finish.set()
+                    close_lifespan.set()
+                    await asyncio.wait_for(running, timeout=2)
+
+        with (
+            patch.object(wechat_app, "_FORWARD_URL", endpoint),
+            patch.object(wechat_app, "_FORWARD_TOKEN", token),
+            patch.object(wechat_app, "_TOKEN", _TOKEN),
+            patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False),
+            patch.object(wechat_app, "_FORWARD_HEARTBEAT_INTERVAL_SECONDS", 0),
+            self.assertLogs("uvicorn.error", level="WARNING") as captured,
+        ):
+            asyncio.run(exercise())
+        expected = (
+            "https://receiver.invalid:8443/relay/heartbeat", "POST", b"",
+            f"Bearer {token}", wechat_app._FORWARD_TIMEOUT_SECONDS,
+        )
+        self.assertEqual(attempts, [expected, expected])
+        failures = [record.getMessage() for record in captured.records if "heartbeat" in record.getMessage()]
+        self.assertEqual(failures, ["WeChat forward heartbeat failed"])
+
+    def test_forward_heartbeat_waits_for_the_next_tick_and_stops_when_idle(self):
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            scheduled = asyncio.Event()
+            delays = []
+            timeout_at = asyncio.timeout_at
+
+            def schedule(deadline):
+                delays.append(deadline - loop.time())
+                scheduled.set()
+                return timeout_at(deadline)
+
+            response = io.BytesIO()
+            response.status = 204
+            with (
+                patch.object(wechat_app, "_forward_urlopen", return_value=response) as outbound,
+                patch.object(asyncio, "timeout_at", side_effect=schedule),
+            ):
+                async with wechat_app._lifespan(wechat_app.app):
+                    await asyncio.wait_for(scheduled.wait(), timeout=2)
+                outbound.assert_called_once()
+            self.assertEqual(len(delays), 1)
+            self.assertLessEqual(delays[0], 60)
+            self.assertGreater(delays[0], 58)
+
+        with (
+            patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"),
+            patch.object(wechat_app, "_FORWARD_TOKEN", "relay-secret"),
+            patch.object(wechat_app, "_AUTO_REPLY_ENABLED", False),
+        ):
+            asyncio.run(asyncio.wait_for(exercise(), timeout=3))
+
+    def test_forward_heartbeat_rejects_redirects_and_non_204_success(self):
+        endpoint = "https://receiver.invalid/relay/heartbeat"
+        token = "relay-secret"
+
+        for status in (302, 200):
+            def respond(request):
+                self.assertEqual(request.full_url, endpoint)
+                headers = Message()
+                if status == 302:
+                    headers["Location"] = "https://redirect.invalid/private"
+                response = addinfourl(io.BytesIO(b"private response details"), headers, endpoint, status)
+                response.msg = "private reason"
+                return response
+
+            with (
+                self.subTest(status=status),
+                patch.object(HTTPSHandler, "https_open", side_effect=respond) as outbound,
+                self.assertLogs("uvicorn.error", level="WARNING") as captured,
+            ):
+                wechat_app._send_forward_heartbeat(endpoint, token)
+                outbound.assert_called_once()
+            self.assertEqual([record.getMessage() for record in captured.records], [
+                f"WeChat forward heartbeat failed: status={status}"
+            ])
+
     def test_cloud_expected_headers_reject_mismatches_but_allow_container_check(self):
         text_body = json.dumps(
             {

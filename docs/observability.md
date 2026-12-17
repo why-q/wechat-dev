@@ -6,12 +6,18 @@
 
 - **权限**：管理员全权限（可手动探活/深度验证）；拥有 `view_workbench` 权限的馆员可只读查看状态页与 `/dashboard/admin/monitor/status`。
 - **监控对象（仅 8 项内置依赖，不开放自定义 URL 以防 SSRF）**：
-  - **外部 API**：`wechat_api`（微信 Token + `get_api_domain_ip`）、`decision_api`（Tier 1b 决策）、`rag_llm_api`（Tier 2 对话）、`rag_embedding_api`（Tier 2 向量）、`cloud_hosting`（云托管 `/healthz`，配置 `WECHAT_CLOUD_HOSTING_URL` 时启用）。
+  - **外部 API**：`wechat_api`（微信 Token + `get_api_domain_ip`）、`decision_api`（Tier 1b 决策）、`rag_llm_api`（Tier 2 对话）、`rag_embedding_api`（Tier 2 向量）、`cloud_hosting`（云端心跳、最近转发和可选的公网 `/healthz`）。
   - **本地组件**：`sqlite_store`（连接/可写/`PRAGMA quick_check`）、`rag_index`（运行时 `index_v2`、预设就绪度与动态 Markdown 资产加载异常 `asset_load_errors`）、`relay_pipeline`（调度协程、积压批次与近 24h 发信失败）。
 - **状态与轮询**：探活结果分为 `ok` / `degraded` / `down` / `unconfigured`。已配置服务尚未全部返回结果时，总览不会显示全部正常。后台默认每 `300s`（`SUPPORT_MONITOR_INTERVAL_SECONDS`）执行轻量探活，历史存入 `service_health_checks` 表并默认留存 `14` 天（`SUPPORT_MONITOR_RETENTION_DAYS`）。
 - **24h 探活可用率**按次数计算。已配置服务的定时和手动探活都计入，正常和降级都算可用，未配置的样本不计入。该指标不能换算为在线时长。
 - **覆盖边界**：`GET /healthz` 仅返回 `ok`，不验证消息从微信入站、分诊到 `custom/send` 出站的全链路。依赖探活通过也不等于端到端验收。
 - **深度验证与通知联动**：管理员可触发单服务或全部 AI 的真实最小推理探测（兼容 `openai_chat`、`openai_responses` 与 `systemone`）。依赖首次转入 `down` 且对应模型槽位无备用候选兜底时，自动通过 `/dashboard/notifications/poll` 推送浏览器宕机告警。
+
+### 云托管转发
+
+保持云托管公网入口关闭。先更新中继和 Nginx 的 `POST /relay/heartbeat` 路由，再发布云端版本。云端使用现有转发令牌，启动后立即向转发目标同源的心跳路径上报，之后每分钟一次。中继返回 204。心跳不携带读者消息。
+
+每次采样时，最近 180 秒有心跳或最近 300 秒有云入站，均视为近期可达。配置 `WECHAT_CLOUD_HOSTING_URL` 后，页面还显示公网探测结果。明确返回 `423 GATEWAY_ROUTE_DISABLED` 时，近期可达显示正常，尚未收到心跳且近期无转发显示降级。其他公网错误在近期可达时显示降级。已收到过心跳后，两项均过期则告警，即使公网返回 200。请检查实例是否缩容至零、转发令牌和中继路由。状态在下次定时或手动探测时更新。
 
 ### 容量预警与离线归档
 
