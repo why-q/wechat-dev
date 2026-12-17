@@ -6622,11 +6622,7 @@ def create_dashboard_router(
                 return _redirect_librarian("not-found", **redir_kw)
             if not principal.is_admin and not store.can_access_case(case_id, principal.department or ""):
                 return _plain_error(404, "not found")
-            matched = await asyncio.to_thread(store.get_staff_case_with_messages, case_id)
-            staff_reply = ""
-            if matched is not None:
-                staff_msgs = [str(m.get("content") or "").strip() for m in matched.get("messages", []) if m.get("sender_role") == "staff" and str(m.get("content") or "").strip()]
-                staff_reply = staff_msgs[-1] if staff_msgs else str(matched.get("resolution_note") or "").strip()
+            staff_reply = await asyncio.to_thread(store.get_latest_confirmed_staff_reply, case_id)
             if not staff_reply:
                 return _redirect_librarian("invalid", **redir_kw)
 

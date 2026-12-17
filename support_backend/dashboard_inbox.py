@@ -1124,6 +1124,7 @@ def render_inbox(
 
     if before is not None:
         rows = store.list_librarian_inbox(
+            department=department,
             before=before,
             limit=safe_size + 1,
             inbox_filter=resolved_filter,
@@ -1134,6 +1135,7 @@ def render_inbox(
     else:
         current_page = min(requested_page, total_pages)
         page_rows = store.list_librarian_inbox(
+            department=department,
             through_seq=through_seq,
             limit=safe_size,
             offset=(current_page - 1) * safe_size,

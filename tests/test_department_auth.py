@@ -18,6 +18,8 @@ from support_backend.filters import FilterDecision
 
 
 class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
+    inbox_users = ("other_user", "unassigned_user", "circulation_user", "department_user", "admin")
+
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = SupportStore(Path(self.tmp.name) / "support.sqlite")
@@ -161,60 +163,129 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("private-reader-one", response.text)
             self.assertEqual("internal resolution" in response.text, username in ("department_user", "admin"))
 
-    async def test_unsent_case_replies_are_private_in_shared_history(self):
-        await self.transfer("circulation_user", self.department)
+    def record_inbox_reply_matrix(self):
         image = bytes.fromhex("47494638396101000100800000ffffff00000021f90401000000002c00000000010001000002024401003b")
         stored = self.store.media_store.save_bytes(image)
-        failed_attachment = self.store.create_outbound_image_attachment(
-            account_id="library", reader_id="reader-1",
-            mime_type=stored.mime_type, byte_size=stored.byte_size,
-            storage_name=stored.storage_name, sha256=stored.sha256,
-        )
-        inbox_attachment = self.store.create_outbound_image_attachment(
-            account_id="library", reader_id="reader-1", mime_type=stored.mime_type,
-            byte_size=stored.byte_size, storage_name=stored.storage_name, sha256=stored.sha256,
-        )
-        private_replies = {f"case reply {status}": status for status in ("failed", "sending", "unknown")}
-        inbox_replies = {"inbox reply sent": "sent", "inbox reply failed": "failed"}
-        for kind, ref_id, operator, replies in (
-            ("staff_case_reply", self.case.case_id, "department_user",
-             {"case reply sent": "sent", "case reply shadow": "shadow", **private_replies}),
-            ("staff_dashboard_reply", self.event.seq, "unassigned_user", inbox_replies),
+        shared_replies = {}
+        private_replies = {}
+        case_id = self.case.case_id
+        seq = self.event.seq
+        ticket_statuses = ("failed", "sending", "unknown", "sent")
+        for label, kind, ref_id, outbox_case_id, statuses in (
+            ("direct ticket", "staff_case_reply", case_id, None, (*ticket_statuses, "shadow")),
+            ("outbox ticket", "staff_case_reply", case_id, case_id, ("failed",)),
+            ("linked dashboard", "staff_dashboard_reply", seq, case_id, ticket_statuses),
+            ("ordinary inbox", "staff_dashboard_reply", seq, None, ("failed", "sent")),
         ):
-            for content, status in replies.items():
+            is_ticket_reply = kind == "staff_case_reply" or outbox_case_id is not None
+            for status in statuses:
+                content = f"{label} reply {status}"
+                attachment_id = None
+                if status in ("failed", "sent"):
+                    # Exercise the outbox link without relying on a case ID on the attachment.
+                    attachment_id = self.store.create_outbound_image_attachment(
+                        account_id="library", reader_id="reader-1", mime_type=stored.mime_type,
+                        byte_size=stored.byte_size, storage_name=stored.storage_name, sha256=stored.sha256,
+                    )
                 self.store.record_outbound_reply(
                     account_id="library", reader_id="reader-1", trigger_kind=kind,
                     trigger_ref_id=ref_id, content=content, delivery_mode="direct_https",
-                    status=status, operator_username=operator,
-                    attachment_id=(
-                        failed_attachment if content == "case reply failed"
-                        else inbox_attachment if content == "inbox reply failed" else None
-                    ),
+                    status=status, operator_username="circulation_user" if is_ticket_reply else "unassigned_user",
+                    attachment_id=attachment_id, msg_type="image" if attachment_id else "text",
+                    outbox_case_id=outbox_case_id,
+                    outbox_expected_department="circulation" if outbox_case_id is not None else None,
                 )
+                if status != "shadow":
+                    replies = private_replies if is_ticket_reply and status != "sent" else shared_replies
+                    replies[content] = (status, attachment_id)
+        return shared_replies, private_replies, image
 
-        shared_replies = {"case reply sent": "sent", **inbox_replies}
+    async def transfer_inbox_reply_case(self):
+        response = await self.transfer("circulation_user", self.department)
+        self.assertIn("result=transferred", response.headers["location"])
+
+    def assert_inbox_reply_log(self, html, shared_replies, private_replies, can_view_private):
+        self.assertIn("private-reader-one", html)
+        for content in shared_replies:
+            self.assertTrue(content in html, content)
+        for content in private_replies:
+            self.assertEqual(content in html, can_view_private, content)
+
+    async def assert_inbox_reply_history(self, username, expected):
         path = f"/dashboard/librarian/inbox/{self.event.seq}/history"
-        for username in ("other_user", "unassigned_user", "circulation_user", "department_user", "admin"):
+        response = await self.request(username, "GET", path)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("private-reader-one", response.text)
+        actual = {
+            item["content"]: (item["status"], item["attachment"]["attachment_id"] if item["attachment"] else None)
+            for item in response.json()["items"] if item["role"] == "staff"
+        }
+        self.assertEqual(actual, expected)
+
+    async def test_shared_inbox_filters_unsent_ticket_replies(self):
+        shared, private, _ = self.record_inbox_reply_matrix()
+        await self.transfer_inbox_reply_case()
+        for username in self.inbox_users:
             with self.subTest(username=username):
-                response = await self.request(username, "GET", path)
+                response = await self.request(username, "GET", "/dashboard/librarian?view=inbox")
                 self.assertEqual(response.status_code, 200)
-                expected = shared_replies
-                if username in ("department_user", "admin"):
-                    expected = {**expected, **private_replies}
-                staff_items = [item for item in response.json()["items"] if item["role"] == "staff"]
-                self.assertEqual({item["content"]: item["status"] for item in staff_items}, expected)
-                failed_item = next((item for item in staff_items if item["content"] == "case reply failed"), None)
-                self.assertEqual(
-                    failed_item["attachment"]["attachment_id"] if failed_item else None,
-                    failed_attachment if username in ("department_user", "admin") else None,
-                )
-                media = await self.request(username, "GET", f"/dashboard/media/{failed_attachment}")
-                if username in ("department_user", "admin"):
-                    self.assertEqual(media.content, image)
-                else:
-                    self.assertEqual(media.status_code, 404)
-                inbox_media = await self.request(username, "GET", f"/dashboard/media/{inbox_attachment}")
-                self.assertEqual(inbox_media.content, image)
+                self.assert_inbox_reply_log(response.text, shared, private, username in ("department_user", "admin"))
+
+    async def test_shared_inbox_fragment_filters_unsent_ticket_replies(self):
+        shared, private, _ = self.record_inbox_reply_matrix()
+        await self.transfer_inbox_reply_case()
+        cursor = self.event.seq + 1
+        for username in self.inbox_users:
+            for path in (
+                f"/dashboard/librarian/inbox-fragment?view=inbox&before={cursor}",
+                "/dashboard/librarian/lists-fragment?view=inbox&only=inbox",
+            ):
+                with self.subTest(username=username, path=path):
+                    response = await self.request(username, "GET", path)
+                    self.assertEqual(response.status_code, 200)
+                    html = response.json()["inbox_html"] if "only=inbox" in path else response.text
+                    self.assert_inbox_reply_log(html, shared, private, username in ("department_user", "admin"))
+
+    async def test_inbox_history_filters_unsent_ticket_replies(self):
+        shared, private, _ = self.record_inbox_reply_matrix()
+        await self.transfer_inbox_reply_case()
+        for username in self.inbox_users:
+            with self.subTest(username=username):
+                expected = {**shared, **private} if username in ("department_user", "admin") else shared
+                await self.assert_inbox_reply_history(username, expected)
+
+    async def test_inbox_media_authorizes_unsent_ticket_replies(self):
+        shared, private, image = self.record_inbox_reply_matrix()
+        await self.transfer_inbox_reply_case()
+        for username in self.inbox_users:
+            for content, (_, attachment_id) in {**shared, **private}.items():
+                if attachment_id is None:
+                    continue
+                with self.subTest(username=username, reply=content):
+                    response = await self.request(username, "GET", f"/dashboard/media/{attachment_id}")
+                    if content in shared or username in ("department_user", "admin"):
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.content, image)
+                    else:
+                        self.assertEqual(response.status_code, 404)
+
+    async def test_transfer_moves_unsent_ticket_reply_access(self):
+        shared, private, image = self.record_inbox_reply_matrix()
+        _, attachment_id = private["linked dashboard reply failed"]
+        for owner in ("circulation_user", "department_user"):
+            if owner == "department_user":
+                await self.transfer_inbox_reply_case()
+            for username in ("circulation_user", "department_user", "admin"):
+                with self.subTest(owner=owner, username=username):
+                    can_view_private = username in (owner, "admin")
+                    response = await self.request(username, "GET", "/dashboard/librarian?view=inbox")
+                    self.assertEqual(response.status_code, 200)
+                    self.assert_inbox_reply_log(response.text, shared, private, can_view_private)
+                    await self.assert_inbox_reply_history(username, {**shared, **private} if can_view_private else shared)
+                    media = await self.request(username, "GET", f"/dashboard/media/{attachment_id}")
+                    self.assertEqual(media.status_code, 200 if can_view_private else 404)
+                    if can_view_private:
+                        self.assertEqual(media.content, image)
 
     async def test_unattached_inbox_transfer_creates_one_case(self):
         event = self.store.ingest_event(
@@ -327,9 +398,25 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         for username in ("circulation_user", "department_user", "unassigned_user"):
             self.assertEqual((await self.request(username, "GET", path)).content, image)
 
+    async def test_internal_note_alone_cannot_generate_preset(self):
+        self.store.close_staff_case(self.case.case_id, resolution_note="private note", closed_by="admin")
+        path = f"/dashboard/librarian/cases/{self.case.case_id}/draft-preset"
+        page = await self.request("admin", "GET", "/dashboard/librarian?view=cases&show=all")
+        self.assertIn("private note", page.text)
+        self.assertNotIn(path, page.text)
+        with patch("support_backend.dashboard.generate_preset_proposal") as generate:
+            response = await self.request("admin", "POST", path, data={"view": "cases"})
+            self.assertIn("result=invalid", response.headers["location"])
+            generate.assert_not_called()
+
     async def test_case_owner_can_create_preset_draft_but_global_history_is_private(self):
         self.store.mark_staff_case_replied(self.case.case_id, "synthetic staff reply", operator_username="circulation_user")
         await self.transfer("circulation_user", self.department)
+        self.store.record_outbound_reply(
+            account_id="library", reader_id="reader-1", trigger_kind="staff_case_reply",
+            trigger_ref_id=self.case.case_id, content="synthetic staff reply", status="sent", delivery_mode="live",
+        )
+        self.store.close_staff_case(self.case.case_id, resolution_note="private note", closed_by="department_user")
         path = f"/dashboard/librarian/cases/{self.case.case_id}/draft-preset"
         with patch("support_backend.dashboard.generate_preset_proposal") as generate:
             generate.return_value.mode = "create"
@@ -344,6 +431,7 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("not-found", denied.headers["location"])
             allowed = await self.request("department_user", "POST", path, data={"view": "cases"})
             self.assertIn("draft-created", allowed.headers["location"])
+            self.assertEqual(generate.call_args.kwargs["staff_reply"], "synthetic staff reply")
         self.assertEqual(len(self.store.list_preset_drafts(status="draft")), 1)
         self.assertEqual((await self.request("department_user", "GET", "/dashboard/presets?tab=draft")).status_code, 403)
         self.assertEqual((await self.request("department_user", "GET", "/dashboard/presets?tab=active")).status_code, 200)

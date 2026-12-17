@@ -302,6 +302,18 @@ def normalize_inbox_filter(
     return INBOX_FILTER_HIDE_AUTO if hide_auto_replied else INBOX_FILTER_ALL
 
 
+# A direct inbox reply may share a reader with a ticket without belonging to it.
+_STAFF_REPLY_CASE_SQL = """CASE o.trigger_kind
+    WHEN 'staff_case_reply' THEN o.trigger_ref_id
+    WHEN 'staff_dashboard_reply' THEN o.outbox_case_id END"""
+_STAFF_REPLY_VISIBLE_SQL = f"""(
+    ? IS NULL OR o.status = 'sent' OR {_STAFF_REPLY_CASE_SQL} IS NULL OR EXISTS (
+        SELECT 1 FROM staff_cases AS sc
+        WHERE sc.case_id = {_STAFF_REPLY_CASE_SQL} AND sc.department = NULLIF(?, '')
+    )
+)"""
+
+
 _INBOX_AUTO_REPLY_MATCH_SQL = (
     "o.account_id = ie.account_id "
     "AND o.reader_id = ie.reader_id "
@@ -3416,6 +3428,29 @@ class SupportStore:
             updated = self._conn.execute("SELECT * FROM staff_cases WHERE case_id = ?", (case_id,)).fetchone()
             return self._row_to_case(updated)
 
+    _CONFIRMED_STAFF_REPLIES_SQL = f"""
+        SELECT c.case_id, o.content, o.created_at_epoch, o.reply_id, o.msg_type
+        FROM staff_cases AS c
+        JOIN outbound_replies AS o ON o.account_id = c.account_id AND o.reader_id = c.reader_id
+        WHERE {_STAFF_REPLY_CASE_SQL} = c.case_id AND o.status = 'sent'
+    """
+    _CONFIRMED_STAFF_TEXT_SQL = f"""
+        SELECT * FROM ({_CONFIRMED_STAFF_REPLIES_SQL})
+        WHERE msg_type = 'text' AND TRIM(content) <> ''
+    """
+
+    def get_latest_confirmed_staff_reply(self, case_id: int) -> str:
+        """Return the case's latest confirmed text reply to the reader, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                f"""
+                SELECT content FROM ({self._CONFIRMED_STAFF_TEXT_SQL}) WHERE case_id = ?
+                ORDER BY created_at_epoch DESC, reply_id DESC LIMIT 1
+                """,
+                (case_id,),
+            ).fetchone()
+            return str(row["content"]).strip() if row is not None else ""
+
     def get_latest_active_staff_case(
         self,
         account_id: str,
@@ -3463,15 +3498,20 @@ class SupportStore:
             case_dict = self._row_to_case(row).to_dict()
             msg_limit = max(0, min(int(recent_messages_limit), 50))
             if msg_limit > 0:
+                # Case-only staff entries can be private notes, even after reopening.
                 msg_rows = self._conn.execute(
-                    """
-                    SELECT sender_role, content
+                    f"""
+                    SELECT sender_role, content, created_at_epoch, item_id
                     FROM staff_case_messages
-                    WHERE case_id = ? AND sender_role <> 'transfer'
-                    ORDER BY item_id DESC
+                    WHERE case_id = ? AND sender_role = 'reader'
+                    UNION ALL
+                    SELECT 'staff', content, created_at_epoch, reply_id
+                    FROM ({self._CONFIRMED_STAFF_REPLIES_SQL})
+                    WHERE case_id = ?
+                    ORDER BY created_at_epoch DESC, sender_role DESC, item_id DESC
                     LIMIT ?
                     """,
-                    (case_id, msg_limit),
+                    (case_id, case_id, msg_limit),
                 ).fetchall()
             else:
                 msg_rows = []
@@ -4859,6 +4899,7 @@ class SupportStore:
         offset: int = 0,
         hide_auto_replied: bool = False,
         inbox_filter: str | None = None,
+        department: str | None = None,
     ) -> list[dict[str, Any]]:
         """Return retained reader messages for librarian inbox pages without exposing reader_id."""
         bounded = max(1, min(limit, 200))
@@ -4937,10 +4978,10 @@ class SupportStore:
                          )
                      )
                  )
-                WHERE ie.seq IN ({placeholders})
+                WHERE ie.seq IN ({placeholders}) AND {_STAFF_REPLY_VISIBLE_SQL}
                 ORDER BY o.reply_id ASC
                 """,
-                seqs,
+                (*seqs, department, department),
             ).fetchall()
             inbound_att_by_seq = self._load_public_attachments_by_event_seqs_locked(seqs)
             reply_att_by_id = self._load_public_attachments_by_ids_locked(
@@ -5671,17 +5712,9 @@ class SupportStore:
             if case_rows_by_id:
                 valid_cids = sorted(case_rows_by_id)
                 vc_ph = ",".join("?" for _ in valid_cids)
-                case_scope = ""
                 staff_params.extend(valid_cids)
-                if department is not None:
-                    case_scope = (
-                        " AND (outbound_replies.status = 'sent' OR EXISTS ("
-                        "SELECT 1 FROM staff_cases WHERE case_id = outbound_replies.trigger_ref_id "
-                        "AND department = ?))"
-                    )
-                    staff_params.append(department or None)
                 staff_clauses.append(
-                    f"(trigger_kind = 'staff_case_reply' AND trigger_ref_id IN ({vc_ph}){case_scope})"
+                    f"(trigger_kind = 'staff_case_reply' AND trigger_ref_id IN ({vc_ph}))"
                 )
 
             sent_staff_dedupe: list[dict[str, Any]] = []
@@ -5691,12 +5724,13 @@ class SupportStore:
                     SELECT reply_id, trigger_kind, trigger_ref_id, content,
                            status, operator_username, msg_type, attachment_id,
                            created_at_epoch, created_at_utc
-                    FROM outbound_replies
+                    FROM outbound_replies AS o
                     WHERE account_id = ? AND reader_id = ?
                       AND ({' OR '.join(staff_clauses)})
+                      AND {_STAFF_REPLY_VISIBLE_SQL}
                     ORDER BY reply_id ASC
                     """,
-                    tuple(staff_params),
+                    (*staff_params, department, department),
                 ).fetchall()
                 staff_att_by_id = self._load_public_attachments_by_ids_locked(
                     int(srow["attachment_id"])
@@ -9469,10 +9503,12 @@ class SupportStore:
                 ).fetchone()[0])
                 closed_page = min(closed_page, max(1, (closed_total + page_size - 1) // page_size))
                 closed_detail_rows = self._conn.execute(
-                    """
+                    f"""
                     SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
                            created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
-                           department, campus, needs_campus, transfer_version
+                           department, campus, needs_campus, transfer_version,
+                           EXISTS (SELECT 1 FROM ({self._CONFIRMED_STAFF_TEXT_SQL}) AS reply
+                                   WHERE reply.case_id = staff_cases.case_id) AS has_confirmed_reply
                     FROM staff_cases
                     WHERE status IN ('replied', 'closed', 'ignored') AND (? IS NULL OR department = ?)
                     ORDER BY updated_at_epoch DESC, case_id DESC
@@ -9768,6 +9804,7 @@ class SupportStore:
                         "needs_campus": bool(row["needs_campus"]),
                         "transfers": transfers_by_case.get(cid, []),
                         "status": row_status,
+                        "has_confirmed_reply": bool(row["has_confirmed_reply"]),
                         "summary": str(row["summary"]),
                         "latest_message": str(row["latest_message"]),
                         "created_at_utc8": created_dt.strftime("%Y-%m-%d %H:%M"),
@@ -10529,7 +10566,7 @@ class SupportStore:
                 """SELECT 1 FROM outbound_replies
                    WHERE attachment_id = ? AND (
                        status = 'sent'
-                       OR (trigger_kind = 'staff_dashboard_reply' AND status = 'failed')
+                       OR (trigger_kind = 'staff_dashboard_reply' AND outbox_case_id IS NULL AND status = 'failed')
                    ) LIMIT 1""",
                 (attachment_id,),
             ).fetchone() is not None:
@@ -10538,13 +10575,13 @@ class SupportStore:
                 "SELECT case_id FROM staff_case_messages WHERE attachment_id = ?", (attachment_id,)
             ).fetchall()}
             case_ids.update(
-                int(item["trigger_ref_id"])
+                int(item["case_id"])
                 for item in self._conn.execute(
-                    """SELECT trigger_ref_id FROM outbound_replies
-                       WHERE attachment_id = ? AND trigger_kind = 'staff_case_reply'
-                         AND status <> 'sent' AND trigger_ref_id IS NOT NULL""",
+                    f"""SELECT {_STAFF_REPLY_CASE_SQL} AS case_id FROM outbound_replies AS o
+                        WHERE attachment_id = ? AND status <> 'sent'""",
                     (attachment_id,),
-                ).fetchall()
+                )
+                if item["case_id"] is not None
             )
             if row["case_id"] is not None:
                 case_ids.add(int(row["case_id"]))

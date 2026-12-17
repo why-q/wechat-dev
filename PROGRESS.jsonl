@@ -394,3 +394,4 @@
 {"date":"2026-12-17","event":"dashboard_backup_extraction","change":"将历史备份打包、解包、大小限制和资产校验集中到 dashboard_backup，路由、权限与恢复写入流程留在 dashboard，保持锁顺序及备份格式。","environment":"独立工作树，Python 3.13，两个测试模块从 rag-poc 虚拟环境加载 httpx。","checks":"10 个相关 unittest 模块共 157 项通过，包含首次通过的 122 项和补跑的 35 项。"}
 {"date":"2026-12-17","event":"receipt_cleanup","change":"保留重开工单时的确认，精简默认文案。加载旧目录时跳过已停用的已在灰度名单回执，保留原文件。","environment":"本地独立工作树，未部署。","checks":"模板、动态资产、工单回复和灰度口令共 76 项通过。"}
 {"date":"2026-12-17","event":"silent_case_followup","change":"按读者追问只等馆员回复的要求，取消工单重开回执与模板。保留关联、重开及人工跟进。","environment":"本地独立工作树，未部署。","checks":"工单、模板、动态资产和后端共 126 项通过。"}
+{"date":"2026-12-17","event":"ticket_privacy_boundaries","change":"未确认发出的工单回复和附件随当前承办部门隔离。工单续接与手动模板草稿按同一账号、读者和工单的已发送记录选取馆员回复，排除内部结案说明。","environment":"本地独立工作树，Python 3.13，临时 SQLite，未部署。","checks":"部门权限、转派、私信列表与历史、附件、模型请求、模板草稿和评测回归。"}

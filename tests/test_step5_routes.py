@@ -2156,6 +2156,10 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             latest_message="存包柜怎么用？",
         )
         self.store.append_staff_case_reply(case.case_id, "一楼存包柜可刷校园卡当日免费寄存。")
+        self.store.record_outbound_reply(
+            account_id="gh_lib", reader_id="o_reader_disabled_1", trigger_kind="staff_case_reply",
+            trigger_ref_id=case.case_id, content="一楼存包柜可刷校园卡当日免费寄存。", status="sent", delivery_mode="live",
+        )
 
         draft = self.store.create_preset_draft(
             source_question="存包柜怎么用？",

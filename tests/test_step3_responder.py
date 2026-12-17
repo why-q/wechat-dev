@@ -1807,6 +1807,102 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 finally:
                     store.close()
 
+    def test_decision_payload_excludes_closure_notes_from_reopened_case(self):
+        from io import BytesIO
+        from support_backend.filters import classify_message
+        from support_backend.schema import FlushOutcome
+
+        now = [1_764_500_000.0]
+        reader_id = "o_closed"
+        original = "我的借阅证刷闸机失败进不去"
+        public_reply = "请在服务台重新激活借阅证"
+        inbox_reply = "办理时需要出示校园卡"
+        closure_note = "私有结案记录，只供馆员查看"
+        followup = "补充一下，激活后借阅证还是刷不了"
+        with SupportStore(self.db_path, merge_enabled=False, defer_case_routing_to_triage=True, clock=lambda: now[0]) as store:
+            case = store.create_staff_case(
+                account_id="gh_lib", reader_id=reader_id, summary="借阅证门禁故障", latest_message=original,
+            )
+            now[0] += 1
+            for status, content in (
+                ("sent", public_reply), ("sending", "尚未确认的答复"),
+                ("failed", "发送失败的答复"), ("shadow", "影子答复"),
+            ):
+                store.record_outbound_reply(
+                    account_id="gh_lib", reader_id=reader_id, trigger_kind="staff_case_reply",
+                    trigger_ref_id=case.case_id, content=content, delivery_mode="direct_https", status=status,
+                    operator_username="staff",
+                )
+                store.append_staff_case_reply(case.case_id, content, operator_username="staff")
+            for account, reader, case_id in (
+                ("other_account", reader_id, case.case_id),
+                ("gh_lib", "other_reader", case.case_id),
+                ("gh_lib", reader_id, case.case_id + 1),
+            ):
+                store.record_outbound_reply(
+                    account_id=account, reader_id=reader, trigger_kind="staff_case_reply",
+                    trigger_ref_id=case_id, content="不属于此工单的答复", delivery_mode="direct_https", status="sent",
+                )
+            now[0] += 1
+            for linked_case_id, content in ((case.case_id, inbox_reply), (None, "未关联工单的答复")):
+                store.record_outbound_reply(
+                    account_id="gh_lib", reader_id=reader_id, trigger_kind="staff_dashboard_reply",
+                    trigger_ref_id=case.case_id, content=content, delivery_mode="direct_https", status="sent",
+                    outbox_case_id=linked_case_id,
+                )
+            store.transfer_staff_case(
+                case.case_id, expected_department="circulation", target_department="technology", actor="staff",
+            )
+            store.close_staff_case(case.case_id, resolution_note=closure_note, closed_by="staff")
+
+            responder = SupportResponder(
+                store=store, preset_catalog=self.catalog,
+                decision_client=SystemOneClient(base_url="http://127.0.0.1", api_key="test-key", allow_private=True),
+            )
+            response_body = json.dumps({"answers": {
+                name: {"choice": choice, "confidence": 0.95}
+                for name, choice in (
+                    ("route", "staff_action"), ("preset_id", "none"),
+                    ("case_relation", "same_case_followup"), ("campus", "none"),
+                )
+            }}).encode()
+
+            def triage(text, msg_id):
+                result = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": reader_id, "msg_type": "text", "msg_id": msg_id, "content": text},
+                    classify_message("text", text),
+                )
+                return asyncio.run(responder.triage(FlushOutcome(
+                    batch=result.batch, event_seqs=(result.seq,), route_stage="ready_for_triage",
+                )))
+
+            with patch("support_backend.decision_client._NO_REDIRECT_OPENER.open", side_effect=lambda *args, **kwargs: BytesIO(response_body)) as send:
+                now[0] += 1
+                closed_plan = triage(followup, "before_reopen")
+                self.assertEqual(closed_plan.target_staff_case_id, case.case_id)
+                store.append_followup_to_staff_case(case.case_id, merged_text=followup)
+                now[0] += 1
+                triage("借阅证今天仍然刷不进去", "after_reopen")
+
+            closed_payload, open_payload = (json.loads(call.args[0].data) for call in send.call_args_list)
+            expected = [
+                {"role": "reader", "content": original},
+                {"role": "staff", "content": public_reply},
+                {"role": "staff", "content": inbox_reply},
+            ]
+            for payload, status, messages in (
+                (closed_payload, "closed", expected),
+                (open_payload, "open", [*expected, {"role": "reader", "content": followup}]),
+            ):
+                with self.subTest(status=status):
+                    self.assertNotIn(closure_note, json.dumps(payload, ensure_ascii=False))
+                    self.assertEqual(payload["state"]["active_staff_case"], {
+                        "case_id": case.case_id,
+                        "status": status,
+                        "summary": "借阅证门禁故障",
+                        "recent_messages": messages,
+                    })
+
     def test_closed_case_relation_72h_windows_fallback_and_plan_none_consumes_clarification(self):
         from support_backend.decision_client import DecisionAnswer, DecisionClientError
         from support_backend.filters import classify_message

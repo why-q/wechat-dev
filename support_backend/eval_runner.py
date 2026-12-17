@@ -417,6 +417,17 @@ def _seed_case_fixture(
             latest_message=initial_message,
             case_kind="staff_todo",
         )
+
+        def seed_staff_reply(content: str) -> None:
+            store.record_outbound_reply(
+                account_id=account_id, reader_id=reader_id, trigger_kind="staff_case_reply",
+                trigger_ref_id=created.case_id, content=content, delivery_mode="direct_https", status="sent",
+            )
+            if fixture.case_status == "replied":
+                store.mark_staff_case_replied(created.case_id, content)
+            else:
+                store.append_staff_case_reply(created.case_id, content)
+
         is_replied = False
         for msg in remaining:
             role = msg.get("role", "")
@@ -425,14 +436,11 @@ def _seed_case_fixture(
                 store.append_followup_to_staff_case(created.case_id, merged_text=content)
                 is_replied = False
             elif role == "staff":
-                if fixture.case_status == "replied":
-                    store.mark_staff_case_replied(created.case_id, content)
-                    is_replied = True
-                else:
-                    store.append_staff_case_reply(created.case_id, content)
+                seed_staff_reply(content)
+                is_replied = fixture.case_status == "replied"
 
         if fixture.case_status == "replied" and not is_replied:
-            store.mark_staff_case_replied(created.case_id, "馆员已回复")
+            seed_staff_reply("馆员已回复")
 
 
 def _maybe_build_decision_client(env: Mapping[str, str]) -> SystemOneClient | None:

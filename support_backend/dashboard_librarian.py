@@ -378,24 +378,6 @@ def _render_quota_badge(quota: Mapping[str, Any] | None) -> str:
     return f'<span class="badge muted quota-badge">{escape_html(f"已超48小时 · {sent}/{limit}")}</span>'
 
 
-def _has_staff_reply_or_note(case: Mapping[str, Any]) -> bool:
-    if str(case.get("resolution_note") or "").strip():
-        return True
-    raw_messages = case.get("messages")
-    if isinstance(raw_messages, Sequence) and not isinstance(raw_messages, (str, bytes)):
-        for msg in raw_messages:
-            if not isinstance(msg, Mapping):
-                continue
-            role = str(msg.get("sender_role") or "").strip().lower()
-            if role in {"staff", "librarian", "admin"} and (
-                str(msg.get("content") or "").strip()
-                or isinstance(msg.get("attachment"), Mapping)
-                or isinstance(msg.get("link_meta"), Mapping)
-            ):
-                return True
-    return False
-
-
 def _render_case_thread(case: Mapping[str, Any]) -> str:
     raw_messages = case.get("messages")
     messages = raw_messages if isinstance(raw_messages, Sequence) and not isinstance(raw_messages, (str, bytes)) else ()
@@ -787,7 +769,7 @@ def _render_case_controls(
     elif closed_status == "ignored":
         if can_close:
             actions.append(_inbox_operation(key, "restore", "恢复待办", _render_restore_case_form(safe_id, state_inputs)))
-    elif can_draft_preset and _has_staff_reply_or_note(case):
+    elif can_draft_preset and case.get("has_confirmed_reply"):
         actions.append(_inbox_operation(key, "draft-preset", "生成模板草稿", _render_draft_preset_form(safe_id, state_inputs)))
 
     transfer = (

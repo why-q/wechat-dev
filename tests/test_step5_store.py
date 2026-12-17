@@ -1367,6 +1367,11 @@ class Step5StoreTests(unittest.TestCase):
                 latest_message="问题3",
             )
             for idx in range(4):
+                store.record_outbound_reply(
+                    account_id="gh_lib", reader_id="o_prio", trigger_kind="staff_case_reply",
+                    trigger_ref_id=c_closed.case_id, content=f"回复{idx}", delivery_mode="direct_https", status="sent",
+                    operator_username="lib_a",
+                )
                 store.append_staff_case_reply(c_closed.case_id, f"回复{idx}", operator_username="lib_a")
             store.close_staff_case(c_closed.case_id, closed_by="lib_a")
 

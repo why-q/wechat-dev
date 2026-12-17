@@ -99,6 +99,8 @@ flowchart TD
 - **第 1 层（语义续接）**：读者存在 `open`、24h 内 `replied`（`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=86400`）或 72h 内 `closed`（`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=259200`）工单时，将工单摘要与最近 6 条对话并入同一次 Tier 1b 决策调用，由 `case_relation` 判定 `same_case_followup`（追加/重开）、`same_case_ack`（自动结案或忽略）或 `new_topic`（阈值 `SUPPORT_CASE_RELATION_MIN_CONFIDENCE=0.5`）。已忽略（`ignored`）工单与私信不参与 72h 续聊重开。
 - **第 2 层（降级兜底）**：仅决策模型不可用时退回保守关键词/追问词匹配。
 
+续接分诊只使用读者留言和已确认发出的馆员回复作为近期对话。内部结案说明和转派理由不发送给模型，工单重开后也不例外。
+
 ### 部门账号与读者数据范围
 
 部门归属独立于管理员、馆员角色和操作权限。持有 `view_workbench` 的馆员，包括未分配部门的账号，可查看全部读者私信、历史、附件、意见反馈与分流航图。`reply_reader` 允许在私信里回复，包括已转派的对话；只有当前承办部门及管理员可以更改关联工单。新工单默认归流通部，校区只标记事项。工单详情、内部备注、流转和通知按当前承办部门隔离，管理员保留全局权限。有 `draft_preset` 的馆员可生成草稿，公共模板不按部门隔离。旧数据库账号的部门由管理员在账号页分配；环境变量共用馆员账号如需承办工单，须由管理员创建并分配独立账号。
