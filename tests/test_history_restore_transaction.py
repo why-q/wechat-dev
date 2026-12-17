@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from relay_receiver import RelayEventStore
 from support_backend import SupportPipeline, SupportStore
 from support_backend import dashboard as dashboard_module
+from support_backend.asset_restore import recover_asset_restore
 from support_backend.dashboard import create_dashboard_router
 from support_backend.filters import FilterDecision
 from tests.test_dashboard import _ASGIClient, _basic_auth
@@ -25,6 +26,9 @@ from tests.test_dashboard import _ASGIClient, _basic_auth
 _PNG = b"\x89PNG\r\n\x1a\n"
 _LIVE_NAME = "a" * 32 + ".png"
 _SECOND_NAME = "b" * 32 + ".png"
+_ARCHIVE_RELAY = b'{"msg_id":"archived-relay"}\n'
+_ARCHIVE_CORPUS = b"# Archive\n\nArchived guide.\n"
+_CORPUS_FILE = "9. Handbook.md"
 
 
 class HistoryRestoreTransactionTests(unittest.TestCase):
@@ -85,7 +89,7 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
             byte_size=saved.byte_size, storage_name=saved.storage_name, sha256=saved.sha256,
         )
 
-    def _archive(self, *, with_log: bool = False) -> tuple[bytes, tuple[int, int]]:
+    def _archive(self, *, with_log: bool = False, with_assets: bool = False) -> tuple[bytes, tuple[int, int]]:
         db = self.root / "archive" / "support.sqlite"
         with SupportStore(db) as source:
             ids = tuple(self._save_image(source, name, _PNG + data) for name, data in (
@@ -98,14 +102,18 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
             for name in (_LIVE_NAME, _SECOND_NAME):
                 backup.write(db.parent / "media" / name, f"media/{name}")
             if with_log:
-                backup.writestr("relay-events.jsonl", '{"msg_id":"archived-relay"}\n')
+                backup.writestr("relay-events.jsonl", _ARCHIVE_RELAY)
+            if with_assets:
+                backup.writestr(f"assets/corpus/{_CORPUS_FILE}", _ARCHIVE_CORPUS)
         return archive.getvalue(), ids
 
-    def _restore(self, filename: str, data: bytes) -> dict[str, str]:
+    def _restore(self, filename: str, data: bytes, *, restore_assets: bool = False) -> dict[str, str]:
         boundary = "restore-fault-test"
+        fields = f'--{boundary}\r\nContent-Disposition: form-data; name="confirm"\r\n\r\nyes\r\n'
+        if restore_assets:
+            fields += f'--{boundary}\r\nContent-Disposition: form-data; name="restore_assets"\r\n\r\nyes\r\n'
         body = (
-            f'--{boundary}\r\nContent-Disposition: form-data; name="confirm"\r\n\r\nyes\r\n'
-            f'--{boundary}\r\nContent-Disposition: form-data; name="backup_file"; filename="{filename}"\r\n\r\n'
+            fields + f'--{boundary}\r\nContent-Disposition: form-data; name="backup_file"; filename="{filename}"\r\n\r\n'
         ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
         response = self.client.request("POST", "/dashboard/admin/history/restore", body=body, headers={
             **self.headers, "content-type": f"multipart/form-data; boundary={boundary}",
@@ -141,6 +149,81 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
         result = self._restore(shell.name, shell.read_bytes())
         self.assertEqual(result["result"], "history-restore-corrupt")
         self._assert_live_work(self.epoch)
+
+    def test_restore_rejects_live_database_larger_than_rollback_budget(self) -> None:
+        archive, _ = self._archive()
+        with ZipFile(io.BytesIO(archive)) as backup:
+            budget = backup.getinfo("support.sqlite").file_size
+        with self.store._lock, self.store._conn:
+            self.store._conn.execute("CREATE TABLE rollback_volume AS SELECT zeroblob(131072)")
+        with patch.object(dashboard_module.dashboard_backup, "MAX_BACKUP_SQLITE_BYTES", budget):
+            result = self._restore("archive.zip", archive)
+        self.assertEqual(result["result"], "history-restore-too-large")
+        self._assert_live_work(self.epoch)
+
+    def test_restore_rejects_live_relay_larger_than_rollback_budget(self) -> None:
+        archive, _ = self._archive(with_log=True)
+        with patch.object(dashboard_module.dashboard_backup, "MAX_BACKUP_RELAY_BYTES", len(_ARCHIVE_RELAY)):
+            result = self._restore("archive.zip", archive)
+        self.assertEqual(result["result"], "history-restore-too-large")
+        self._assert_live_work(self.epoch)
+
+    def test_sqlite_only_restore_rejects_oversized_pending_relay_snapshot(self) -> None:
+        archive, _ = self._archive()
+        pipeline = self.client.app.state.support_pipeline
+        pending = {"msg_id": "pending-relay", "msg_type": "text", "from_user": "reader", "content": "message"}
+        with (
+            patch.object(pipeline, "ingest_sync", side_effect=sqlite3.OperationalError("busy")),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            self.relay.record_and_ingest(pipeline, pending, client_ip="127.0.0.1")
+        self.live_log = self.relay.log_path.read_bytes()
+
+        with patch.object(dashboard_module.dashboard_backup, "MAX_BACKUP_RELAY_BYTES", 1):
+            result = self._restore("archive.zip", archive)
+        self.assertEqual(result["result"], "history-restore-too-large")
+        self._assert_live_work(self.epoch)
+        self.relay.recover_pending(pipeline)
+        self.assertIn("pending-relay", [event["msg_id"] for event in self.store.list_events()])
+
+    def test_restore_rejects_live_asset_bytes_and_count_over_rollback_budget(self) -> None:
+        archive, _ = self._archive(with_log=True, with_assets=True)
+        corpus = self.store.db_path.parent / "corpus"
+        corpus.mkdir()
+        live = {corpus / _CORPUS_FILE: b"A" * 20, corpus / "9. Live.md": b"B" * 20}
+        for path, content in live.items():
+            path.write_bytes(content)
+
+        for setting, budget in (
+            ("_MAX_BACKUP_ASSETS_TOTAL_BYTES", len(_ARCHIVE_CORPUS)),
+            ("_MAX_BACKUP_ASSET_FILES", 1),
+        ):
+            with self.subTest(setting=setting), patch.object(dashboard_module.dashboard_backup, setting, budget):
+                result = self._restore("archive.zip", archive, restore_assets=True)
+                self.assertEqual(result["result"], "history-restore-too-large")
+                self.assertEqual({path: path.read_bytes() for path in corpus.iterdir()}, live)
+                self.assertEqual(list(self.store.db_path.parent.glob(".*.history-assets*")), [])
+        self._assert_live_work(self.epoch)
+
+    def test_startup_replays_large_binary_asset_after_interrupted_rollback(self) -> None:
+        archive, _ = self._archive(with_assets=True)
+        corpus = self.store.db_path.parent / "corpus"
+        corpus.mkdir()
+        live = corpus / _CORPUS_FILE
+        original = b"original asset\xff\r\n" * 5000
+        live.write_bytes(original)
+        with (
+            patch.object(self.relay, "finish_history_restore", side_effect=OSError("publication interrupted")),
+            patch.object(dashboard_module, "_restore_backup_asset_targets", side_effect=OSError("undo interrupted")),
+        ):
+            result = self._restore("archive.zip", archive, restore_assets=True)
+        self.assertEqual(result["result"], "history-restore-failed")
+        self.assertEqual(self.store.maintenance_epoch, self.epoch + 2)
+        self.assertEqual(live.read_bytes(), _ARCHIVE_CORPUS)
+
+        self.assertTrue(recover_asset_restore(self.store.db_path, self.epoch + 2, {"corpus": corpus}))
+        self.assertEqual(live.read_bytes(), original)
+        self._assert_live_work(self.epoch + 2)
 
     def test_refused_commit_preserves_live_pending_work_and_images(self) -> None:
         archive, _ = self._archive()

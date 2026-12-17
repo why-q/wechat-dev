@@ -32,6 +32,8 @@ class _LoopbackProbeHandler(BaseHTTPRequestHandler):
         if self.server.status_code != 200:
             response = b'{"error":{"message":"sensitive provider body"}}'
             self.send_response(self.server.status_code)
+            if self.server.status_code == 307 and self.path.startswith("/v1/"):
+                self.send_header("Location", "/redirect-target")
         elif self.path.endswith("/chat/completions"):
             response = json.dumps(
                 {
@@ -103,6 +105,7 @@ from rag_poc.cli import (
     _embedding_model,
     _env_path,
     _llm_model,
+    _model_http_client,
     _probe_chat_endpoint,
     _probe_embedding_endpoint,
     build_index,
@@ -165,6 +168,31 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaises(PoCError) as caught:
             load_api_config(values, require_llm=False)
         self.assertNotIn("private-value", str(caught.exception))
+
+    def test_config_requires_https_for_non_loopback_model_hosts(self):
+        env = {
+            "RAG_LLM_API_BASE": "https://chat.example/v1",
+            "RAG_LLM_API_KEY": "chat-secret",
+            "RAG_LLM_MODEL": "chat-model",
+            "RAG_EMBEDDING_API_BASE": "https://embed.example/v1",
+            "RAG_EMBEDDING_API_KEY": "embed-secret",
+            "RAG_EMBEDDING_MODEL": "embed-model",
+        }
+        for name in ("RAG_LLM_API_BASE", "RAG_EMBEDDING_API_BASE"):
+            for host in ("api.example.com", "192.168.1.10", "localhost.example.com"):
+                with self.subTest(name=name, host=host):
+                    with self.assertRaisesRegex(PoCError, "HTTPS"):
+                        load_api_config({**env, name: f"http://{host}/v1"}, require_llm=True)
+
+    def test_model_client_refuses_cleartext_before_connecting(self):
+        with (
+            _model_http_client() as client,
+            patch("socket.create_connection", side_effect=AssertionError("unexpected TCP connection")),
+        ):
+            for url in ("http://192.168.1.10/v1", "ws://api.example.com/v1"):
+                with self.subTest(url=url):
+                    with self.assertRaisesRegex(PoCError, "HTTPS"):
+                        client.get(url)
 
     def test_check_config_default_is_local_and_redacted(self):
         values = {
@@ -312,6 +340,20 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(embedding_input, [EMBEDDING_PROBE_TEXT])
             else:
                 self.assertEqual(embedding_input, EMBEDDING_PROBE_TEXT)
+
+    def test_live_check_refuses_model_redirects(self):
+        with _loopback_probe_server(status_code=307) as server:
+            values, base = self._live_environment(server)
+            values["RAG_LLM_API_BASE"] = base.replace("127.0.0.1", "localhost")
+            status, output = self._run_live_with_environment(values)
+
+            self.assertEqual(status, 1)
+            self.assertIn("chat endpoint 未通过", output)
+            self.assertIn("embedding endpoint 未通过", output)
+            self.assertEqual(
+                [request["path"] for request in server.requests],
+                ["/v1/chat/completions", "/v1/embeddings"],
+            )
 
     def test_live_check_401_is_nonzero_and_redacted(self):
         with _loopback_probe_server(status_code=401) as server:

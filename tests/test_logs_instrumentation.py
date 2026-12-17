@@ -711,7 +711,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                 detach_log_store(store)
                 store.close()
 
-            # 4. Relay HTTP unhandled 500 error + lifespan + /relay/wechat + /relay/send-test + /relay/articles/ingest
+            # 4. Relay HTTP unhandled 500 error + lifespan + /relay/wechat + /relay/send-test
             log_path = root / "relay-events.jsonl"
             db_path = root / "relay-support.db"
             articles_dir = root / "articles"
@@ -789,36 +789,6 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                         )
                         self.assertEqual(c_s2, 200)
 
-                        # /relay/articles/ingest success + corrupt manifest
-                        c_a1, _, _ = await _async_asgi_request(
-                            relay_receiver.app,
-                            "POST",
-                            "/relay/articles/ingest",
-                            body=json.dumps(
-                                {
-                                    "articles": [
-                                        {
-                                            "title": "开馆通知",
-                                            "url": "https://mp.weixin.qq.com/s/test1",
-                                            "content_html": "<p>测试正文内容足够长度</p>",
-                                        }
-                                    ]
-                                },
-                                ensure_ascii=False,
-                            ).encode("utf-8"),
-                            headers=auth,
-                        )
-                        self.assertEqual(c_a1, 200)
-                        (articles_dir / "manifest.json").write_text("{corrupt", encoding="utf-8")
-                        c_a2, _, _ = await _async_asgi_request(
-                            relay_receiver.app,
-                            "POST",
-                            "/relay/articles/ingest",
-                            body=json.dumps({"articles": []}).encode("utf-8"),
-                            headers=auth,
-                        )
-                        self.assertEqual(c_a2, 503)
-
                         # Unhandled 500 inside route -> middleware logs http.unhandled_error without query leak
                         with patch.object(
                             relay_receiver.app.state.relay_store,
@@ -845,8 +815,6 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                         self.assertFalse(any(x.event == "stdlib.relay_receiver" and "Relay event accepted" in x.summary for x in all_logs))
                         self.assertIn("send_test.sent", events)
                         self.assertIn("send_test.rejected", events)
-                        self.assertIn("articles.ingested", events)
-                        self.assertIn("articles.manifest_corrupt", events)
 
                         http_errs = [x for x in all_logs if x.event == "http.unhandled_error"]
                         self.assertEqual(len(http_errs), 1)

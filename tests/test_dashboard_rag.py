@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from fastapi import FastAPI
 
-from support_backend.articles import ArticleArchiveStore
+from support_backend.articles import ArticleArchiveStore, normalize_wechat_article_items
 from support_backend.dashboard import create_dashboard_router
 from support_backend.dashboard_rag import (
     RAG_DOCS_EXTRA_CSS,
@@ -240,6 +240,105 @@ class DashboardRagTests(unittest.TestCase):
             self.assertIn(f'aria-controls="rag-tier2-0-{key}"', html_text)
             self.assertIn(f'<dialog class="action-dialog" id="rag-tier2-0-{key}"', html_text)
         self.assertIn("script-src 'sha256-", ok.headers["content-security-policy"])
+
+    def test_staged_article_metadata_list_opens_only_selected_detail(self):
+        from urllib.parse import urlencode
+
+        archive = ArticleArchiveStore(self.staged_dir)
+        articles = normalize_wechat_article_items({"articles": [{
+            "article_id": "detail",
+            "title": "保存的通知",
+            "author": "馆员甲",
+            "content": "<h2>详细内容</h2><p>只在详情中出现的正文。</p>",
+        }]})
+        filename = archive.ingest_articles(articles).processed[0]["filename"]
+        legacy = self.staged_dir / "legacy.md"
+        legacy.write_text("另一篇旧归档的独立正文。\n", encoding="utf-8")
+        opened = []
+        real_open = Path.open
+
+        def track_staged_reads(path, *args, **kwargs):
+            if path.parent == self.staged_dir and path.suffix == ".md":
+                opened.append(path.name)
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", track_staged_reads):
+            for tab in ("all", "staged"):
+                page = self.client.https_request(
+                    "GET", "/dashboard/admin/rag", query=f"tab={tab}", headers=self.admin_auth,
+                )
+                self.assertEqual(page.status_code, 200)
+                self.assertIn("保存的通知", page.text)
+                self.assertIn("馆员甲", page.text)
+                self.assertIn(legacy.name, page.text)
+                self.assertNotIn("只在详情中出现的正文", page.text)
+                self.assertNotIn("另一篇旧归档的独立正文", page.text)
+            self.assertEqual(opened, [])
+
+            detail = self.client.https_request(
+                "GET", "/dashboard/admin/rag/staged/edit",
+                query=urlencode({"filename": filename}), headers=self.admin_auth,
+            )
+            self.assertEqual(detail.status_code, 200)
+            self.assertEqual(opened, [filename])
+            self.assertIn("只在详情中出现的正文", detail.text)
+            self.assertIn("模拟切块预览", detail.text)
+            self.assertNotIn("另一篇旧归档的独立正文", detail.text)
+
+    def test_staged_article_quota_applies_to_sync_upload_and_edit(self):
+        archive = ArticleArchiveStore(self.staged_dir)
+        articles = normalize_wechat_article_items({"articles": [{
+            "article_id": "old",
+            "title": "Existing article",
+            "content": "<p>The existing article is still readable.</p>",
+        }]})
+        archived = self.staged_dir / archive.ingest_articles(articles).processed[0]["filename"]
+        archived_bytes = archived.read_bytes()
+        first = b"---\ntitle: Guide\n---\n\nRead the library guide.\n"
+        second = b"---\ntitle: Hours\n---\n\nOpen on weekdays.\n"
+        body, content_type = _multipart_body({}, [("files", "guide.md", first), ("files", "hours.md", second)])
+        with patch("support_backend.articles.MAX_STAGED_ARCHIVE_FILES", 2):
+            response = self.client.https_request(
+                "POST", "/dashboard/admin/rag/upload", body=body,
+                headers={**self.admin_auth, "origin": _PUBLIC_ORIGIN, "content-type": content_type},
+            )
+        self.assertEqual(response.status_code, 303)
+        location = response.headers["location"]
+        self.assertIn("result=upload-archive-full", location)
+        page = self.client.https_request(
+            "GET", "/dashboard/admin/rag", query=location.partition("?")[2], headers=self.admin_auth,
+        )
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("已导入 1 个 Markdown 文件，跳过 1 个文件。", page.text)
+        self.assertIn("暂存目录已达容量上限", page.text)
+        [target] = set(self.staged_dir.glob("*.md")) - {archived}
+        self.assertEqual(target.read_bytes(), first)
+
+        with patch("support_backend.articles.MAX_STAGED_ARCHIVE_BYTES", len(first) + len(archived_bytes)):
+            saved, validation = save_edited_staged_markdown_file(
+                self.staged_dir, target.name, first.decode() + "\nNew instructions for visitors.\n",
+            )
+        self.assertFalse(saved)
+        self.assertIn("暂存目录已达容量上限", validation.errors[0])
+        self.assertEqual(target.read_bytes(), first)
+        self.assertEqual(archived.read_bytes(), archived_bytes)
+
+    def test_staged_upload_rolls_back_replacement_and_new_file_when_manifest_save_fails(self):
+        original = b"---\ntitle: Guide\n---\n\nRead the library guide.\n"
+        upload = ("guide.md", original)
+        outcome = save_uploaded_markdown_files(self.staged_dir, [upload], clean_obsidian=False)
+        [filename] = outcome["files"]
+        edited = original.decode("utf-8") + "\nKeep the revised instructions.\n"
+        saved, validation = save_edited_staged_markdown_file(self.staged_dir, filename, edited)
+        self.assertTrue(saved, validation)
+        before = {path.name: path.read_bytes() for path in self.staged_dir.iterdir()}
+        another = ("hours.md", b"---\ntitle: Hours\n---\n\nOpen on weekdays.\n")
+
+        with patch.object(ArticleArchiveStore, "_save_manifest_unlocked", side_effect=OSError("manifest write failed")):
+            with self.assertRaisesRegex(OSError, "manifest write failed"):
+                save_uploaded_markdown_files(self.staged_dir, [upload, another], clean_obsidian=False)
+
+        self.assertEqual({path.name: path.read_bytes() for path in self.staged_dir.iterdir()}, before)
 
     def test_upload_markdown_with_obsidian_cleaning_and_delete_staged_file(self):
         sample_md = (
@@ -634,7 +733,7 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual(outcome["saved"], 1)
         filename = outcome["files"][0]
 
-        # 1) Staged list shows edit button inside raw Markdown dialog
+        # 1) Staged list links to the selected Markdown editor.
         list_page = self.client.https_request(
             "GET", "/dashboard/admin/rag", query="tab=staged", headers=self.admin_auth
         )
@@ -1353,7 +1452,7 @@ class DashboardRagTests(unittest.TestCase):
                 }
             ],
         }
-        summary = store.ingest_payload(batch)
+        summary = store.ingest_articles(normalize_wechat_article_items(batch))
         fname = summary.processed[0]["filename"]
 
         # Before editing: marked empty_content=True, not promotable.
@@ -1394,13 +1493,13 @@ class DashboardRagTests(unittest.TestCase):
         self.assertIn('action="/dashboard/admin/rag/staged/promote"', page.text)
 
         # Subsequent WeChat re-sync must NOT overwrite the librarian's edits.
-        resync = store.ingest_payload(batch)
+        resync = store.ingest_articles(normalize_wechat_article_items(batch))
         self.assertEqual((resync.created, resync.updated, resync.skipped), (0, 0, 1))
         self.assertIn("本周五下午 3 点在图书馆报告厅举行", (self.staged_dir / fname).read_text(encoding="utf-8"))
 
         # Deleting via dashboard writes a deleted tombstone so re-sync does not resurrect it.
         self.assertTrue(delete_staged_markdown_file(self.staged_dir, fname))
-        resync_after_del = store.ingest_payload(batch)
+        resync_after_del = store.ingest_articles(normalize_wechat_article_items(batch))
         self.assertEqual((resync_after_del.created, resync_after_del.updated, resync_after_del.skipped), (0, 0, 1))
         self.assertEqual(list(self.staged_dir.glob("*.md")), [])
 
@@ -1410,7 +1509,7 @@ class DashboardRagTests(unittest.TestCase):
         archive = ArticleArchiveStore(self.staged_dir)
         article = {"article_id": "guide", "title": "借阅须知", "content": "<p>上游原正文</p>"}
         batch = {"articles": [article]}
-        filename = archive.ingest_payload(batch).processed[0]["filename"]
+        filename = archive.ingest_articles(normalize_wechat_article_items(batch)).processed[0]["filename"]
         target = self.staged_dir / filename
         before = {file.name: file.read_bytes() for file in self.staged_dir.iterdir()}
         path = "/dashboard/admin/rag/staged/edit"
@@ -1452,7 +1551,7 @@ class DashboardRagTests(unittest.TestCase):
         self.assertEqual(_editor_revision(failed.text), revision)
 
         article["content"] = "<p>上游更新正文</p>"
-        self.assertEqual(archive.ingest_payload(batch).updated, 1)
+        self.assertEqual(archive.ingest_articles(normalize_wechat_article_items(batch)).updated, 1)
         updated = target.read_text(encoding="utf-8")
         self.assertIn("上游更新正文", updated)
 
@@ -1463,7 +1562,8 @@ class DashboardRagTests(unittest.TestCase):
         self.assertIn("馆员编辑正文".encode("utf-8"), after_save)
 
         article["content"] = "<p>上游再次更新正文</p>"
-        self.assertEqual(archive.ingest_payload(batch).processed[0]["status"], "skipped_edited")
+        resync = archive.ingest_articles(normalize_wechat_article_items(batch))
+        self.assertEqual(resync.processed[0]["status"], "skipped_edited")
         self.assertEqual(target.read_bytes(), after_save)
 
     def test_staged_removal_restores_the_batch_when_manifest_replace_fails(self):
@@ -1479,7 +1579,8 @@ class DashboardRagTests(unittest.TestCase):
             with self.subTest(state=state):
                 root = self.staged_dir / state
                 archive = ArticleArchiveStore(root)
-                names = [row["filename"] for row in archive.ingest_payload(batch).processed]
+                records = normalize_wechat_article_items(batch)
+                names = [row["filename"] for row in archive.ingest_articles(records).processed]
                 before = {path.name: path.read_bytes() for path in root.iterdir()}
 
                 def fail_manifest_replace(source, target):
@@ -1492,10 +1593,10 @@ class DashboardRagTests(unittest.TestCase):
                         remove(root, names)
 
                 self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
-                self.assertEqual(archive.ingest_payload(batch).unchanged, 2)
+                self.assertEqual(archive.ingest_articles(records).unchanged, 2)
 
                 self.assertEqual(remove(root, [*names, names[0], "missing.md"]), 2)
-                resync = archive.ingest_payload(batch)
+                resync = archive.ingest_articles(records)
                 self.assertEqual([row["status"] for row in resync.processed], [f"skipped_{state}"] * 2)
                 self.assertEqual({path.name for path in root.iterdir()}, {"manifest.json", "sync-runs.jsonl"})
 
@@ -1505,7 +1606,8 @@ class DashboardRagTests(unittest.TestCase):
             {"article_id": "remove", "title": "入馆须知", "content": "<p>可删除正文</p>"},
             {"article_id": "keep", "title": "借阅通知", "content": "<p>应保留正文</p>"},
         ]}
-        removed, kept = (self.staged_dir / row["filename"] for row in archive.ingest_payload(batch).processed)
+        records = normalize_wechat_article_items(batch)
+        removed, kept = (self.staged_dir / row["filename"] for row in archive.ingest_articles(records).processed)
         kept_contents = kept.read_bytes()
         real_rename = os.rename
 
@@ -1517,7 +1619,7 @@ class DashboardRagTests(unittest.TestCase):
         with patch("support_backend.dashboard_rag.os.rename", side_effect=fail_one_rename):
             self.assertEqual(delete_staged_markdown_files(self.staged_dir, [removed.name, kept.name]), 1)
 
-        resync = archive.ingest_payload(batch)
+        resync = archive.ingest_articles(records)
         self.assertEqual([row["status"] for row in resync.processed], ["skipped_deleted", "unchanged"])
         self.assertFalse(removed.exists())
         self.assertEqual(kept.read_bytes(), kept_contents)
@@ -1557,7 +1659,9 @@ class DashboardRagTests(unittest.TestCase):
         self.assertNotIn(".rag-doc-meta", RAG_DOCS_EXTRA_CSS)
         self.assertNotIn(".rag-applicability", RAG_DOCS_EXTRA_CSS)
 
-    def test_raw_markdown_dialog_includes_full_text_with_and_without_chunks(self):
+    def test_raw_markdown_is_complete_in_corpus_dialogs_and_selected_staged_detail(self):
+        from urllib.parse import urlencode
+
         long_tier2_body = (
             "## 第一节 借阅指南\n\n"
             + ("桑浦山与东海岸馆区借阅规定详情说明。" * 45)
@@ -1591,9 +1695,18 @@ class DashboardRagTests(unittest.TestCase):
         html_text = page.text
 
         raw_panes = [part.split("</pre>", 1)[0] for part in html_text.split('<pre class="rag-md-pre">')[1:]]
-        for body in (long_tier2_body, long_bg_body, "STAGED_TAIL_MARKER_5432"):
+        for body in (long_tier2_body, long_bg_body):
             self.assertTrue(any(body.rstrip() in pane for pane in raw_panes))
+        self.assertNotIn("STAGED_TAIL_MARKER_5432", html_text)
         self.assertNotIn("仅预览前段，已省略", html_text)
+
+        selected = self.client.https_request(
+            "GET", "/dashboard/admin/rag/staged/edit",
+            query=urlencode({"filename": outcome["files"][0]}), headers=self.admin_auth,
+        )
+        self.assertEqual(selected.status_code, 200)
+        self.assertIn("## 报名方式\n\nSTAGED_TAIL_MARKER_5432", selected.text)
+        self.assertNotIn("仅预览前段，已省略", selected.text)
 
         searched = self.client.https_request(
             "GET",

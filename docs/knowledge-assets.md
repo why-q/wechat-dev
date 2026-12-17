@@ -15,7 +15,7 @@
 | LLM 提示词 `*.md` | `data/seed-assets/prompts/` | `SUPPORT_PROMPTS_DIR`（`/var/lib/private/wechat-relay/prompts`） | 8 个系统必需 LLM 提示词（Tier 1b 决策结构与 Chat 包装、Tier 2 RAG 合成、澄清提问、模板生成/自审/终审、评测语义裁判）+ 自定义提示词；强制校验必需占位符与结构键 |
 | 策略规则 `*.md` | `data/seed-assets/policies/` | `SUPPORT_POLICIES_DIR`（`/var/lib/private/wechat-relay/policies`） | 4 类系统策略（自学习准入护栏、脱敏与公有联络保留、文章清洗 Chrome/编审词、站点品牌与长文出处格式）+ 自定义策略；ReDoS 校验与站点品牌热生效 |
 | 评测题库 `cases.jsonl` | `data/seed-assets/eval/cases.jsonl` | `SUPPORT_EVAL_DIR`（`/var/lib/private/wechat-relay/eval/cases.jsonl`） | 统一 JSONL 评测题库（迁移继承历史 `custom_cases.jsonl` 并支持一次性 `--legacy-dynamic-cases` 合并）；网页 `/dashboard/eval?tab=cases` 支持全量新增/编辑/删除/导出（`.jsonl`），CLI 与高危过滤规则门控共用同一运行期文件 |
-| 暂存区 | 无 | `SUPPORT_ARTICLES_DIR`（`/var/lib/private/wechat-relay/articles`） | 待清洗/审核的上传或同步文章 |
+| 暂存区 | 无 | `SUPPORT_ARTICLES_DIR`（`/var/lib/private/wechat-relay/articles`） | 待清洗或审核的文章 |
 
 自定义模板、提示词和策略可保存、编辑和备份，供馆员参考。自动回复、模型调用和策略处理只读取对应的系统条目。要调整线上行为，请编辑对应的系统条目。
 
@@ -46,15 +46,8 @@ rag-poc/.venv/bin/python -m support_backend clean-obsidian examples --out data/c
 
 默认输出文件名包含内容摘要。同一链接、标题和日期下的不同版本会分别保存。指定 `--keep-name` 时沿用原文件名，重跑会覆盖同名输出。
 
-## 4. 微信云托管文章同步链路（备用）
+## 4. 自建服务文章归档
 
-保留「云托管 `POST /sync/articles` → 自建后端 `POST /relay/articles/ingest`」链路备用（[articles.py](../support_backend/articles.py)）：
+在管理后台「知识与规则」的「暂存文档」上传 Markdown 剪藏。待清洗或审核的文章保存在 `SUPPORT_ARTICLES_DIR`，已有文章和清单可继续使用。持管理 Bearer Token 调用 `GET /relay/articles` 可查询归档列表。
 
-- 每个云托管进程同时只执行一次同步，试运行也计入。收到 `409` 时请等当前任务结束再试。客户端断开后，正在运行的同步仍会继续。
-- 微信返回的分页数据缺少文章列表或列表格式错误时，同步会报错。已经归档的批次仍然保留，可重新发起同步。
-- 试运行和正式同步都按文章条数和完整请求的 8 MiB 上限拆包。归档失败时，可从响应的 `next_offset` 续跑。单条超限时，响应会给出位置和所需字节数，需先处理该条内容。
-- **云托管侧**：需显式配置独立 `WECHAT_ARTICLE_SYNC_TOKEN` 后启用（不复用 `WECHAT_FORWARD_TOKEN`），分页拉取 `freepublish/batchget` 或 `material`。
-- **向后端归档**时，若已拆分令牌，在云托管配置 `WECHAT_ARTICLE_INGEST_TOKEN`，值与后端 `RELAY_ADMIN_TOKEN` 一致。缺省时会沿用 `WECHAT_FORWARD_TOKEN`，仅有回调写入权限的令牌不能归档文章。
-- **自建后端侧**：`POST /relay/articles/ingest`（单包上限 `8 MiB`，需管理 Bearer Token）剥离媒体与噪音转为纯文本 GFM Markdown，注入 YAML frontmatter 后按 `content_sha256` 幂等落盘至 `SUPPORT_ARTICLES_DIR`；`GET /relay/articles` 可查归档列表。
-
-文章同步日志 `sync-runs.jsonl` 和语料操作日志 `promotion-log.jsonl` 各按 8 MiB 轮转，保留当前文件和上一份。需要长期保存操作记录时，请定期另行归档。轮转不影响文章正文、清单或读者历史。
+文章归档日志 `sync-runs.jsonl` 和语料操作日志 `promotion-log.jsonl` 各按 8 MiB 轮转，保留当前文件和上一份。需要长期保存操作记录时，请定期另行归档。轮转不影响文章正文、清单或读者历史。

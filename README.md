@@ -33,7 +33,7 @@ flowchart LR
 
 | 路径 | 职责 |
 |---|---|
-| [app.py](app.py) | 微信云托管转发入口（含 3 次明确拒收后的静态维护提示与备用 `/sync/articles`） |
+| [app.py](app.py) | 微信云托管转发入口（含 3 次明确拒收后的静态维护提示） |
 | [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 主服务：Token 鉴权、`x-wx-*` 校验、原始回调日志（`relay-events.jsonl`，`0600`，默认保留 30 天）与 `/relay/*` 接口 |
 | [support_backend/](support_backend/) | 核心业务模块：存储（`schema.py`/`db.py`）、过滤与调度（`filters.py`/`pipeline.py`）、问答与检索（`presets.py`/`decision_client.py`/`knowledge.py`/`responder.py`）、自学习与多模态（`learned_rules.py`/`media.py`）、动态 Markdown 资产迁移与热加载（`assets_migration.py`/`templates.py`/`filter_rules.py`/`prompts.py`/`policies.py`/`articles.py`/`obsidian_cleaner.py`/`rag_pipeline.py`）、模型路由（`model_config.py`/`llm_client.py`）、评测（`eval_*.py`）、监控日志与通知（`monitor.py`/`runtime_logs.py`/`notifications.py`）与后台页面（`dashboard*.py`） |
 | [rag-poc/](rag-poc/) | 只读初始种子语料（`corpus/`：`0.*` 5 份、`1.*` 3 份、`9.*` 3 份）、`uv.lock` 虚拟环境与离线 PoC CLI |
@@ -55,11 +55,11 @@ WECHAT_FORWARD_TOKEN=<与服务器 RELAY_INGEST_TOKEN 一致>
 WECHAT_CLOUD_PUSH_ENABLED=true
 ```
 
-未配置公众号凭据时，云托管推送模式的维护回复和文章拉取默认使用[微信开放接口服务](https://developers.weixin.qq.com/miniprogram/dev/wxcloudservice/wxcloudrun/src/guide/weixin/open.html)。请先在云托管控制台启用该服务、配置所需接口权限并重新构建服务版本。该模式按微信要求使用 HTTP 访问容器内代理，可通过响应头 `x-openapi-seqid` 核实链路。不要在普通公网主机启用此模式。带公众号凭据的直连调用使用 HTTPS。
+未配置公众号凭据时，云托管推送模式的维护回复默认使用[微信开放接口服务](https://developers.weixin.qq.com/miniprogram/dev/wxcloudservice/wxcloudrun/src/guide/weixin/open.html)。请先在云托管控制台启用该服务、配置所需接口权限并重新构建服务版本。该模式按微信要求使用 HTTP 访问容器内代理，可通过响应头 `x-openapi-seqid` 核实链路。不要在普通公网主机启用此模式。带公众号凭据的直连调用使用 HTTPS。
 
 ### 2. 自建服务器（`/etc/wechat-relay.env`，权限 `0600`）
 
-新部署分别生成 `RELAY_INGEST_TOKEN` 和 `RELAY_ADMIN_TOKEN`。前者只接收回调，后者能读取读者消息和执行管理操作。旧部署迁移时，先在中继设置独立管理令牌并更新管理客户端，再切换回调令牌，最后移除共享的 `RELAY_AUTH_TOKEN`。若启用文章归档，另按[知识资产说明](docs/knowledge-assets.md)配置归档令牌。
+新部署分别生成 `RELAY_INGEST_TOKEN` 和 `RELAY_ADMIN_TOKEN`。前者只接收回调，后者能读取读者消息和执行管理操作。旧部署迁移时，先在中继设置独立管理令牌并更新管理客户端，再切换回调令牌，最后移除共享的 `RELAY_AUTH_TOKEN`。
 
 [wechat-relay.service](wechat-relay.service) 使用 `DynamicUser=yes` 和只读挂载；运行数据、SQLite 库及可写 Markdown 资产目录放在 `/var/lib/private/wechat-relay/`。完整模板见 [deploy/wechat-relay.env.example](deploy/wechat-relay.env.example)。服务配置文件使用固定的 `BindReadOnlyPaths` 路径，部署到其他项目副本前需按服务器目录核对。实际 `/etc/wechat-relay.env` 与云托管控制台配置不在仓库中，本节描述仓库配置，不证明线上当前状态：
 
@@ -87,7 +87,7 @@ WECHAT_CLOUD_PUSH_ENABLED=true
   - `GET /relay/support/{overview,events,batches,feedbacks,cases,replies,triage-runs,allowlist,presets}`
     - 工单按更新时间和编号倒序返回。读取下一页时保持 `status` 不变，把上页的 `next_cursor` 传给 `cursor`。`next_cursor` 为 `null` 时已到末页。翻页期间更新的工单可能移到前页。
   - `POST /relay/support/{cases,cases/{id}/close,allowlist/remove,allowlist/clear,flush-due,purge-expired}`
-  - `POST /relay/articles/ingest`、`GET /relay/articles`
+  - `GET /relay/articles`（需管理令牌，查看已归档文章）
 
 ## 日常运维与测试
 
@@ -123,7 +123,7 @@ rag-poc/.venv/bin/python -m support_backend eval --layer deterministic --split a
 - [馆员工作台使用指南](docs/librarian-guide.md)：面向一线馆员的日常接单、多图回复、模板投稿、公告与问题反馈指南
 - [系统架构与消息处理链路](docs/architecture.md)：转发、Filter、调度合批、工单续接、Tier 1/2 RAG、自学习词库、多模态边界与 SQLite 表结构
 - [管理后台、权限体系与前端规范](docs/dashboard.md)：RBAC、图文直复、模板双审、公告板、历史维护、馆员反馈、分级通知与阅览室视觉规范
-- [知识与规则资产库、文章清洗与索引热重载](docs/knowledge-assets.md)：6 类可写运行时 Markdown 资产、9 页签资产库、Obsidian 清洗与备用同步链路
+- [知识与规则资产库、文章清洗与索引热重载](docs/knowledge-assets.md)：6 类可写运行时 Markdown 资产、9 页签资产库、Obsidian 清洗与文章归档
 - [模型配置、协议路由与并发控制](docs/model-config.md)：`models.json`、`openai_chat`/`openai_responses`/`systemone` 路由与限流退避
 - [全链路分层评测与样本回流](docs/evaluation.md)：三层评测引擎、仓库 68 题只读基线及数量可变的运行期题库、`/dashboard/eval` 与只读脱敏导出
 - [服务监控与结构化运行日志](docs/observability.md)：8 项内置依赖监控与四级脱敏日志检索/导出

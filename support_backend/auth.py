@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import re
@@ -82,6 +82,14 @@ class DashboardPrincipal:
         if self.is_admin:
             return True
         return perm in self.permissions
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedDashboardCredentials:
+    """A verified principal and the DB credential snapshot needed to issue a session."""
+
+    principal: DashboardPrincipal
+    password_hash: str | None = field(default=None, repr=False)
 
 
 def valid_password(password: str, *, min_length: int = _MIN_PASSWORD_LENGTH) -> bool:

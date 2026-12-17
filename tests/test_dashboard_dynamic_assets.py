@@ -18,6 +18,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ import httpx
 from fastapi import FastAPI
 
 from relay_receiver import RelayEventStore
+from support_backend import dashboard as dashboard_module
 from support_backend.assets_migration import EVAL_CASES_FILENAME, is_category_seeded, migrate_runtime_assets
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
@@ -1751,7 +1753,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertEqual(greeting.read_bytes(), asset_before_restore)
 
     def test_history_restore_rejects_symlinked_asset_directory(self) -> None:
-        from support_backend.asset_restore import snapshot_backup_asset_targets
+        from support_backend.asset_restore import stage_asset_restore
 
         target = self.root / "asset-target"
         target.mkdir()
@@ -1763,8 +1765,9 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         linked.symlink_to(target, target_is_directory=True)
 
         with self.assertRaisesRegex(OSError, "unsafe_asset_path"):
-            snapshot_backup_asset_targets(
-                ("corpus",), {"corpus": linked}, self.root / "runtime",
+            stage_asset_restore(
+                self.store.db_path, self.store.maintenance_epoch + 1, {"corpus": {}}, None,
+                {"corpus": linked}, max_bytes=1024, max_files=10,
             )
 
         self.assertEqual(keep.read_text(encoding="utf-8"), "keep")
@@ -1834,6 +1837,103 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertFalse(corpus.exists())
         self.assertFalse(preset.exists())
         self.assertEqual(len(self.rebuild_calls), 1)
+
+    def test_corpus_edits_wait_for_restore_snapshot_and_publish_or_rollback(self) -> None:
+        archived = "9. Archived.md"
+        markdown = "# Handbook\n\nA guide to library services.\n"
+        database = self.root / "restore-corpus.sqlite"
+        self.store.export_sqlite_backup(database)
+        archive = _make_zip_bytes({
+            "support.sqlite": database.read_bytes(), f"assets/corpus/{archived}": markdown.encode(),
+        })
+        body, content_type = _multipart_body(
+            {"confirm": "yes", "restore_assets": "yes"}, [("backup_file", "backup.zip", archive)],
+        )
+        flock = fcntl.flock
+        stage = dashboard_module.stage_asset_restore
+        publish = dashboard_module._write_validated_backup_assets
+        undo = dashboard_module._restore_backup_asset_targets
+
+        for final_phase in ("publish", "rollback"):
+            with self.subTest(final_phase=final_phase):
+                corpus = self.runtime_root / f"initially-missing-{final_phase}"
+                self.responder.dynamic_corpus_dir = self.manager.dynamic_corpus_dir = corpus
+                phases = ("snapshot", final_phase)
+                paused = {phase: threading.Event() for phase in phases}
+                resume = {phase: threading.Event() for phase in phases}
+                attempted = {phase: threading.Event() for phase in phases}
+                blocked = {phase: threading.Event() for phase in phases}
+                editor = threading.local()
+
+                def pause(phase: str) -> None:
+                    paused[phase].set()
+                    self.assertTrue(resume[phase].wait(5), f"restore did not resume at {phase}")
+
+                def pause_before_snapshot(*args, **kwargs):
+                    pause("snapshot")
+                    return stage(*args, **kwargs)
+
+                def publish_backup(*args, **kwargs):
+                    if final_phase == "publish":
+                        pause("publish")
+                    result = publish(*args, **kwargs)
+                    if final_phase == "rollback":
+                        raise OSError("asset publish interrupted")
+                    return result
+
+                def rollback_backup(*args, **kwargs):
+                    pause("rollback")
+                    return undo(*args, **kwargs)
+
+                def observe_editor_lock(fd, operation):
+                    phase = getattr(editor, "phase", None)
+                    if phase is None or operation != fcntl.LOCK_EX:
+                        return flock(fd, operation)
+                    editor.phase = None
+                    try:
+                        flock(fd, operation | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        blocked[phase].set()
+                        attempted[phase].set()
+                        return flock(fd, operation)
+                    attempted[phase].set()
+
+                def edit_corpus(phase: str):
+                    editor.phase = phase
+                    return self.manager.write_corpus_document(f"9. Edit {phase}.md", markdown, actor="test")
+
+                with (
+                    patch.object(fcntl, "flock", observe_editor_lock),
+                    patch.object(dashboard_module, "stage_asset_restore", side_effect=pause_before_snapshot),
+                    patch.object(dashboard_module, "_write_validated_backup_assets", side_effect=publish_backup),
+                    patch.object(dashboard_module, "_restore_backup_asset_targets", side_effect=rollback_backup),
+                    ThreadPoolExecutor(max_workers=3) as workers,
+                ):
+                    restored = workers.submit(
+                        self.client.https_request, "POST", "/dashboard/admin/history/restore", body=body,
+                        headers={**self.admin_post_headers, "content-type": content_type},
+                    )
+                    editors = []
+                    try:
+                        for phase in phases:
+                            self.assertTrue(paused[phase].wait(5), f"restore did not reach {phase}")
+                            editors.append(workers.submit(edit_corpus, phase))
+                            self.assertTrue(attempted[phase].wait(5), f"editor did not reach the lock at {phase}")
+                            self.assertTrue(blocked[phase].is_set(), f"editor acquired the lock during {phase}")
+                            if phase == "snapshot":
+                                self.assertFalse(corpus.exists())
+                            resume[phase].set()
+                    finally:
+                        for signal in resume.values():
+                            signal.set()
+                    response = restored.result(timeout=5)
+                    for edit in editors:
+                        path, _ = edit.result(timeout=5)
+                        self.assertEqual(path.read_text(), markdown)
+                outcome = "history-restored" if final_phase == "publish" else "history-restore-failed"
+                self.assertIn(f"result={outcome}", response.headers["location"])
+                self.assertEqual((corpus / archived).exists(), final_phase == "publish")
+                self.manager.wait_for_idle(timeout=5.0)
 
     def test_truncated_legacy_assets_do_not_replace_live_files(self) -> None:
         database = self.root / "backup.sqlite"

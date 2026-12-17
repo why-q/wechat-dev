@@ -22,6 +22,7 @@ from support_backend import __main__ as sb_main
 from support_backend.articles import (
     ArticleArchiveStore,
     clean_wechat_html_to_markdown,
+    normalize_wechat_article_items,
 )
 from support_backend.assets_migration import (
     ASSET_CATEGORIES,
@@ -752,19 +753,18 @@ class PoliciesRuntimeWiringTests(unittest.IsolatedAsyncioTestCase):
 
             archive_dir = root / "articles"
             store = ArticleArchiveStore(archive_dir, policy_catalog_getter=lambda: policy_cat)
-            ingest_res = store.ingest_payload(
-                {
-                    "articles": [
-                        {
-                            "article_id": "art1",
-                            "title": "活动通知",
-                            "content": raw_html,
-                            "url": "https://mp.weixin.qq.com/s/art1",
-                            "update_timestamp": 1700000000,
-                        }
-                    ]
-                }
-            )
+            records = normalize_wechat_article_items({
+                "articles": [
+                    {
+                        "article_id": "art1",
+                        "title": "活动通知",
+                        "content": raw_html,
+                        "url": "https://mp.weixin.qq.com/s/art1",
+                        "update_timestamp": 1700000000,
+                    }
+                ]
+            })
+            ingest_res = store.ingest_articles(records)
             self.assertEqual(ingest_res.created, 1)
             stored_md = next(archive_dir.glob("*.md")).read_text(encoding="utf-8")
             self.assertNotIn("CUSTOM_CHROME_LINE", stored_md)

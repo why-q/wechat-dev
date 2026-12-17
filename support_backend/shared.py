@@ -252,6 +252,20 @@ def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
         return None
 
 
+def _is_loopback_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        addr = addr.ipv4_mapped or addr
+    return addr.is_loopback
+
+
+def _check_cleartext_model_host(host: str, *, field_name: str = "base_url") -> None:
+    host = host.lower().rstrip(".")
+    if host != "localhost":
+        addr = _parse_ip_literal(host)
+        if addr is None or not _is_loopback_ip(addr):
+            raise SSRFBlockedError(f"{field_name} must use HTTPS for non-loopback model endpoints")
+
+
 def _extract_embedded_ipv4s(addr: ipaddress.IPv6Address) -> tuple[ipaddress.IPv4Address, ...]:
     """Extract IPv4 addresses embedded inside IPv6 transition encodings (NAT64, 6to4, Teredo, SIIT, mapped, compatible)."""
     embedded: list[ipaddress.IPv4Address] = []
@@ -349,7 +363,7 @@ def validate_http_base_url(
     allow_private: bool | None = None,
     strip_trailing_slash: bool = True,
 ) -> str:
-    """Validate an http(s) base URL, blocking credentials, query/fragment, control chars, metadata and SSRF hosts."""
+    """Validate a model base URL, requiring HTTPS outside loopback and applying SSRF rules."""
     if not isinstance(url, str):
         raise ValueError(f"{field_name} must be a string")
     raw = url.strip()
@@ -384,6 +398,11 @@ def validate_http_base_url(
         else bool(allow_private)
     )
     _check_host_ssrf(hostname, field_name=field_name, allow_private=effective_allow_private)
+    if parsed.scheme == "http":
+        try:
+            _check_cleartext_model_host(hostname, field_name=field_name)
+        except SSRFBlockedError as exc:
+            raise ValueError(str(exc)) from None
     return raw
 
 
@@ -420,6 +439,8 @@ def resolve_and_validate_ssrf_ips(
         try:
             addr = ipaddress.ip_address(raw_ip)
             _check_ip_ssrf(addr, field_name=field_name, allow_private=effective_allow_private)
+            if lower_host == "localhost" and not _is_loopback_ip(addr):
+                raise ValueError(f"{field_name} localhost must resolve only to loopback addresses")
         except ValueError as exc:
             raise SSRFBlockedError(str(exc)) from None
         ip_str = str(addr)
@@ -499,18 +520,23 @@ class _SSRFSafeHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _SSRFSafeHTTPHandler(HTTPHandler):
-    def __init__(self, *, allow_private: bool | None = None) -> None:
+    def __init__(self, *, allow_private: bool | None, http_loopback_only: bool) -> None:
         super().__init__()
         self._allow_private = allow_private
+        self._http_loopback_only = http_loopback_only
 
     def http_open(self, req):
         if req.has_proxy() or getattr(req, "_tunnel_host", None):
             raise SSRFBlockedError("proxied requests are not allowed")
         eff = getattr(req, "_ssrf_allow_private", self._allow_private)
-        return self.do_open(
-            lambda host, **kw: _SSRFSafeHTTPConnection(host, ssrf_allow_private=eff, **kw),
-            req,
-        )
+
+        def make_connection(host, **kwargs):
+            conn = _SSRFSafeHTTPConnection(host, ssrf_allow_private=eff, **kwargs)
+            if self._http_loopback_only:
+                _check_cleartext_model_host(conn.host)
+            return conn
+
+        return self.do_open(make_connection, req)
 
 
 class _SSRFSafeHTTPSHandler(HTTPSHandler):
@@ -533,6 +559,7 @@ def build_ssrf_safe_opener(
     *,
     no_redirect: bool = True,
     allow_private: bool | None = None,
+    http_loopback_only: bool = False,
 ) -> OpenerDirector:
     """Build a urllib opener that pins DNS-validated IPs, ignores proxies, and allows only http(s)."""
     opener = OpenerDirector()
@@ -541,7 +568,7 @@ def build_ssrf_safe_opener(
         HTTPDefaultErrorHandler(),
         HTTPErrorProcessor(),
         _NoRedirectHandler() if no_redirect else HTTPRedirectHandler(),
-        _SSRFSafeHTTPHandler(allow_private=allow_private),
+        _SSRFSafeHTTPHandler(allow_private=allow_private, http_loopback_only=http_loopback_only),
         _SSRFSafeHTTPSHandler(allow_private=allow_private),
     ):
         opener.add_handler(handler)
@@ -553,9 +580,16 @@ def build_ssrf_safe_httpx_client(
     timeout: float,
     allow_private: bool | None = None,
 ) -> Any:
-    """Build a non-redirecting httpx.Client whose TCP connections validate & pin resolved DNS IPs."""
+    """Build a non-redirecting model client that enforces HTTPS and pins DNS-validated IPs."""
     import httpcore
     import httpx
+
+    def check_transport(request: httpx.Request) -> None:
+        scheme = request.url.scheme
+        if scheme == "http":
+            _check_cleartext_model_host(request.url.host)
+        elif scheme != "https":
+            raise SSRFBlockedError("model endpoints must use HTTPS or loopback HTTP")
 
     class _SSRFSafeSyncBackend(httpcore.SyncBackend):
         def connect_tcp(
@@ -591,6 +625,7 @@ def build_ssrf_safe_httpx_client(
         timeout=timeout,
         transport=transport,
         trust_env=False,
+        event_hooks={"request": [check_transport]},
     )
 
 
@@ -651,13 +686,20 @@ def _write_jsonl_line(fd: int, size: int, line: memoryview) -> None:
         raise
 
 
-def _append_rotating_jsonl(directory_fd: int, name: str, record: dict[str, Any]) -> None:
+def _append_rotating_jsonl(
+    directory_fd: int,
+    name: str,
+    record: dict[str, Any],
+    *,
+    already_locked: bool = False,
+) -> None:
     line = memoryview((json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
     if len(line) > _OPERATION_LOG_LIMIT_BYTES:
         raise OSError(errno.EFBIG, "operation log record exceeds size limit", name)
 
     # The directory inode stays stable across rotations, so every writer locks the same inode.
-    fcntl.flock(directory_fd, fcntl.LOCK_EX)
+    if not already_locked:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
     try:
         with _open_operation_log(directory_fd, name) as fd:
             size = _complete_jsonl_size(fd)
@@ -687,7 +729,8 @@ def _append_rotating_jsonl(directory_fd: int, name: str, record: dict[str, Any])
                 except FileNotFoundError:
                     pass
     finally:
-        fcntl.flock(directory_fd, fcntl.LOCK_UN)
+        if not already_locked:
+            fcntl.flock(directory_fd, fcntl.LOCK_UN)
 
 
 def atomic_write_text(

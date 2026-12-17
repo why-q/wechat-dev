@@ -1,5 +1,6 @@
 import argparse
 import fcntl
+import ipaddress
 import logging
 import os
 import re
@@ -181,6 +182,25 @@ class ApiConfig:
     embedding_model: str | None = None
 
 
+def _check_model_transport(name: str, scheme: str, host: str) -> None:
+    if scheme == "https":
+        return
+    if scheme != "http":
+        raise PoCError(f"{name} 仅支持 HTTPS 或环回 HTTP。")
+    if host.rstrip(".") == "localhost":
+        return
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if isinstance(addr, ipaddress.IPv6Address):
+            addr = addr.ipv4_mapped or addr
+        if addr.is_loopback:
+            return
+    raise PoCError(f"{name} 必须使用 HTTPS。只有环回地址可以使用 HTTP。")
+
+
 def _validate_api_base(name: str, value: str) -> None:
     if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in value):
         raise PoCError(f"{name} 必须是有效的 http(s) OpenAI-compatible API base URL。")
@@ -192,7 +212,8 @@ def _validate_api_base(name: str, value: str) -> None:
         raise PoCError(
             f"{name} 必须是有效的 http(s) OpenAI-compatible API base URL。"
         ) from None
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
+    host = parts.hostname
+    if parts.scheme not in {"http", "https"} or not host:
         raise PoCError(f"{name} 必须是有效的 http(s) OpenAI-compatible API base URL。")
     if (
         parts.username
@@ -204,6 +225,7 @@ def _validate_api_base(name: str, value: str) -> None:
         raise PoCError(
             f"{name} 不可包含用户名、密码、query 或 fragment；凭据应放在对应 API_KEY 变量。"
         )
+    _check_model_transport(name, parts.scheme, host)
 
 
 def load_api_config(env: Mapping[str, str], *, require_llm: bool) -> ApiConfig:
@@ -408,6 +430,34 @@ def strip_model_links(answer: str) -> str:
     return _BARE_URL_RE.sub(_replace_bare_url, answer)
 
 
+def _model_http_client():
+    import httpcore2 as httpcore
+    import httpx2 as httpx
+    from openai import DefaultHttpxClient
+
+    class _LoopbackBackend(httpcore.SyncBackend):
+        def connect_tcp(self, host: str, port: int, **kwargs):
+            if host.rstrip(".") == "localhost":
+                # Pin the localhost exception even if system name resolution is overridden.
+                try:
+                    return super().connect_tcp("::1", port, **kwargs)
+                except (httpcore.ConnectError, httpcore.ConnectTimeout):
+                    host = "127.0.0.1"
+            return super().connect_tcp(host, port, **kwargs)
+
+    def check_request(request: httpx.Request) -> None:
+        _check_model_transport("模型端点", request.url.scheme, request.url.host)
+
+    transport = httpx.HTTPTransport(trust_env=False)
+    transport._pool._network_backend = _LoopbackBackend()
+    return DefaultHttpxClient(
+        follow_redirects=False,
+        trust_env=False,
+        transport=transport,
+        event_hooks={"request": [check_request]},
+    )
+
+
 def _embedding_model(
     config: ApiConfig,
     *,
@@ -425,6 +475,7 @@ def _embedding_model(
         model_name=config.embedding_model,
         api_base=config.embedding_api_base,
         api_key=config.embedding_api_key,
+        http_client=_model_http_client(),
         **kwargs,
     )
 
@@ -448,6 +499,7 @@ def _llm_model(
         api_key=config.llm_api_key,
         is_chat_model=True,
         is_function_calling_model=False,
+        http_client=_model_http_client(),
         **kwargs,
     )
 

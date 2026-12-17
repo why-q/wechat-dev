@@ -200,7 +200,7 @@ def sanitize_endpoint_url(url: str) -> str:
     return urlunsplit((scheme, netloc, parsed.path, "", ""))
 
 
-_NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True)
+_NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True, http_loopback_only=True)
 
 _CHAT_DEEP_PARAM_COMPAT_KEYWORDS: tuple[str, ...] = (
     "temperature",
@@ -1685,6 +1685,7 @@ class ServiceMonitor:
                 "model": model,
                 "input": [{"role": "user", "content": "ping"}],
                 "max_output_tokens": 16,
+                "store": False,
             }
             if is_responses
             else {

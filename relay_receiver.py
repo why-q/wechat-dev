@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hmac
 import http.client
 import inspect
@@ -81,6 +82,7 @@ from support_backend.media import (
     validate_image_bytes,
 )
 from support_backend.model_config import ModelRegistry
+from support_backend.monitor import MAX_BACKUP_RELAY_BYTES
 from support_backend.policies import PolicyCatalog
 from support_backend.prompts import PromptCatalog
 from support_backend.rag_pipeline import RagPromotionManager
@@ -204,7 +206,6 @@ _CLOUD_ECHO_TEXT = os.environ.get("RELAY_CLOUD_ECHO_TEXT", "").strip()
 MAX_BODY_BYTES = 512 * 1024
 # A 256 KiB callback can expand twice each in raw_body and parsed fields, plus headers.
 MAX_WECHAT_ENVELOPE_BYTES = 2 * 1024 * 1024
-MAX_ARTICLES_BODY_BYTES = 8 * 1024 * 1024
 MAX_UPSTREAM_RESPONSE_BYTES = 1 * 1024 * 1024
 MAX_TEST_REPLY_CHARS = 2000
 MAX_USER_ID_CHARS = 128
@@ -1151,26 +1152,74 @@ class RelayEventStore:
             raise OSError("invalid_relay_history_restore_manifest")
         return data
 
-    @staticmethod
-    def _read_restore_stage(path: Path) -> str:
-        if path.is_symlink():
-            raise OSError("invalid_relay_history_restore_stage")
+    def _stage_previous_log(self, previous: Path, max_bytes: int) -> bool:
         try:
-            info = path.lstat()
+            source_fd = os.open(self.log_path, os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(source_fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("invalid_relay_history_log")
+            if info.st_size > max_bytes:
+                raise ValueError("backup_too_large")
+            fd = os.open(previous, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as snapshot:
+                remaining = max_bytes
+                decoder = codecs.getincrementaldecoder("utf-8")()
+                try:
+                    while chunk := source.read(min(64 * 1024, remaining + 1)):
+                        remaining -= len(chunk)
+                        if remaining < 0:
+                            raise ValueError("backup_too_large")
+                        decoder.decode(chunk)
+                        snapshot.write(chunk)
+                    decoder.decode(b"", final=True)
+                except UnicodeDecodeError as exc:
+                    raise ValueError("invalid_relay_log_encoding") from exc
+                snapshot.flush()
+                os.fsync(snapshot.fileno())
+        return True
+
+    def _replace_log_from_stage(
+        self, index: sqlite3.Connection, stage: Path, *, discard_pending: bool,
+    ) -> int:
+        try:
+            source_fd = os.open(stage, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError as exc:
             raise OSError("missing_relay_history_restore_stage") from exc
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError("invalid_relay_history_restore_stage")
-        try:
-            return path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
+        except OSError as exc:
             raise OSError("invalid_relay_history_restore_stage") from exc
+        publish = self._history_restore_paths()[0].with_suffix(".publish")
+        with os.fdopen(source_fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise OSError("invalid_relay_history_restore_stage")
+            # Keep the durable stage intact until the manifest records completion.
+            publish.unlink(missing_ok=True)
+            fd = os.open(publish, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                count = 0
+                with os.fdopen(fd, "wb") as replacement:
+                    decoder = codecs.getincrementaldecoder("utf-8")()
+                    while chunk := source.read(64 * 1024):
+                        decoder.decode(chunk)
+                        replacement.write(chunk)
+                        count += chunk.count(b"\n")
+                    decoder.decode(b"", final=True)
+                    replacement.flush()
+                    os.fsync(replacement.fileno())
+                self._publish_log(index, lambda: publish.replace(self.log_path), discard_pending=discard_pending)
+            except UnicodeDecodeError as exc:
+                raise OSError("invalid_relay_history_restore_stage") from exc
+            finally:
+                publish.unlink(missing_ok=True)
+        return count
 
     def _cleanup_history_restore(self, index: sqlite3.Connection, paths: tuple[Path, Path, Path]) -> None:
         with index:
             index.execute("DELETE FROM restore_pending_ingest")
         manifest, target, previous = paths
-        for path in (target, previous, manifest):
+        for path in (target, previous, manifest.with_suffix(".publish"), manifest):
             if path.is_symlink():
                 raise OSError("invalid_relay_history_restore_stage")
             try:
@@ -1182,8 +1231,10 @@ class RelayEventStore:
             path.unlink()
         self._fsync_log_parent()
 
-    def stage_history_restore(self, epoch: int, raw_bytes: bytes | None) -> int:
-        """Stage rollback state before SQLite commits. None leaves the live JSONL in place."""
+    def stage_history_restore(
+        self, epoch: int, raw_bytes: bytes | None, *, max_bytes: int = MAX_BACKUP_RELAY_BYTES,
+    ) -> int:
+        """Stage bounded rollback state before SQLite commits. None leaves the live JSONL in place."""
         if type(epoch) is not int or epoch < 1:
             raise ValueError("invalid_history_restore_epoch")
         target_text, count = (
@@ -1195,13 +1246,23 @@ class RelayEventStore:
             if self._read_restore_manifest(manifest) is not None:
                 raise FileExistsError("history_restore_stage_exists")
             self._cleanup_history_restore(index, paths)
-            self._refresh_index(index)
-            old_bytes = self.snapshot_bytes() if target_text is not None else None
             try:
+                # Pending callbacks need their own rollback copy even when the restore keeps the live JSONL.
+                pending_bytes = index.execute(
+                    """
+                    SELECT COALESCE(SUM(length(CAST(seq AS BLOB)) + length(CAST(payload AS BLOB))
+                        + length(CAST(client_ip AS BLOB)) + length(CAST(relay_id AS BLOB)) + 16), 0)
+                    FROM pending_ingest WHERE maintenance_epoch = ?
+                    """,
+                    (epoch - 1,),
+                ).fetchone()[0]
+                if pending_bytes > max_bytes:
+                    raise ValueError("backup_too_large")
+                previous_exists = False
                 if target_text is not None:
+                    previous_exists = self._stage_previous_log(previous, max_bytes - pending_bytes)
                     _atomic_write_text(target, target_text, mode=0o600, dir_mode=0o700)
-                    if old_bytes is not None:
-                        _atomic_write_text(previous, old_bytes.decode("utf-8"), mode=0o600, dir_mode=0o700)
+                self._refresh_index(index)
                 # Publishing another log clears the live queue. Keep its committed callbacks for rollback.
                 with index:
                     index.execute(
@@ -1216,7 +1277,7 @@ class RelayEventStore:
                         (epoch - 1,),
                     )
                 self._write_restore_manifest(manifest, {
-                    "epoch": epoch, "state": "commit", "previous_exists": old_bytes is not None,
+                    "epoch": epoch, "state": "commit", "previous_exists": previous_exists,
                     "rollback_epoch": 0, "replace_log": target_text is not None,
                 })
                 self._fsync_log_parent()
@@ -1234,9 +1295,7 @@ class RelayEventStore:
                 raise RuntimeError("history_restore_stage_mismatch")
             if not data.get("replace_log", True):
                 return 0
-            text = self._read_restore_stage(paths[1])
-            self._replace_log(index, text, discard_pending=True)
-            return text.count("\n")
+            return self._replace_log_from_stage(index, paths[1], discard_pending=True)
 
     def mark_history_restore_rollback(self, epoch: int, rollback_epoch: int) -> None:
         paths = self._history_restore_paths()
@@ -1274,8 +1333,10 @@ class RelayEventStore:
                 if data["state"] == "rollback" and committed_epoch == data.get("rollback_epoch", epoch + 1):
                     legacy = "replace_log" not in data
                     if replace_log:
-                        text = self._read_restore_stage(paths[2]) if data["previous_exists"] else ""
-                        self._replace_log(index, text, discard_pending=not legacy)
+                        if data["previous_exists"]:
+                            self._replace_log_from_stage(index, paths[2], discard_pending=not legacy)
+                        else:
+                            self._replace_log(index, "", discard_pending=not legacy)
                     else:
                         self._refresh_index(index)
                     with index:
@@ -1298,7 +1359,7 @@ class RelayEventStore:
                                 (committed_epoch, epoch - 1),
                             )
                 elif committed_epoch == epoch and replace_log:
-                    self._replace_log(index, self._read_restore_stage(paths[1]), discard_pending=True)
+                    self._replace_log_from_stage(index, paths[1], discard_pending=True)
                 data["state"] = "done"
                 self._write_restore_manifest(paths[0], data)
                 self._fsync_log_parent()
@@ -2129,31 +2190,6 @@ def _verify_cloud_headers(payload: dict[str, Any]) -> None:
             raise HTTPException(403, "invalid cloud push source")
 
 
-def _verify_cloud_env_header(payload: dict[str, Any]) -> None:
-    if not _CLOUD_EXPECTED_ENV:
-        return
-    wx_headers = payload.get("wx_headers")
-    actual = wx_headers.get("x-wx-env", "") if isinstance(wx_headers, dict) else ""
-    if (
-        not isinstance(actual, str)
-        or not actual
-        or not hmac.compare_digest(actual.encode("utf-8"), _CLOUD_EXPECTED_ENV.encode("utf-8"))
-    ):
-        log_warning(
-            "relay",
-            "articles.cloud_env_rejected",
-            "公众号文章同步请求云托管环境头校验未通过",
-            flow_stage="微信云托管 → 校验拒绝",
-            detail={"reason": "header_mismatch", "header": "x-wx-env"},
-            also_stdlib=False,
-        )
-        _LOGGER.warning(
-            "Relay cloud article ingest rejected: reason=header_mismatch header=x-wx-env",
-            extra={"_runtime_log_recorded": True},
-        )
-        raise HTTPException(403, "invalid cloud env header")
-
-
 @app.post("/relay/wechat", response_class=JSONResponse)
 async def receive_forwarded_wechat(
     request: Request, background_tasks: BackgroundTasks
@@ -2620,64 +2656,6 @@ async def list_support_triage_runs(
     pipeline = _require_authed_pipeline(request)
     runs = await asyncio.to_thread(pipeline.store.list_triage_runs, limit=limit)
     return JSONResponse({"count": len(runs), "runs": runs}, headers=_HEADERS)
-
-
-@app.post("/relay/articles/ingest", response_class=JSONResponse)
-async def ingest_wechat_articles(request: Request) -> JSONResponse:
-    _verify_bearer_token(request, scope="admin")
-    payload = await _read_json_object(request, max_bytes=MAX_ARTICLES_BODY_BYTES)
-    if "wx_headers" in payload:
-        _verify_cloud_env_header(payload)
-    items = payload.get("items")
-    articles = payload.get("articles")
-    if not isinstance(items, list) and not isinstance(articles, list):
-        raise HTTPException(422, "either items or articles must be a JSON list")
-
-    store = _get_article_store(request.app)
-    pipeline = _get_support_pipeline(request.app)
-    support_store_ref = pipeline.store if pipeline is not None else None
-    try:
-        summary = await asyncio.to_thread(store.ingest_payload, payload)
-    except ArticleArchiveError as exc:
-        log_error(
-            "articles",
-            "articles.manifest_corrupt",
-            "公众号文章同步失败：manifest.json 损坏",
-            flow_stage="公众号同步 → 清单损坏",
-            detail=format_exception_detail(exc),
-            store=support_store_ref,
-            also_stdlib=False,
-        )
-        _LOGGER.warning(
-            "Relay articles ingest failed: reason=article_manifest_corrupt",
-            extra={"_runtime_log_recorded": True},
-        )
-        raise HTTPException(503, "article manifest corrupt", headers=_HEADERS) from None
-    log_info(
-        "articles",
-        "articles.ingested",
-        f"公众号文章同步完成：新增 {summary.created}、更新 {summary.updated}、总存 {summary.total_stored}",
-        flow_stage="公众号同步 → 暂存入库",
-        detail={
-            "created": summary.created,
-            "updated": summary.updated,
-            "unchanged": summary.unchanged,
-            "skipped": summary.skipped,
-            "total_stored": summary.total_stored,
-        },
-        store=support_store_ref,
-        also_stdlib=False,
-    )
-    _LOGGER.info(
-        "Relay articles ingest finished: created=%d updated=%d unchanged=%d skipped=%d total_stored=%d",
-        summary.created,
-        summary.updated,
-        summary.unchanged,
-        summary.skipped,
-        summary.total_stored,
-        extra={"_runtime_log_recorded": True},
-    )
-    return JSONResponse(summary.to_dict(), headers=_HEADERS)
 
 
 @app.get("/relay/articles", response_class=JSONResponse)

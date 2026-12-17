@@ -76,16 +76,43 @@ class TestModelConfig(unittest.TestCase):
         self.assertEqual([m.id for m in cfg.resolve_slot(SLOT_TIER2_RAG_CHAT)], ["env_chat_primary"])
         self.assertEqual([m.id for m in cfg.resolve_slot(SLOT_RAG_EMBEDDING)], ["env_embedding_primary"])
 
+    def test_registry_rejects_non_loopback_http_on_save_reload_and_env_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "models.json"
+            reg = ModelRegistry(cfg_path, env={}, allow_private=True)
+            valid_url = "https://api.example.com/v1"
+            reg.upsert_provider(
+                provider_id="p1", name="Provider 1", protocol="openai_chat",
+                base_url=valid_url, api_key="sk-test-key",
+            )
+            raw = reg.get_config().to_dict()
+            raw["providers"][0]["base_url"] = "http://api.example.com/v1"
+            insecure = ModelsConfig(providers=(ProviderConfig(**raw["providers"][0]),))
+            with self.assertRaisesRegex(ValueError, "must use HTTPS"):
+                reg.save_config(insecure)
+            self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8"))["providers"][0]["base_url"], valid_url)
+
+            cfg_path.write_text(json.dumps(raw), encoding="utf-8")
+            self.assertEqual(reg.get_config().provider_map()["p1"].base_url, valid_url)
+
+        env_config = bootstrap_config_from_env({
+            "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true",
+            "RAG_LLM_API_BASE": "http://192.168.1.10/v1",
+            "RAG_LLM_API_KEY": "sk-test-key",
+            "RAG_LLM_MODEL": "test-model",
+        })
+        self.assertEqual(env_config.resolve_slot(SLOT_TIER2_RAG_CHAT), [])
+
     def test_registry_atomic_0600_save_key_preservation_and_masking(self) -> None:
         self.assertEqual(mask_api_key("sk-1234567890abcd"), "sk-1••••abcd")
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "models.json"
-            reg = ModelRegistry(cfg_path, env={})
+            reg = ModelRegistry(cfg_path, env={}, allow_private=True)
             reg.upsert_provider(
                 provider_id="p1",
                 name="Provider 1",
                 protocol="openai_chat",
-                base_url="https://api.example.com/v1",
+                base_url="https://127.0.0.1:8443/v1",
                 api_key="sk-secret-value-9999",
                 default_timeout_seconds=15.0,
             )
@@ -97,14 +124,14 @@ class TestModelConfig(unittest.TestCase):
                 provider_id="p1",
                 name="Provider 1 Renamed",
                 protocol="openai_chat",
-                base_url="https://api.example.com/v2",
+                base_url="https://127.0.0.1:8443/v2",
                 api_key="",
                 default_timeout_seconds=18.0,
             )
             loaded = reg.get_config()
             p1 = loaded.provider_map()["p1"]
             self.assertEqual(p1.name, "Provider 1 Renamed")
-            self.assertEqual(p1.base_url, "https://api.example.com/v2")
+            self.assertEqual(p1.base_url, "https://127.0.0.1:8443/v2")
             self.assertEqual(p1.api_key, "sk-secret-value-9999")
             masked_dict = loaded.to_dict(mask_secrets=True)
             self.assertNotIn("api_key", masked_dict["providers"][0])
@@ -112,9 +139,9 @@ class TestModelConfig(unittest.TestCase):
 
             # Changing base_url origin (host, scheme, or port) with blank api_key MUST be rejected!
             for changed_url in (
-                "https://api2.example.com/v1",
-                "http://api.example.com/v2",
-                "https://api.example.com:8443/v2",
+                "https://api2.example.com:8443/v1",
+                "http://127.0.0.1:8443/v2",
+                "https://127.0.0.1:8444/v2",
             ):
                 with self.assertRaisesRegex(ValueError, "changing provider base_url or protocol requires re-entering api_key"):
                     reg.upsert_provider(
@@ -132,7 +159,7 @@ class TestModelConfig(unittest.TestCase):
                     provider_id="p1",
                     name="Provider 1 Proto",
                     protocol="systemone",
-                    base_url="https://api.example.com/v2",
+                    base_url="https://127.0.0.1:8443/v2",
                     api_key="",
                     default_timeout_seconds=18.0,
                 )
@@ -1033,12 +1060,12 @@ class TestUnifiedModelRouter(unittest.TestCase):
                     provider_id="local_vllm",
                     name="Local vLLM",
                     protocol="openai_chat",
-                    base_url="http://10.0.0.8:8000/v1",
+                    base_url="https://10.0.0.8:8000/v1",
                     api_key="sk-lan-secret-1234",
                 )
                 # Fresh ModelRegistry instance reloading from disk respects env allow_private
                 reg2 = ModelRegistry(cfg_path, env={"SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true"})
-                self.assertEqual(reg2.get_config().provider_map()["local_vllm"].base_url, "http://10.0.0.8:8000/v1")
+                self.assertEqual(reg2.get_config().provider_map()["local_vllm"].base_url, "https://10.0.0.8:8000/v1")
 
                 # Reject CR/LF in ProviderConfig & upsert_provider api_key
                 with self.assertRaises(ValueError):
@@ -1732,6 +1759,8 @@ class TestUnifiedModelRouter(unittest.TestCase):
             self.assertEqual(out, '{"answer": "ok"}')
             self.assertEqual(seen_base_urls, ["https://resp.example.com/v1"])
             self.assertEqual(len(seen_kwargs), 2)
+            for kwargs in seen_kwargs:
+                self.assertIs(kwargs["store"], False)
             self.assertNotIn("instructions", seen_kwargs[0])
             self.assertEqual(
                 seen_kwargs[0]["input"],
@@ -1774,6 +1803,8 @@ class TestUnifiedModelRouter(unittest.TestCase):
                 )
             self.assertEqual(out2, '{"ok": 1}')
             self.assertEqual(len(degrade_seen), 4)
+            for kwargs in degrade_seen:
+                self.assertIs(kwargs["store"], False)
             self.assertIn("reasoning", degrade_seen[0])
             self.assertIn("text", degrade_seen[0])
             self.assertNotIn("reasoning", degrade_seen[1])
@@ -2050,6 +2081,9 @@ class TestUnifiedModelRouter(unittest.TestCase):
                     "/v1/embeddings",
                 ],
             )
+            for path, payload in received_requests:
+                if path.endswith("/responses"):
+                    self.assertIs(payload["store"], False)
             dec_payload = received_requests[0][1]
             self.assertEqual(dec_payload["model"], "gpt-5-mini")
             self.assertEqual(dec_payload["reasoning"], {"effort": "low"})

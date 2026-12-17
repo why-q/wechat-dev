@@ -786,7 +786,7 @@ with patch.object(threading.Thread, "start", capture_start), \
             root = Path(tmp)
             env_allow = {
                 "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true",
-                "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+                "SUPPORT_DECISION_BASE_URL": "https://192.168.1.10:8000",
                 "SUPPORT_DECISION_API_KEY": "sk-lan-decision",
             }
             seen_urls: list[str] = []
@@ -817,7 +817,7 @@ with patch.object(threading.Thread, "start", capture_start), \
                 self.assertEqual(ok_res["error"], "")
                 self.assertEqual(ok_res["stage_path"], "decision_preset")
                 self.assertEqual(ok_res["preset_id"], "preset_opening_hours")
-                self.assertEqual(seen_urls, ["http://192.168.1.10:8000/v1/systemone"])
+                self.assertEqual(seen_urls, ["https://192.168.1.10:8000/v1/systemone"])
 
                 # Without SUPPORT_ALLOW_PRIVATE_MODEL_URLS in env_map (or os.environ), private LAN URL is rejected.
                 ws_deny = EvalWorkspace(
@@ -826,7 +826,7 @@ with patch.object(threading.Thread, "start", capture_start), \
                     corpus_dir=CORPUS_DIR,
                     index_dir=root / "no_index",
                     env_map={
-                        "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+                        "SUPPORT_DECISION_BASE_URL": "https://192.168.1.10:8000",
                         "SUPPORT_DECISION_API_KEY": "sk-lan-decision",
                     },
                     model_router=None,

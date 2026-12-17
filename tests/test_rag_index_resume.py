@@ -19,7 +19,7 @@ from llama_index.core.embeddings import MockEmbedding
 
 import relay_receiver
 from support_backend import knowledge, rag_pipeline
-from support_backend.asset_restore import snapshot_backup_asset_targets, stage_asset_restore
+from support_backend.asset_restore import stage_asset_restore
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
 from support_backend.responder import SupportResponder
@@ -139,8 +139,9 @@ class CorpusRestoreIndexResumeTests(unittest.IsolatedAsyncioTestCase):
         categories = {"corpus": {_NEW_FILE: _markdown(_FIRST_TEXT)}}
         targets = {"corpus": self.corpus}
         with SupportStore(self.db) as store:
-            snapshot = snapshot_backup_asset_targets(categories, targets, self.root)
-            stage_asset_restore(self.db, store.maintenance_epoch + 1, categories, None, targets, snapshot)
+            stage_asset_restore(
+                self.db, store.maintenance_epoch + 1, categories, None, targets, max_bytes=1024, max_files=10,
+            )
             store.restore_from_sqlite(self.archive_db)
 
         with (

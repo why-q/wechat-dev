@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timedelta, timezone
-import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -23,7 +22,7 @@ from .assets_migration import (
     resolve_active_eval_cases_path,
     resolve_active_presets_dirs,
 )
-from .dashboard_rag import MAX_UPLOAD_FILE_BYTES
+from .dashboard_rag import MAX_UPLOAD_FILE_BYTES, _ZipDirectoryTooLarge, _preflight_zip_directory
 from .db import SupportStore
 from .eval_schema import (
     DEFAULT_EVAL_CASES_PATH,
@@ -53,6 +52,8 @@ MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024
 _MAX_BACKUP_MEDIA_TOTAL_BYTES = MAX_BACKUP_UPLOAD_BYTES
 _MAX_BACKUP_ASSETS_TOTAL_BYTES = 16 * 1024 * 1024
 _MAX_BACKUP_ASSET_FILES = 10_000
+_MAX_BACKUP_ZIP_DIRECTORY_BYTES = 8 * 1024 * 1024
+_MAX_BACKUP_ZIP_ENTRIES = 65_536
 _BACKUP_MULTIPART_HEADROOM_BYTES = 16 * 1024
 _BACKUP_ZIP_MANIFEST_RESERVE_BYTES = 4 * 1024
 _SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -165,6 +166,10 @@ def build_history_backup_zip(
         if sqlite_path.stat().st_size > MAX_BACKUP_SQLITE_BYTES:
             raise ValueError("backup_too_large")
         includes_relay = relay_bytes is not None
+        # Every backup includes the SQLite database and the manifest.
+        fixed_entries = 2 + asset_count + int(includes_relay)
+        if fixed_entries > _MAX_BACKUP_ZIP_ENTRIES:
+            raise ValueError("backup_too_large")
         relay_log_bytes = len(relay_bytes) if relay_bytes is not None else 0
         zip_path = tmp_root / "backup.zip"
         with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -212,6 +217,8 @@ def build_history_backup_zip(
                             raw = media_store.read_bytes(storage_name, retained_names=(storage_name,))
                         if raw is None or len(raw) > min(remaining_zip_budget, remaining_media_budget):
                             continue
+                        if fixed_entries + media_count >= _MAX_BACKUP_ZIP_ENTRIES:
+                            raise ValueError("backup_too_large")
                         zf.writestr(
                             arcname,
                             raw,
@@ -307,7 +314,14 @@ def extract_backup_upload(
     is_zip = payload.startswith(b"PK\x03\x04") or lower_name.endswith(".zip")
     if is_zip:
         try:
-            zf = zipfile.ZipFile(io.BytesIO(payload), "r")
+            stream = _preflight_zip_directory(
+                payload,
+                max_directory_bytes=_MAX_BACKUP_ZIP_DIRECTORY_BYTES,
+                max_entries=_MAX_BACKUP_ZIP_ENTRIES,
+            )
+            zf = zipfile.ZipFile(stream, "r")
+        except _ZipDirectoryTooLarge as exc:
+            raise ValueError("backup_too_large") from exc
         except zipfile.BadZipFile as exc:
             raise ValueError("invalid_zip_archive") from exc
         with zf:

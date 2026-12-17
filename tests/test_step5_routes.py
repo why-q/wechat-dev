@@ -1343,6 +1343,152 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         self.assertIn('class="preset-revision-note"', pub_page.text)
         self.assertIn(final_note, pub_page.text)
 
+    def test_login_rejects_stale_verified_credential(self):
+        username = "race_user"
+        old_password = "old-password"
+        new_password = "new-password"
+        self.store.create_dashboard_user(username=username, password=old_password)
+        create_session = self.store.create_dashboard_session
+
+        with SupportStore(self.root / "support.db", clock=lambda: self.now[0]) as writer:
+            def reset_then_create(*args, **kwargs):
+                self.assertTrue(writer.set_dashboard_user_password(username, new_password))
+                return create_session(*args, **kwargs)
+
+            with patch.object(self.store, "create_dashboard_session", side_effect=reset_then_create):
+                response = self.client.request(
+                    "POST", "/dashboard/login",
+                    body=urlencode({"username": username, "password": old_password}).encode(),
+                    headers=self.same_origin,
+                )
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.set_cookies, [])
+        cookie = self._login(username, new_password)
+        self.assertEqual(
+            self.client.request("GET", "/dashboard/account/password", headers={"cookie": cookie}).status_code,
+            200,
+        )
+
+    def test_auth_attempt_reserves_before_verify(self):
+        username = "race_user"
+        self.store.create_dashboard_user(username=username, password="current-password")
+        cookie = self._login(username, "current-password")
+
+        def request(
+            kind: str, password: str, client_ip: str, *, new_password: str = "new-password"
+        ) -> SimpleNamespace:
+            if kind == "login":
+                return self.client.request(
+                    "POST", "/dashboard/login",
+                    body=urlencode({"username": username, "password": password}).encode(),
+                    headers=self.same_origin,
+                    client_ip=client_ip,
+                )
+            if kind == "basic":
+                credentials = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+                return self.client.request(
+                    "GET", "/dashboard/account/password",
+                    headers={"authorization": f"Basic {credentials}"},
+                    client_ip=client_ip,
+                )
+            return self.client.request(
+                "POST", "/dashboard/account/password",
+                body=urlencode({
+                    "current_password": password,
+                    "new_password": new_password,
+                    "confirm_password": new_password,
+                }).encode(),
+                headers={**self.same_origin, "cookie": cookie},
+                client_ip=client_ip,
+            )
+
+        for index, (kind, blocked_kind, limit) in enumerate((
+            ("login", "basic", 10), ("basic", "login", 10), ("change", "change", 5),
+        )):
+            with self.subTest(kind=kind):
+                client_ip = f"198.51.100.{index + 1}"
+                entered, resume = threading.Event(), threading.Event()
+
+                def verify(password: str, _stored_hash: str) -> bool:
+                    self.assertNotEqual(password, "blocked-password")
+                    if password == "pending-password":
+                        entered.set()
+                        self.assertTrue(resume.wait(5))
+                    return password == "current-password"
+
+                def assert_failed(response: SimpleNamespace) -> None:
+                    if kind == "change":
+                        self.assertEqual(response.status_code, 303)
+                        self.assertIn("result=wrong-current", response.headers["location"])
+                    else:
+                        self.assertEqual(response.status_code, 401)
+
+                with (
+                    patch("support_backend.db.verify_password", side_effect=verify),
+                    ThreadPoolExecutor(max_workers=1) as pool,
+                ):
+                    for _ in range(limit - 2):
+                        assert_failed(request(kind, "wrong-password", client_ip))
+
+                    pending = pool.submit(request, kind, "pending-password", client_ip)
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        success = request(
+                            blocked_kind, "current-password", client_ip, new_password="current-password"
+                        )
+                        self.assertEqual(success.status_code, 200 if blocked_kind == "basic" else 303)
+                        if kind == "change":
+                            self.assertIn("result=same", success.headers["location"])
+
+                        assert_failed(request(kind, "wrong-password", client_ip))
+                        blocked = request(blocked_kind, "blocked-password", client_ip)
+                        if kind == "change":
+                            self.assertEqual(blocked.status_code, 303)
+                            self.assertIn("result=rate-limited", blocked.headers["location"])
+                        else:
+                            self.assertEqual(blocked.status_code, 429)
+                            self.assertEqual(blocked.headers.get("retry-after"), "300")
+                    finally:
+                        resume.set()
+                    assert_failed(pending.result(timeout=5))
+
+    def test_success_releases_only_its_reservation(self):
+        from support_backend.dashboard import _LoginRateLimiter
+
+        limiter = _LoginRateLimiter(max_failures=3)
+        key = {"client_ip": "", "username": "race_user"}
+        limiter.record_failure(**key, now=10.0)
+        successful = limiter.reserve_attempt(**key, now=10.0)
+        concurrent = limiter.reserve_attempt(**key, now=10.0)
+        self.assertIsNotNone(successful)
+        self.assertIsNotNone(concurrent)
+        self.assertIsNone(limiter.reserve_attempt(**key, now=10.0))
+
+        limiter.record_success(**key, reservation=successful)
+        self.assertIsNotNone(limiter.reserve_attempt(**key, now=10.0))
+        self.assertIsNotNone(limiter.reserve_attempt(**key, now=10.0))
+        self.assertIsNone(limiter.reserve_attempt(**key, now=10.0))
+        self.assertIsNotNone(limiter.reserve_attempt(**key, now=310.0))
+
+    def test_active_auth_reservations_survive_limiter_capacity_pressure(self):
+        from support_backend.dashboard import _LoginRateLimiter
+
+        limiter = _LoginRateLimiter(max_failures=1, max_keys=64)
+        for index in range(32):
+            self.assertIsNotNone(limiter.reserve_attempt(
+                client_ip=f"198.51.100.{index + 1}", username="race_user", now=10.0
+            ))
+        self.assertIsNone(limiter.reserve_attempt(
+            client_ip="198.51.100.33", username="race_user", now=10.0
+        ))
+        self.assertIsNone(limiter.reserve_attempt(
+            client_ip="198.51.100.1", username="other_user", now=10.0
+        ))
+        self.assertIsNotNone(limiter.reserve_attempt(
+            client_ip="198.51.100.33", username="race_user", now=310.0
+        ))
+
     def test_login_and_basic_auth_rate_limiting_per_router(self):
         import base64
         from support_backend.dashboard import _LoginRateLimiter

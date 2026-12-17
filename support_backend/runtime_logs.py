@@ -56,7 +56,7 @@ LOG_COMPONENT_LABELS: dict[str, str] = {
     "models": "模型配置",
     "dashboard": "管理面板",
     "auth": "后台鉴权",
-    "articles": "公众号同步",
+    "articles": "文章归档",
     "eval": "评测引擎",
     "system": "系统运行",
 }

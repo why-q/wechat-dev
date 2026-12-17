@@ -337,6 +337,40 @@ class RelayEventStoreRecoveryTests(unittest.TestCase):
             self.assertEqual(direct.restore_bytes(snapshot), 1)
             self.assertEqual(direct.snapshot_bytes(), staged.snapshot_bytes())
 
+    def test_staged_rollback_restores_large_relay_log_byte_for_byte_after_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "relay.jsonl"
+            rows = [{"seq": seq, **_text(f"live-{seq}", "中" * 12000)} for seq in (1, 2)]
+            original = "".join(json.dumps(row, ensure_ascii=False) + "\r\n" for row in rows).encode()
+            path.write_bytes(original)
+            store = relay_receiver.RelayEventStore(path)
+            store.stage_history_restore(1, b'{"seq":3,"msg_id":"archived"}\n', max_bytes=len(original))
+            _, _, previous = store._history_restore_paths()
+            self.assertEqual(stat.S_IMODE(previous.stat().st_mode), 0o600)
+            self.assertEqual(store.publish_history_restore(1), 1)
+            store.mark_history_restore_rollback(1, 2)
+
+            restarted = relay_receiver.RelayEventStore(path, restore_epoch=2)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(restarted.recent_events(), list(reversed(rows)))
+            self.assertFalse(previous.exists())
+
+    def test_corrupt_relay_journal_cannot_replace_live_log_during_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "relay.jsonl"
+            store = relay_receiver.RelayEventStore(path)
+            store.record_event(_text("live"), client_ip="127.0.0.1")
+            original = path.read_bytes()
+            store.stage_history_restore(1, b'{"seq":2,"msg_id":"archive"}\n')
+            manifest, target, _ = store._history_restore_paths()
+            with target.open("ab") as staged:
+                staged.write(b"\xe4\xb8")
+
+            with self.assertRaisesRegex(OSError, "invalid_relay_history_restore_stage"):
+                relay_receiver.RelayEventStore(path, restore_epoch=1)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertTrue(manifest.exists())
+
     def test_failed_compaction_keeps_original_log_and_appends(self):
         with tempfile.TemporaryDirectory() as folder:
             log_path = Path(folder) / "relay.jsonl"

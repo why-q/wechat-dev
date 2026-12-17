@@ -50,7 +50,6 @@ from .asset_restore import (
     request_corpus_index_rebuild,
     mark_asset_restore_rollback,
     restore_backup_asset_targets as _restore_backup_asset_targets,
-    snapshot_backup_asset_targets,
     stage_asset_restore,
     write_validated_backup_assets as _write_validated_backup_assets,
 )
@@ -70,6 +69,7 @@ from .auth import (
     PERM_REVIEW_PRESET,
     PERM_VIEW_WORKBENCH,
     DashboardPrincipal,
+    VerifiedDashboardCredentials,
     normalize_permissions,
     valid_password,
     valid_username,
@@ -293,7 +293,7 @@ from .prompts import (
     save_prompt_markdown,
     validate_prompt_markdown,
 )
-from .rag_pipeline import RagPromotionManager, VALID_CORPUS_MOVE_TARGETS, VALID_PROMOTE_TARGETS
+from .rag_pipeline import RagPromotionManager, VALID_CORPUS_MOVE_TARGETS, VALID_PROMOTE_TARGETS, _lock_corpus_writes
 from .responder import UNKNOWN_SCOPE_TEMPLATE_REPLY, VAGUE_COMPLAINT_REPLY
 from .runtime_logs import VALID_LOG_LEVELS, log_info, log_warning, normalize_component
 from .shared import atomic_write_text, escape_html, render_notice_html
@@ -2576,8 +2576,14 @@ def _responder_from_request(request: Request) -> Any:
     return getattr(request.app.state, "support_responder", None)
 
 
+@dataclass(eq=False, slots=True)
+class _LoginAttempt:
+    timestamp: float
+    pending: bool
+
+
 class _LoginRateLimiter:
-    """Per-router in-memory sliding-window failed-login rate limiter (by IP and IP+username)."""
+    """Per-router sliding window for failed and pending attempts by IP and IP+username."""
 
     def __init__(
         self,
@@ -2589,69 +2595,121 @@ class _LoginRateLimiter:
         self.max_failures = max(1, int(max_failures))
         self.window_seconds = float(window_seconds)
         self.max_keys = max(64, int(max_keys))
-        self._buckets: dict[str, list[float]] = {}
+        self._buckets: dict[str, list[_LoginAttempt]] = {}
         self._lock = threading.Lock()
 
-    def _prune(self, key: str, now: float) -> list[float]:
+    @staticmethod
+    def _keys(client_ip: str, username: str) -> tuple[str | None, str | None]:
+        clean_user = username.strip().lower()
+        return (
+            f"ip:{client_ip}" if client_ip else None,
+            f"ip_user:{client_ip}:{clean_user}" if clean_user else None,
+        )
+
+    def _prune(self, key: str, now: float) -> list[_LoginAttempt]:
+        hits = self._buckets.get(key)
+        if hits is None:
+            return []
         cutoff = now - self.window_seconds
-        hits = [t for t in self._buckets.get(key, ()) if t > cutoff]
-        if hits:
-            self._buckets[key] = hits
-        else:
-            self._buckets.pop(key, None)
+        expired = 0
+        while expired < len(hits) and hits[expired].timestamp <= cutoff:
+            expired += 1
+        if expired:
+            del hits[:expired]
+            if not hits:
+                self._buckets.pop(key)
         return hits
 
-    def _evict_if_full(self, ts: float, *, key_to_add: str) -> None:
-        if key_to_add in self._buckets or len(self._buckets) < self.max_keys:
-            return
+    def _evict_if_full(self, ts: float, *, keys: tuple[str, ...]) -> bool:
+        missing = sum(key not in self._buckets for key in keys)
+        if len(self._buckets) + missing <= self.max_keys:
+            return True
         cutoff = ts - self.window_seconds
-        stale = [k for k, v in self._buckets.items() if not v or v[-1] <= cutoff]
-        for k in stale:
-            self._buckets.pop(k, None)
-        if len(self._buckets) < self.max_keys:
-            return
-        # Evict oldest non-limited entries first, then oldest active bans, never wiping all bans.
-        victim = min(
-            self._buckets,
-            key=lambda k: (
-                1 if len(self._buckets[k]) >= self.max_failures else 0,
-                self._buckets[k][-1] if self._buckets[k] else float("-inf"),
-            ),
-        )
-        self._buckets.pop(victim, None)
+        stale = [key for key, hits in self._buckets.items() if hits[-1].timestamp <= cutoff]
+        for key in stale:
+            self._buckets.pop(key)
+        # Evict oldest non-limited buckets before active bans, and keep live reservations charged.
+        while len(self._buckets) + missing > self.max_keys:
+            victim = min(
+                (
+                    key for key, hits in self._buckets.items()
+                    if key not in keys and not any(hit.pending and hit.timestamp > cutoff for hit in hits)
+                ),
+                key=lambda key: (
+                    len(self._buckets[key]) >= self.max_failures,
+                    self._buckets[key][-1].timestamp,
+                ),
+                default=None,
+            )
+            if victim is None:
+                return False
+            self._buckets.pop(victim)
+        return True
+
+    def _append_attempt(
+        self, client_ip: str, username: str, now: float | None, *, pending: bool
+    ) -> _LoginAttempt | None:
+        ts = time.monotonic() if now is None else float(now)
+        keys = tuple(key for key in self._keys(client_ip, username) if key is not None)
+        buckets = tuple(self._prune(key, ts) for key in keys)
+        if pending and any(len(hits) >= self.max_failures for hits in buckets):
+            return None
+        if not self._evict_if_full(ts, keys=keys):
+            return None
+        attempt = _LoginAttempt(ts, pending)
+        for key, hits in zip(keys, buckets):
+            hits.append(attempt)
+            self._buckets[key] = hits
+        return attempt
 
     def is_limited(self, *, client_ip: str, username: str, now: float | None = None) -> bool:
-        ts = time.monotonic() if now is None else float(now)
         with self._lock:
-            if client_ip and len(self._prune(f"ip:{client_ip}", ts)) >= self.max_failures:
-                return True
-            clean_user = username.strip().lower()
-            if clean_user and len(self._prune(f"ip_user:{client_ip}:{clean_user}", ts)) >= self.max_failures:
-                return True
-            return False
+            ts = time.monotonic() if now is None else float(now)
+            return any(
+                len(self._prune(key, ts)) >= self.max_failures
+                for key in self._keys(client_ip, username) if key is not None
+            )
 
-    def record_failure(self, *, client_ip: str, username: str, now: float | None = None) -> None:
-        ts = time.monotonic() if now is None else float(now)
+    def reserve_attempt(
+        self, *, client_ip: str, username: str, now: float | None = None
+    ) -> _LoginAttempt | None:
         with self._lock:
-            if client_ip:
-                ip_key = f"ip:{client_ip}"
-                self._evict_if_full(ts, key_to_add=ip_key)
-                hits = self._prune(ip_key, ts)
-                hits.append(ts)
-                self._buckets[ip_key] = hits
-            clean_user = username.strip().lower()
-            if clean_user:
-                user_key = f"ip_user:{client_ip}:{clean_user}"
-                self._evict_if_full(ts, key_to_add=user_key)
-                hits = self._prune(user_key, ts)
-                hits.append(ts)
-                self._buckets[user_key] = hits
+            return self._append_attempt(client_ip, username, now, pending=True)
 
-    def record_success(self, *, client_ip: str, username: str) -> None:
+    def record_failure(
+        self, *, client_ip: str, username: str, now: float | None = None,
+        reservation: _LoginAttempt | None = None,
+    ) -> None:
         with self._lock:
-            clean_user = username.strip().lower()
-            if clean_user:
-                self._buckets.pop(f"ip_user:{client_ip}:{clean_user}", None)
+            if reservation is None:
+                self._append_attempt(client_ip, username, now, pending=False)
+            else:
+                reservation.pending = False
+
+    def release_attempt(
+        self, *, client_ip: str, username: str, reservation: _LoginAttempt | None,
+        clear_user_failures: bool = False,
+    ) -> None:
+        ip_key, user_key = self._keys(client_ip, username)
+        with self._lock:
+            for key in (ip_key, user_key):
+                if key is None or not (hits := self._buckets.get(key)):
+                    continue
+                clear_failures = clear_user_failures and key == user_key
+                remaining = [
+                    hit for hit in hits if hit is not reservation and (hit.pending or not clear_failures)
+                ]
+                if remaining:
+                    self._buckets[key] = remaining
+                else:
+                    self._buckets.pop(key)
+
+    def record_success(
+        self, *, client_ip: str, username: str, reservation: _LoginAttempt | None = None
+    ) -> None:
+        self.release_attempt(
+            client_ip=client_ip, username=username, reservation=reservation, clear_user_failures=True
+        )
 
 
 def _client_ip_from_request(request: Request) -> str:
@@ -2712,14 +2770,14 @@ def _verify_credentials(
     *,
     settings: _DashboardSettings,
     store: SupportStore | None,
-) -> DashboardPrincipal | None:
+) -> VerifiedDashboardCredentials | None:
     clean_user = username.strip()
     if not clean_user or not password:
         return None
     if store is not None:
-        db_principal = store.verify_dashboard_user(clean_user, password)
-        if db_principal is not None:
-            return db_principal
+        db_credentials = store.verify_dashboard_credentials(clean_user, password)
+        if db_credentials is not None:
+            return db_credentials
         existing = store.get_dashboard_user(clean_user)
         if existing is not None:
             # DB account exists (disabled or wrong password); only allow env bootstrap
@@ -2736,20 +2794,20 @@ def _verify_credentials(
     expected_bytes = expected.encode("utf-8") if expected else b"dashboard-disabled"
     if expected and hmac.compare_digest(candidate_bytes, expected_bytes):
         if clean_user == "admin":
-            return DashboardPrincipal(
+            return VerifiedDashboardCredentials(DashboardPrincipal(
                 username="admin",
                 display_name="超级管理员",
                 role="admin",
                 permissions=frozenset(ALL_LIBRARIAN_PERMISSIONS),
                 source="env_admin",
-            )
-        return DashboardPrincipal(
+            ))
+        return VerifiedDashboardCredentials(DashboardPrincipal(
             username="librarian",
             display_name="值班馆员",
             role="librarian",
             permissions=frozenset(DEFAULT_LIBRARIAN_PERMISSIONS),
             source="env_librarian",
-        )
+        ))
     return None
 
 
@@ -2859,10 +2917,10 @@ async def _authenticate_principal(
     request: Request,
     settings: _DashboardSettings,
     *,
+    rate_limiter: _LoginRateLimiter,
     require_admin: bool = False,
     required_permission: str | None = None,
     any_permissions: tuple[str, ...] = (),
-    rate_limiter: _LoginRateLimiter | None = None,
 ) -> tuple[DashboardPrincipal | None, Response | None]:
     if not settings.enabled:
         return None, _plain_error(404, "not found")
@@ -2895,26 +2953,26 @@ async def _authenticate_principal(
         if not separator:
             return None, _plain_error(401, "invalid credentials", challenge=challenge)
         client_ip = _client_ip_from_request(request)
-        if rate_limiter is not None and rate_limiter.is_limited(client_ip=client_ip, username=username):
+        reservation = rate_limiter.reserve_attempt(client_ip=client_ip, username=username)
+        if reservation is None:
             retry_after = str(max(1, int(rate_limiter.window_seconds)))
             return None, _plain_error(
                 429,
                 "too many failed login attempts",
                 extra_headers={"Retry-After": retry_after},
             )
-        principal = await asyncio.to_thread(
+        verified = await asyncio.to_thread(
             _verify_credentials,
             username,
             supplied_password,
             settings=settings,
             store=store,
         )
-        if principal is None:
-            if rate_limiter is not None:
-                rate_limiter.record_failure(client_ip=client_ip, username=username)
+        if verified is None:
+            rate_limiter.record_failure(client_ip=client_ip, username=username, reservation=reservation)
             return None, _plain_error(401, "invalid credentials", challenge=challenge)
-        if rate_limiter is not None:
-            rate_limiter.record_success(client_ip=client_ip, username=principal.username)
+        rate_limiter.record_success(client_ip=client_ip, username=username, reservation=reservation)
+        principal = verified.principal
     else:
         principal = _principal_from_session(request, settings=settings, store=store)
 
@@ -3767,7 +3825,7 @@ _ADMIN_RESULT_NOTICES = {
     "history-clear-failed": "清空历史记录前置操作失败，请检查运行日志后重试。",
     "history-clear-stale": "清理重试已过期，没有删除任何新历史或媒体。",
     "history-restore-invalid": "导入未执行：请选择备份文件并勾选确认覆盖项。",
-    "history-restore-too-large": "导入失败：备份文件超出大小限制（单文件上限 64 MB，解压上限 256 MB）。",
+    "history-restore-too-large": "导入失败：备份文件或回滚所需的在线数据超出上限（上传上限 64 MB，数据库上限 256 MB）。",
     "history-restore-corrupt": "导入失败：备份文件格式无效、损坏或数据结构不兼容，现有数据未受影响。",
     "history-restore-failed": "导入备份时发生异常，现有数据已回滚保留，请检查运行日志。",
     "history-restore-media-pending": "数据库恢复已完成，但部分图片仍在内部暂存。已发布图片可用，暂存图片仍可读取，并会在下次启动重试。",
@@ -5086,6 +5144,11 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         if skipped > 0:
             return f"已成功导入 {saved} 篇 Markdown 文档到暂存区，跳过 {skipped} 个无效文件。", "warn"
         return f"已成功导入 {saved} 篇 Markdown 文档到暂存区（未自动改动线上向量索引）。", "success"
+    if result == "upload-archive-full":
+        capacity_notice = "暂存目录已达容量上限，请先分流或移除暂存文档。"
+        if saved:
+            return f"已导入 {saved} 个 Markdown 文件，跳过 {skipped} 个文件。{capacity_notice}", "warn"
+        return capacity_notice, "error"
     if result == "upload-empty":
         return "没有可保存的有效 .md 文件（仅支持 UTF-8 编码、≤ 512 KiB 的 .md / .markdown 文件）。", "error"
     if result == "upload-too-large":
@@ -5679,7 +5742,8 @@ def create_dashboard_router(
         password = form.get("password", "")
         next_path = _safe_next_path(form.get("next", ""), default="")
         client_ip = _client_ip_from_request(request)
-        if login_rate_limiter.is_limited(client_ip=client_ip, username=username):
+        reservation = login_rate_limiter.reserve_attempt(client_ip=client_ip, username=username)
+        if reservation is None:
             log_warning(
                 "auth",
                 "auth.rate_limited",
@@ -5709,15 +5773,23 @@ def create_dashboard_router(
                 status_code=429,
                 headers={**_THEME_SECURITY_HEADERS, "Retry-After": retry_after},
             )
-        principal = await asyncio.to_thread(
+        verified = await asyncio.to_thread(
             _verify_credentials,
             username,
             password,
             settings=settings,
             store=store,
         )
-        if principal is None:
-            login_rate_limiter.record_failure(client_ip=client_ip, username=username)
+        raw_token = None
+        if verified is not None:
+            raw_token = store.create_dashboard_session(
+                verified.principal.username,
+                verified.principal.role,
+                ttl_seconds=_SESSION_TTL_SECONDS,
+                expected_password_hash=verified.password_hash,
+            )
+        if verified is None or raw_token is None:
+            login_rate_limiter.record_failure(client_ip=client_ip, username=username, reservation=reservation)
             log_warning(
                 "auth",
                 "auth.login_failed",
@@ -5746,12 +5818,8 @@ def create_dashboard_router(
                 status_code=401,
                 headers=_THEME_SECURITY_HEADERS,
             )
-        login_rate_limiter.record_success(client_ip=client_ip, username=principal.username)
-        raw_token = store.create_dashboard_session(
-            principal.username,
-            principal.role,
-            ttl_seconds=_SESSION_TTL_SECONDS,
-        )
+        login_rate_limiter.record_success(client_ip=client_ip, username=username, reservation=reservation)
+        principal = verified.principal
         if principal.source == "env_admin" and settings.admin_password:
             cookie_val = f"{raw_token}.{_env_session_tag(settings.admin_password, raw_token)}"
         elif principal.source == "env_librarian" and settings.librarian_password:
@@ -5890,9 +5958,10 @@ def create_dashboard_router(
             return _redirect_account_password("invalid")
 
         client_ip = _client_ip_from_request(request)
-        if password_change_rate_limiter.is_limited(
+        reservation = password_change_rate_limiter.reserve_attempt(
             client_ip=client_ip, username=principal.username
-        ):
+        )
+        if reservation is None:
             log_warning(
                 "auth",
                 "auth.password_change_rate_limited",
@@ -5911,11 +5980,14 @@ def create_dashboard_router(
                 new_password,
             )
         except ValueError:
+            password_change_rate_limiter.release_attempt(
+                client_ip=client_ip, username=principal.username, reservation=reservation
+            )
             return _redirect_account_password("invalid")
 
         if outcome == "wrong_current":
             password_change_rate_limiter.record_failure(
-                client_ip=client_ip, username=principal.username
+                client_ip=client_ip, username=principal.username, reservation=reservation
             )
             log_warning(
                 "auth",
@@ -5926,17 +5998,17 @@ def create_dashboard_router(
                 store=store,
             )
             return _redirect_account_password("wrong-current")
-        if outcome == "same_password":
-            password_change_rate_limiter.record_success(
-                client_ip=client_ip, username=principal.username
+        if outcome not in ("ok", "same_password"):
+            password_change_rate_limiter.release_attempt(
+                client_ip=client_ip, username=principal.username, reservation=reservation
             )
-            return _redirect_account_password("same")
-        if outcome != "ok":
             return _redirect_account_password("not-found")
 
         password_change_rate_limiter.record_success(
-            client_ip=client_ip, username=principal.username
+            client_ip=client_ip, username=principal.username, reservation=reservation
         )
+        if outcome == "same_password":
+            return _redirect_account_password("same")
         log_info(
             "auth",
             "auth.password_changed",
@@ -7801,9 +7873,14 @@ def create_dashboard_router(
                     nonlocal rebuild_tier2_after_restore
                     eval_dir = target_dirs.get("eval")
                     eval_guard = eval_case_bank_lock(eval_dir) if eval_dir is not None else nullcontext()
-                    with dashboard_backup.relay_history_guard(relay_store), eval_guard:
+                    corpus_dir = target_dirs.get("corpus") if validated_assets and "corpus" in validated_assets[0] else None
+                    corpus_guard = _lock_corpus_writes(corpus_dir) if corpus_dir is not None else nullcontext()
+                    with dashboard_backup.relay_history_guard(relay_store), eval_guard, corpus_guard:
                         prev_sqlite_path = tmp_root / "pre-restore.sqlite"
-                        store.export_sqlite_backup(prev_sqlite_path)
+                        sqlite_budget = dashboard_backup.MAX_BACKUP_SQLITE_BYTES
+                        store.export_sqlite_backup(prev_sqlite_path, max_bytes=sqlite_budget)
+                        if prev_sqlite_path.stat().st_size > sqlite_budget:
+                            raise ValueError("backup_too_large")
 
                         restore_log = relay_bytes is not None and callable(getattr(relay_store, "restore_bytes", None))
                         restore_epoch = store.maintenance_epoch + 1
@@ -7819,18 +7896,21 @@ def create_dashboard_router(
                             raise RuntimeError("relay_history_restore_not_recoverable")
 
                         asset_stage = None
-                        asset_snapshot = None
                         asset_write_started = assets_committed = assets_undone = False
                         rebuild_request_recorded = False
                         if validated_assets is not None:
                             by_category, seed_state_text = validated_assets
-                            asset_snapshot = snapshot_backup_asset_targets(by_category, target_dirs, store.db_path.parent)
                             asset_stage = stage_asset_restore(
-                                store.db_path, restore_epoch, by_category, seed_state_text, target_dirs, asset_snapshot,
+                                store.db_path, restore_epoch, by_category, seed_state_text, target_dirs,
+                                max_bytes=dashboard_backup._MAX_BACKUP_ASSETS_TOTAL_BYTES,
+                                max_files=dashboard_backup._MAX_BACKUP_ASSET_FILES,
                             )
                         try:
                             if restore_journal:
-                                stage_restore(restore_epoch, relay_bytes if restore_log else None)
+                                stage_restore(
+                                    restore_epoch, relay_bytes if restore_log else None,
+                                    max_bytes=dashboard_backup.MAX_BACKUP_RELAY_BYTES,
+                                )
                             try:
                                 restored = store.restore_from_sqlite(
                                     sqlite_path, include_config=include_config, media_files=media_files,
@@ -7868,7 +7948,7 @@ def create_dashboard_router(
                                     asset_stage = mark_asset_restore_rollback(asset_stage)
                                 try:
                                     if asset_write_started:
-                                        _restore_backup_asset_targets(asset_snapshot)
+                                        _restore_backup_asset_targets(asset_stage, target_dirs)
                                         _reload_responder_cats(responder, set(by_category), ignore_errors=True)
                                     assets_undone = True
                                 finally:
@@ -8300,10 +8380,11 @@ def create_dashboard_router(
                 )
             except ArticleArchiveError:
                 return _redirect_rag("manifest-corrupt", tab="staged")
-            if outcome["saved"] <= 0:
+            archive_full = bool(outcome.get("archive_full"))
+            if not archive_full and outcome["saved"] <= 0:
                 return _redirect_rag("upload-empty", tab="staged")
             return _redirect_rag(
-                "uploaded",
+                "upload-archive-full" if archive_full else "uploaded",
                 tab="staged",
                 saved=outcome["saved"],
                 skipped=outcome["skipped"],
@@ -8611,8 +8692,9 @@ def create_dashboard_router(
         if touched_tier2:
             _rag_promotion_manager_from_request(request, store).trigger_index_rebuild(reason=f"import:{principal.username}")
 
+        archive_full = bool(staged_res and staged_res.get("archive_full"))
         if saved_count <= 0:
-            return _redirect_rag("upload-empty", tab=dest_tab)
+            return _redirect_rag("upload-archive-full" if archive_full else "upload-empty", tab=dest_tab)
 
         log_info(
             "rag",
@@ -8633,8 +8715,9 @@ def create_dashboard_router(
             },
             store=store,
         )
+        result = "imported-rebuild" if touched_tier2 else "imported"
         return _redirect_rag(
-            "imported-rebuild" if touched_tier2 else "imported",
+            "upload-archive-full" if archive_full else result,
             tab=dest_tab,
             saved=saved_count,
             skipped=skipped_count,

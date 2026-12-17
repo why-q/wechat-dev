@@ -1350,7 +1350,7 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
             _os.environ.pop("SUPPORT_ALLOW_PRIVATE_MODEL_URLS", None)
             with patch("socket.getaddrinfo", return_value=fake_loopback):
                 with self.assertRaises(URLError) as ctx_lb:
-                    _default_http_request("GET", "http://rebind.example.com/v1/models", timeout=2.0)
+                    _default_http_request("GET", "https://rebind.example.com/v1/models", timeout=2.0)
                 self.assertIsInstance(ctx_lb.exception.reason, SSRFBlockedError)
 
         # Metadata IP stays blocked even when allow_private=True
@@ -1358,7 +1358,7 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(URLError) as ctx_meta:
                 _default_http_request(
                     "GET",
-                    "http://rebind.example.com/v1/models",
+                    "https://rebind.example.com/v1/models",
                     timeout=2.0,
                     allow_private=True,
                 )
@@ -1575,7 +1575,7 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res_rf["error_code"], "http_400")
                 self.assertEqual(len(always_400_calls), 2)
 
-                # 5) openai_responses branch stays completely untouched (no chat bare-body retry)
+                # 5) openai_responses does not use the chat bare-body retry
                 models_path = Path(tmpdir) / "models_resp.json"
                 reg = ModelRegistry(models_path, env={})
                 reg.upsert_provider(
@@ -1609,6 +1609,7 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res_resp["status"], "down")
                 self.assertEqual(len(resp_calls), 1)
                 self.assertTrue(resp_calls[0][0].endswith("/responses"))
+                self.assertIs(resp_calls[0][1]["store"], False)
 
                 for m in (mon_ok, mon_422, mon_400, mon_retry_fail, mon_resp):
                     await m.stop()

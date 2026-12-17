@@ -996,66 +996,13 @@ class RelayReceiverTests(unittest.TestCase):
 
         asyncio.run(run_case_bounds())
 
-    def test_articles_ingest_allows_missing_wx_appid_and_validates_wx_env(self):
-        articles_dir = Path(self.tmpdir.name) / "articles"
-        relay_receiver.app.state.article_store = relay_receiver.ArticleArchiveStore(articles_dir)
-        base_payload = {
-            "origin_source": "freepublish",
-            "items": [
-                {
-                    "article_id": "pub-env-1",
-                    "update_time": 1764460800,
-                    "content": {
-                        "news_item": [
-                            {
-                                "title": "测试文章",
-                                "content": "<p>正文</p>",
-                                "url": "https://mp.weixin.qq.com/s/env-test",
-                            }
-                        ]
-                    },
-                }
-            ],
-        }
-        with (
-            patch.object(relay_receiver, "_AUTH_TOKEN", "admin-tok"),
-            patch.object(relay_receiver, "_CLOUD_EXPECTED_ENV", "prod-env"),
-            patch.object(relay_receiver, "_CLOUD_EXPECTED_APPID", "wx-app-1"),
-            patch.object(relay_receiver, "_CLOUD_EXPECTED_SOURCE", "other"),
-        ):
-            auth = {"authorization": "Bearer admin-tok"}
-            # Admin-triggered /sync/articles over Cloud Hosting HTTP has x-wx-env without x-wx-appid.
-            ok_cloud_http = self.client.request(
-                "POST",
-                "/relay/articles/ingest",
-                body=json.dumps(
-                    {**base_payload, "wx_headers": {"x-wx-env": "prod-env", "x-wx-source": "http"}},
-                    ensure_ascii=False,
-                ).encode("utf-8"),
-                headers=auth,
+    def test_relay_article_ingest_route_is_absent(self):
+        with patch.object(relay_receiver, "_ADMIN_TOKEN", "admin-token"):
+            response = self.client.request(
+                "POST", "/relay/articles/ingest", body=b"{}",
+                headers={"authorization": "Bearer admin-token"},
             )
-            self.assertEqual(ok_cloud_http.status_code, 200)
-
-            # Direct admin ingest without wx_headers also succeeds.
-            ok_direct = self.client.request(
-                "POST",
-                "/relay/articles/ingest",
-                body=json.dumps(base_payload, ensure_ascii=False).encode("utf-8"),
-                headers=auth,
-            )
-            self.assertEqual(ok_direct.status_code, 200)
-
-            # Mismatched x-wx-env is rejected with 403.
-            bad_env = self.client.request(
-                "POST",
-                "/relay/articles/ingest",
-                body=json.dumps(
-                    {**base_payload, "wx_headers": {"x-wx-env": "wrong-env"}},
-                    ensure_ascii=False,
-                ).encode("utf-8"),
-                headers=auth,
-            )
-            self.assertEqual(bad_env.status_code, 403)
+        self.assertEqual(response.status_code, 404)
 
     def test_upstream_read_cap_and_boolean_errcode_rejection(self):
         class OversizedResponse:
@@ -1119,24 +1066,16 @@ class RelayReceiverTests(unittest.TestCase):
         ):
             self.assertIsNone(getattr(relay_receiver.app.state, attr, None), msg=f"{attr} not cleared")
 
-    def test_articles_endpoints_return_503_on_corrupt_manifest(self):
+    def test_articles_list_returns_503_on_corrupt_manifest(self):
         articles_dir = Path(self.tmpdir.name) / "corrupt-articles"
         articles_dir.mkdir(parents=True, exist_ok=True)
         (articles_dir / "manifest.json").write_text("{not-valid-json", encoding="utf-8")
         relay_receiver.app.state.article_store = relay_receiver.ArticleArchiveStore(articles_dir)
         auth = {"authorization": "Bearer admin-tok"}
-        with patch.object(relay_receiver, "_AUTH_TOKEN", "admin-tok"):
+        with patch.object(relay_receiver, "_ADMIN_TOKEN", "admin-tok"):
             list_res = self.client.request("GET", "/relay/articles", headers=auth)
-            ingest_res = self.client.request(
-                "POST",
-                "/relay/articles/ingest",
-                body=json.dumps({"articles": [{"title": "x", "content": "<p>ok</p>"}]}).encode("utf-8"),
-                headers=auth,
-            )
         self.assertEqual(list_res.status_code, 503)
         self.assertEqual(json.loads(list_res.text), {"detail": "article manifest corrupt"})
-        self.assertEqual(ingest_res.status_code, 503)
-        self.assertEqual(json.loads(ingest_res.text), {"detail": "article manifest corrupt"})
 
     def test_shutdown_closes_database_after_stop_failure(self):
         async def exercise(component):

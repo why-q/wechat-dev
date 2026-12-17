@@ -873,26 +873,25 @@ class CallbackDashboardTests(unittest.TestCase):
             wechat_app._validate_forward_url("https://user:pass@example.com/relay")
 
     def test_forward_urls_require_https_except_for_loopback(self):
-        for env_name in ("WECHAT_FORWARD_URL", "WECHAT_ARTICLE_INGEST_URL"):
-            for url in (
-                "https://receiver.invalid/relay",
-                "http://localhost:8000/relay",
-                "http://127.0.0.2:8000/relay",
-                "http://[::1]:8000/relay",
-            ):
-                with self.subTest(env=env_name, url=url):
-                    self.assertEqual(wechat_app._validate_forward_url(url, env_name=env_name), url)
-            for url in (
-                "http://receiver.invalid/relay",
-                "http://localhost.receiver.invalid/relay",
-                "http://192.168.1.10/relay",
-                "http://[::]:8000/relay",
-            ):
-                with self.subTest(env=env_name, url=url):
-                    with self.assertRaisesRegex(RuntimeError, rf"{env_name}.*HTTPS"):
-                        wechat_app._validate_forward_url(url, env_name=env_name)
+        for url in (
+            "https://receiver.invalid/relay",
+            "http://localhost:8000/relay",
+            "http://127.0.0.2:8000/relay",
+            "http://[::1]:8000/relay",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(wechat_app._validate_forward_url(url), url)
+        for url in (
+            "http://receiver.invalid/relay",
+            "http://localhost.receiver.invalid/relay",
+            "http://192.168.1.10/relay",
+            "http://[::]:8000/relay",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(RuntimeError, "WECHAT_FORWARD_URL.*HTTPS"):
+                    wechat_app._validate_forward_url(url)
 
-    def test_forward_callback_and_articles_do_not_follow_redirects_to_http(self):
+    def test_forward_callback_does_not_follow_redirects_to_http(self):
         endpoint = "https://receiver.invalid/relay"
 
         def redirect(request):
@@ -908,10 +907,7 @@ class CallbackDashboardTests(unittest.TestCase):
             patch.object(HTTPHandler, "http_open", side_effect=AssertionError) as insecure,
         ):
             self.assertEqual(wechat_app._forward_callback({"msg_type": "text"}), (None, None))
-            with self.assertRaises(wechat_app._WeChatArticleSyncError) as caught:
-                wechat_app._forward_article_batch(endpoint, {})
             insecure.assert_not_called()
-        self.assertEqual(caught.exception.code, "backend_ingest_http_error")
 
     def test_cloud_expected_headers_reject_mismatches_but_allow_container_check(self):
         text_body = json.dumps(
@@ -1217,15 +1213,6 @@ class CallbackDashboardTests(unittest.TestCase):
             )
         self.assertEqual(debug_res.status_code, 401)
 
-        with patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "ascii-sync-token"):
-            sync_res = self.client.request(
-                "POST",
-                "/sync/articles",
-                body=b"{}",
-                headers={"authorization": "Bearer 同步令牌"},
-            )
-        self.assertEqual(sync_res.status_code, 401)
-
         text_body = json.dumps(
             {
                 "ToUserName": "official-id",
@@ -1248,18 +1235,11 @@ class CallbackDashboardTests(unittest.TestCase):
             )
         self.assertEqual(cloud_res.status_code, 403)
 
-    def test_sync_articles_requires_explicit_article_sync_token_without_forward_fallback(self):
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", ""),
-            patch.object(wechat_app, "_FORWARD_TOKEN", "forward-only-token"),
-        ):
-            res = self.client.request(
-                "POST",
-                "/sync/articles",
-                body=b'{"dry_run":true}',
-                headers={"authorization": "Bearer forward-only-token"},
-            )
-        self.assertEqual(res.status_code, 404)
+    def test_cloud_article_sync_route_is_absent(self):
+        for method in ("GET", "POST"):
+            with self.subTest(method=method):
+                response = self.client.request(method, "/sync/articles")
+                self.assertEqual(response.status_code, 404)
 
     def test_cloud_push_with_token_and_no_expected_headers_requires_signature_and_warns(self):
         body = json.dumps(
@@ -1308,9 +1288,8 @@ class CallbackDashboardTests(unittest.TestCase):
             "https://example.com:99999/relay",
             "https://:8080/relay",
         ):
-            with self.assertRaises(RuntimeError) as caught:
-                wechat_app._validate_forward_url(bad, env_name="WECHAT_ARTICLE_INGEST_URL")
-            self.assertIn("WECHAT_ARTICLE_INGEST_URL", str(caught.exception))
+            with self.assertRaisesRegex(RuntimeError, "WECHAT_FORWARD_URL"):
+                wechat_app._validate_forward_url(bad)
 
         for bad_num in ("nan", "inf", "-inf"):
             with patch.dict(os.environ, {"TEST_FLOAT_ENV": bad_num}):
@@ -1384,31 +1363,6 @@ class CallbackDashboardTests(unittest.TestCase):
         wechat_app._invalidate_access_token_if_matches("fresh-token")
         self.assertIsNone(wechat_app._ACCESS_TOKEN)
 
-    def test_fetch_wechat_articles_page_separates_credentials_from_invalid_json(self):
-        with (
-            patch.object(wechat_app, "_APP_ID", ""),
-            patch.object(wechat_app, "_APP_SECRET", ""),
-        ):
-            with self.assertRaises(wechat_app._WeChatArticleSyncError) as cred_err:
-                wechat_app._fetch_wechat_articles_page(
-                    source="freepublish", offset=0, count=5, use_open_api=False
-                )
-        self.assertEqual(cred_err.exception.status_code, 503)
-        self.assertEqual(cred_err.exception.code, "wechat_credentials_error")
-
-        with patch.object(
-            wechat_app,
-            "_request_json",
-            side_effect=json.JSONDecodeError("secret raw response body", "raw", 0),
-        ):
-            with self.assertRaises(wechat_app._WeChatArticleSyncError) as json_err:
-                wechat_app._fetch_wechat_articles_page(
-                    source="freepublish", offset=0, count=5, use_open_api=True
-                )
-        self.assertEqual(json_err.exception.status_code, 502)
-        self.assertEqual(json_err.exception.code, "wechat_api_invalid_response")
-        self.assertNotIn("secret raw response body", str(json_err.exception))
-
     def test_dashboard_sets_x_frame_options_deny(self):
         response = self.client.request("GET", "/")
         self.assertEqual(response.status_code, 200)
@@ -1443,7 +1397,7 @@ class CallbackDashboardTests(unittest.TestCase):
             )
             self.assertEqual((disabled.status_code, disabled.text), (200, "ok"))
 
-    def test_debug_rag_and_sync_articles_enforce_bounded_streaming_body(self):
+    def test_debug_rag_enforces_bounded_streaming_body(self):
         async def stream_request(path: str, chunks: list[bytes], token: str) -> tuple[int, int]:
             response_start = {}
             chunks_delivered = 0
@@ -1502,20 +1456,6 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertLess(debug_reads, len(big_chunks))
         self.assertEqual(bad_debug.status_code, 400)
 
-        with patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-tok"):
-            sync_status, sync_reads = asyncio.run(
-                stream_request("/sync/articles", big_chunks, "sync-tok")
-            )
-            bad_sync = self.client.request(
-                "POST",
-                "/sync/articles",
-                body=b"{invalid json",
-                headers={"authorization": "Bearer sync-tok"},
-            )
-        self.assertEqual(sync_status, 413)
-        self.assertLess(sync_reads, len(big_chunks))
-        self.assertEqual(bad_sync.status_code, 400)
-
     def test_upstream_response_cap_and_boolean_errcode_rejection(self):
         class OversizedResponse:
             status = 200
@@ -1533,9 +1473,12 @@ class CallbackDashboardTests(unittest.TestCase):
                 return self._payload if size < 0 else self._payload[:size]
 
         oversized = b"x" * (1024 + 5)
-        with patch.object(wechat_app, "urlopen", return_value=OversizedResponse(oversized)):
+        with (
+            patch.object(wechat_app, "MAX_UPSTREAM_JSON_BYTES", 1024),
+            patch.object(wechat_app, "urlopen", return_value=OversizedResponse(oversized)),
+        ):
             with self.assertRaises(ValueError):
-                wechat_app._request_json("https://api.weixin.qq.com/cgi-bin/token", max_bytes=1024)
+                wechat_app._request_json("https://api.weixin.qq.com/cgi-bin/token")
 
         with (
             patch.object(wechat_app, "_FORWARD_URL", "https://receiver.invalid/relay/wechat"),
@@ -1545,14 +1488,6 @@ class CallbackDashboardTests(unittest.TestCase):
             ok, parsed = wechat_app._forward_callback({"msg_type": "text", "transport": "cloud"})
         self.assertIsNone(ok)
         self.assertIsNone(parsed)
-
-        with (
-            patch.object(wechat_app, "MAX_UPSTREAM_JSON_BYTES", 64),
-            patch.object(wechat_app, "_forward_urlopen", return_value=OversizedResponse(b"a" * 100)),
-        ):
-            with self.assertRaises(wechat_app._WeChatArticleSyncError) as batch_err:
-                wechat_app._forward_article_batch("https://receiver.invalid/relay/articles/ingest", {})
-        self.assertEqual(batch_err.exception.code, "backend_ingest_invalid_response")
 
         # Boolean errcode=False must NOT be accepted as 0.
         with (
@@ -1566,17 +1501,6 @@ class CallbackDashboardTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 wechat_app._get_access_token()
-
-        with patch.object(
-            wechat_app,
-            "_request_json",
-            return_value={"errcode": False, "item": []},
-        ):
-            with self.assertRaises(wechat_app._WeChatArticleSyncError) as bool_err:
-                wechat_app._fetch_wechat_articles_page(
-                    source="freepublish", offset=0, count=5, use_open_api=True
-                )
-        self.assertEqual(bool_err.exception.code, "wechat_api_invalid_response")
 
     def test_standalone_rag_skips_blank_question_or_empty_sender(self):
         class SpyResponder:
@@ -1593,182 +1517,6 @@ class CallbackDashboardTests(unittest.TestCase):
         self.assertEqual((r2.status_code, r2.text), (200, "success"))
         answer_task.assert_not_awaited()
         self.assertEqual(wechat_app._recent_messages(), [])
-
-    def test_sync_articles_bounds_forwarded_wx_headers(self):
-        captured_wx_headers = {}
-
-        def fake_sync(**kwargs):
-            captured_wx_headers.update(kwargs.get("wx_headers") or {})
-            return {"ok": True}
-
-        headers = {"authorization": "Bearer sync-tok"}
-        for idx in range(40):
-            headers[f"x-wx-custom-{idx}"] = "v" * 700
-
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-tok"),
-            patch.object(wechat_app, "_sync_wechat_articles", side_effect=fake_sync),
-        ):
-            res = self.client.request("POST", "/sync/articles", body=b"{}", headers=headers)
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(len(captured_wx_headers), 32)
-        self.assertTrue(all(len(val) <= 512 for val in captured_wx_headers.values()))
-
-    def test_sync_rejects_concurrent_writes_until_cancelled_requests_worker_exits(self):
-        release = threading.Event()
-        loop = None
-        started = None
-
-        def forward_batch(target_url, payload):
-            if payload["origin_source"] == "freepublish":
-                loop.call_soon_threadsafe(started.set)
-                if not release.wait(timeout=5):
-                    raise AssertionError("article sync worker was not released")
-                raise wechat_app._WeChatArticleSyncError("synthetic ingest failure")
-            return {"ok": True, "created": 1}
-
-        headers = {"authorization": "Bearer sync-tok"}
-        other_body = b'{"source":"material"}'
-
-        async def exercise():
-            nonlocal loop, started
-            loop = asyncio.get_running_loop()
-            started = asyncio.Event()
-            active = asyncio.create_task(self.client.async_request(
-                "POST", "/sync/articles", headers=headers,
-            ))
-            try:
-                await asyncio.wait_for(started.wait(), timeout=2)
-                concurrent = await asyncio.wait_for(self.client.async_request(
-                    "POST", "/sync/articles",
-                    body=b'{"source":"material","dry_run":true}', headers=headers,
-                ), timeout=2)
-                self.assertEqual(concurrent.status_code, 409)
-                self.assertEqual(json.loads(concurrent.text)["detail"]["code"], "article_sync_in_progress")
-
-                active.cancel()
-                with self.assertRaises(asyncio.CancelledError):
-                    await active
-                still_running = await asyncio.wait_for(self.client.async_request(
-                    "POST", "/sync/articles", body=other_body, headers=headers,
-                ), timeout=2)
-                self.assertEqual(still_running.status_code, 409)
-            finally:
-                release.set()
-
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-tok"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "http://127.0.0.1:8000/relay/articles/ingest"),
-            patch.object(wechat_app, "_fetch_wechat_articles_page", return_value={
-                "item": [{"content": {"news_item": [{"title": "测试通知"}]}}],
-            }),
-            patch.object(wechat_app, "_forward_article_batch", side_effect=forward_batch),
-        ):
-            # asyncio.run joins the cancelled request's worker before the retry.
-            asyncio.run(exercise())
-            retry = self.client.request("POST", "/sync/articles", body=other_body, headers=headers)
-        self.assertEqual(retry.status_code, 200)
-        self.assertEqual(json.loads(retry.text)["created"], 1)
-
-    def test_fallback_article_sync_uses_independent_config(self):
-        ingest_url = "https://articles.invalid/relay/articles/ingest"
-        article = {
-            "article_id": "article-1",
-            "content": {"news_item": [{"title": "测试通知", "content": "<p>正文</p>"}]},
-        }
-        page = io.BytesIO(json.dumps({"total_count": 1, "item": [article]}).encode("utf-8"))
-        receipt = io.BytesIO(b'{"ok":true,"created":1,"total_stored":1}')
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-token"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_URL", ingest_url),
-            patch.object(wechat_app, "_ARTICLE_INGEST_TOKEN", "article-ingest-token"),
-            patch.object(wechat_app, "_FORWARD_URL", "https://callbacks.invalid/relay/wechat"),
-            patch.object(wechat_app, "_FORWARD_TOKEN", "callback-token"),
-            patch.object(wechat_app, "urlopen", return_value=page) as fetcher,
-            patch.object(wechat_app, "_forward_urlopen", return_value=receipt) as upstream,
-        ):
-            response = self.client.request(
-                "POST", "/sync/articles", body=b'{"use_open_api":true}',
-                headers={"authorization": "Bearer sync-token"},
-            )
-
-        self.assertEqual(response.status_code, 200)
-        summary = json.loads(response.text)
-        self.assertTrue(summary["ok"])
-        self.assertEqual(summary["articles_fetched"], 1)
-        self.assertEqual(summary["batches_forwarded"], 1)
-        self.assertEqual(summary["created"], 1)
-        self.assertEqual(summary["total_stored"], 1)
-
-        fetch = fetcher.call_args.args[0]
-        ingest = upstream.call_args.args[0]
-        self.assertEqual(fetch.full_url, "http://api.weixin.qq.com/cgi-bin/freepublish/batchget")
-        self.assertEqual(ingest.full_url, ingest_url)
-        self.assertEqual(ingest.get_header("Authorization"), "Bearer article-ingest-token")
-        self.assertEqual(json.loads(ingest.data)["items"], [article])
-
-    def test_sync_articles_rejects_a_negative_ingest_receipt(self):
-        receipt = io.BytesIO(b'{"ok":false}')
-        receipt.status = 200
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-token"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
-            patch.object(
-                wechat_app, "_request_json",
-                return_value={
-                    "total_count": 1,
-                    "item": [{"article_id": "article-1", "content": {"news_item": [{"title": "测试通知"}]}}],
-                },
-            ),
-            patch.object(wechat_app, "_forward_urlopen", return_value=receipt),
-        ):
-            response = self.client.request(
-                "POST", "/sync/articles", body=b'{"use_open_api":true}',
-                headers={"authorization": "Bearer sync-token"},
-            )
-        self.assertEqual(response.status_code, 502)
-        self.assertEqual(json.loads(response.text)["detail"]["code"], "backend_ingest_invalid_response")
-
-    def test_forward_article_batch_prefers_article_ingest_token_over_forward_token(self):
-        captured_headers: list[dict[str, str]] = []
-
-        class OkResponse:
-            status = 200
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                return False
-
-            def read(self, size: int = -1):
-                data = b'{"ok":true,"created":1}'
-                return data if size < 0 else data[:size]
-
-        def fake_urlopen(req, timeout=None):
-            captured_headers.append(dict(req.header_items()))
-            return OkResponse()
-
-        with (
-            patch.object(wechat_app, "_FORWARD_TOKEN", "ingest-only-token"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_TOKEN", "admin-article-token"),
-            patch.object(wechat_app, "_forward_urlopen", side_effect=fake_urlopen),
-        ):
-            result = wechat_app._forward_article_batch(
-                "https://receiver.invalid/relay/articles/ingest", {"items": []}
-            )
-        self.assertEqual(result, {"ok": True, "created": 1})
-        self.assertEqual(captured_headers[-1].get("Authorization"), "Bearer admin-article-token")
-
-        with (
-            patch.object(wechat_app, "_FORWARD_TOKEN", "shared-forward-token"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_TOKEN", ""),
-            patch.object(wechat_app, "_forward_urlopen", side_effect=fake_urlopen),
-        ):
-            wechat_app._forward_article_batch(
-                "https://receiver.invalid/relay/articles/ingest", {"items": []}
-            )
-        self.assertEqual(captured_headers[-1].get("Authorization"), "Bearer shared-forward-token")
 
 
 if __name__ == "__main__":

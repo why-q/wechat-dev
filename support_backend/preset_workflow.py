@@ -97,7 +97,7 @@ _MAX_RESPONSE_BYTES = 1 * 1024 * 1024
 _MAX_ERROR_BYTES = 4096
 
 
-_NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True)
+_NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True, http_loopback_only=True)
 
 
 def _extract_json_dict(raw_content: str) -> dict[str, Any]:

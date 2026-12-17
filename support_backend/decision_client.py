@@ -33,7 +33,7 @@ def _validate_timeout_seconds(timeout_seconds: object) -> float:
     return float(timeout_seconds)
 
 
-_NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True)
+_NO_REDIRECT_OPENER = build_ssrf_safe_opener(no_redirect=True, http_loopback_only=True)
 
 
 def _parse_retry_after_header(headers: Any) -> float | None:

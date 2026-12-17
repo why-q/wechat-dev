@@ -22,7 +22,7 @@ from functools import partial
 from ipaddress import IPv6Address, ip_address
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener, urlopen
 
 from defusedxml import ElementTree as SafeET
@@ -88,19 +88,18 @@ def _is_loopback_authority(authority: str) -> bool:
     return host.lower().rstrip(".") == "localhost" or _is_loopback_ip(host.strip("[]"))
 
 
-def _validate_forward_url(url: str, *, env_name: str = "WECHAT_FORWARD_URL") -> str:
+def _validate_forward_url(url: str) -> str:
     cleaned = url.strip()
     if not cleaned:
         return ""
+    invalid_url = "WECHAT_FORWARD_URL must be a valid http or https URL without credentials"
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        raise RuntimeError(f"{env_name} must be a valid http or https URL without credentials")
+        raise RuntimeError(invalid_url)
     try:
         parsed = urlsplit(cleaned)
         _ = parsed.port
     except ValueError:
-        raise RuntimeError(
-            f"{env_name} must be a valid http or https URL without credentials"
-        ) from None
+        raise RuntimeError(invalid_url) from None
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.netloc
@@ -109,9 +108,9 @@ def _validate_forward_url(url: str, *, env_name: str = "WECHAT_FORWARD_URL") -> 
         or parsed.password
         or "@" in parsed.netloc
     ):
-        raise RuntimeError(f"{env_name} must be a valid http or https URL without credentials")
+        raise RuntimeError(invalid_url)
     if parsed.scheme == "http" and not _is_loopback_authority(parsed.netloc):
-        raise RuntimeError(f"{env_name} must use HTTPS unless the destination is loopback")
+        raise RuntimeError("WECHAT_FORWARD_URL must use HTTPS unless the destination is loopback")
     return cleaned
 
 
@@ -136,9 +135,7 @@ def _resolve_runtime_modes(forward_url: str, token: str) -> tuple[bool, bool, bo
 _TOKEN = os.environ.get("WECHAT_TOKEN", "")
 _APP_ID = os.environ.get("WECHAT_APP_ID", "")
 _APP_SECRET = os.environ.get("WECHAT_APP_SECRET", "")
-_FORWARD_URL = _validate_forward_url(
-    os.environ.get("WECHAT_FORWARD_URL", ""), env_name="WECHAT_FORWARD_URL"
-)
+_FORWARD_URL = _validate_forward_url(os.environ.get("WECHAT_FORWARD_URL", ""))
 _FORWARD_TOKEN = os.environ.get("WECHAT_FORWARD_TOKEN", "")
 _FORWARD_TIMEOUT_SECONDS = _env_float(
     "WECHAT_FORWARD_TIMEOUT_SECONDS", 3.0, min_value=0.2, max_value=4.5
@@ -153,19 +150,6 @@ _CLOUD_EXPECTED_SOURCE = os.environ.get("WECHAT_CLOUD_EXPECTED_SOURCE", "").stri
 _CLOUD_EXPECTED_ENV = os.environ.get("WECHAT_CLOUD_EXPECTED_ENV", "").strip()
 _CLOUD_EXPECTED_APPID = os.environ.get("WECHAT_CLOUD_EXPECTED_APPID", "").strip()
 _WECHAT_OPEN_API_ENABLED = _env_flag("WECHAT_OPEN_API_ENABLED", False)
-_ARTICLE_SYNC_TOKEN = os.environ.get("WECHAT_ARTICLE_SYNC_TOKEN", "").strip()
-_ARTICLE_INGEST_TOKEN = os.environ.get("WECHAT_ARTICLE_INGEST_TOKEN", "").strip()
-_ARTICLE_INGEST_URL = _validate_forward_url(
-    os.environ.get("WECHAT_ARTICLE_INGEST_URL", ""), env_name="WECHAT_ARTICLE_INGEST_URL"
-)
-_ARTICLE_SYNC_TIMEOUT_SECONDS = _env_float(
-    "WECHAT_ARTICLE_SYNC_TIMEOUT_SECONDS", 30.0, min_value=1.0, max_value=120.0
-)
-_ARTICLE_API_TIMEOUT_SECONDS = _env_float(
-    "WECHAT_ARTICLE_API_TIMEOUT_SECONDS", 15.0, min_value=1.0, max_value=60.0
-)
-# The relay and its Nginx route both cap article ingest bodies at 8 MiB.
-_MAX_ARTICLE_INGEST_BODY_BYTES = 8 * 1024 * 1024
 _RAG_DEBUG_TOKEN = os.environ.get("RAG_DEBUG_TOKEN", "")
 _SIGNATURE_MAX_AGE_SECONDS = _env_int(
     "WECHAT_SIGNATURE_MAX_AGE_SECONDS", 300, min_value=0, max_value=86400
@@ -175,9 +159,7 @@ if not _TOKEN and not _CLOUD_PUSH_ENABLED:
 
 MAX_BODY_BYTES = 256 * 1024
 MAX_DEBUG_BODY_BYTES = 64 * 1024
-MAX_SYNC_BODY_BYTES = 64 * 1024
 MAX_UPSTREAM_JSON_BYTES = 1 * 1024 * 1024
-MAX_UPSTREAM_RESPONSE_BYTES = 16 * 1024 * 1024
 _HEADERS = {"Cache-Control": "no-store"}
 _DASHBOARD_HEADERS = {
     **_HEADERS,
@@ -268,7 +250,6 @@ _ACCESS_TOKEN_LOCK = threading.Lock()
 _ACCESS_TOKEN: str | None = None
 _ACCESS_TOKEN_EXPIRES_AT = 0.0
 _MESSAGE_LOCK = threading.Lock()
-_ARTICLE_SYNC_LOCK = threading.Lock()
 
 
 def _rag_failure_details(exc: Exception, fallback_code: str) -> tuple[str, str, str]:
@@ -411,27 +392,15 @@ def _read_bounded_response(response, max_bytes: int) -> bytes:
     return raw
 
 
-def _request_json(
-    url: str,
-    payload: dict[str, object] | None = None,
-    *,
-    timeout: float = _HTTP_TIMEOUT_SECONDS,
-    max_bytes: int | None = None,
-) -> dict[str, object]:
+def _request_json(url: str, payload: dict[str, object] | None = None) -> dict[str, object]:
     headers = {"Accept": "application/json"}
     data = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"
-    if max_bytes is None:
-        parsed_path = urlsplit(url).path
-        if parsed_path.startswith(("/cgi-bin/freepublish/", "/cgi-bin/material/")):
-            max_bytes = MAX_UPSTREAM_RESPONSE_BYTES
-        else:
-            max_bytes = MAX_UPSTREAM_JSON_BYTES
     request = URLRequest(url, data=data, headers=headers)
-    with urlopen(request, timeout=timeout) as response:
-        raw = _read_bounded_response(response, max_bytes)
+    with urlopen(request, timeout=_HTTP_TIMEOUT_SECONDS) as response:
+        raw = _read_bounded_response(response, MAX_UPSTREAM_JSON_BYTES)
         result = json.loads(raw.decode("utf-8"))
     if not isinstance(result, dict):
         raise ValueError("WeChat API returned a non-object response")
@@ -480,14 +449,8 @@ def _get_access_token() -> str:
         return token
 
 
-def _resolve_open_api_mode(override: bool | None = None) -> bool:
-    if override is not None:
-        return override
-    if _WECHAT_OPEN_API_ENABLED:
-        return True
-    if _CLOUD_PUSH_ENABLED and not (_APP_ID and _APP_SECRET):
-        return True
-    return False
+def _resolve_open_api_mode() -> bool:
+    return _WECHAT_OPEN_API_ENABLED or (_CLOUD_PUSH_ENABLED and not (_APP_ID and _APP_SECRET))
 
 
 def _send_customer_message(
@@ -1043,7 +1006,7 @@ _FORWARD_DEFINITE_REJECTION_STATUSES = frozenset({400, 401, 403, 404, 405, 413, 
 
 
 def _forward_callback(envelope: dict[str, object]) -> tuple[bool | None, dict[str, object] | None]:
-    target_url = _validate_forward_url(_FORWARD_URL, env_name="WECHAT_FORWARD_URL")
+    target_url = _validate_forward_url(_FORWARD_URL)
     if not target_url:
         return True, None
     safe_type = _safe_msg_type(str(envelope.get("msg_type", "")))
@@ -1136,394 +1099,6 @@ def _forward_callback(envelope: dict[str, object]) -> tuple[bool | None, dict[st
         duration_ms,
     )
     return True, parsed_response
-
-
-class _WeChatArticleSyncError(RuntimeError):
-    def __init__(
-        self,
-        message: str,
-        *,
-        code: str = "article_sync_error",
-        status_code: int = 502,
-        errcode: int | None = None,
-        next_offset: int | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status_code = status_code
-        self.errcode = errcode
-        self.next_offset = next_offset
-
-
-def _resolve_article_ingest_url() -> str:
-    explicit = _validate_forward_url(_ARTICLE_INGEST_URL, env_name="WECHAT_ARTICLE_INGEST_URL")
-    if explicit:
-        return explicit
-    forward_url = _validate_forward_url(_FORWARD_URL, env_name="WECHAT_FORWARD_URL")
-    if not forward_url:
-        return ""
-    parsed = urlsplit(forward_url)
-    return urlunsplit((parsed.scheme, parsed.netloc, "/relay/articles/ingest", "", ""))
-
-
-def _fetch_wechat_articles_page(
-    *,
-    source: str,
-    offset: int,
-    count: int,
-    use_open_api: bool,
-) -> dict[str, object]:
-    if source == "freepublish":
-        api_path = "/cgi-bin/freepublish/batchget"
-        body: dict[str, object] = {"offset": offset, "count": count, "no_content": 0}
-    elif source == "material":
-        api_path = "/cgi-bin/material/batchget_material"
-        body = {"type": "news", "offset": offset, "count": count}
-    else:
-        raise _WeChatArticleSyncError(
-            "source must be 'freepublish' or 'material'",
-            code="invalid_source",
-            status_code=422,
-        )
-
-    max_attempts = 1 if use_open_api else 2
-    for attempt in range(max_attempts):
-        access_token = ""
-        if use_open_api:
-            url = f"http://api.weixin.qq.com{api_path}"
-        else:
-            try:
-                access_token = _get_access_token()
-            except _WeChatCredentialsError:
-                raise _WeChatArticleSyncError(
-                    "WeChat credentials unavailable",
-                    code="wechat_credentials_error",
-                    status_code=503,
-                ) from None
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-                raise _WeChatArticleSyncError(
-                    "WeChat access token request returned an invalid response",
-                    code="wechat_api_invalid_response",
-                    status_code=502,
-                ) from None
-            except Exception as exc:
-                raise _WeChatArticleSyncError(
-                    f"WeChat access token request failed ({type(exc).__name__})",
-                    code="wechat_api_transport_error",
-                    status_code=502,
-                ) from None
-            query = urlencode({"access_token": access_token})
-            url = f"https://api.weixin.qq.com{api_path}?{query}"
-
-        try:
-            result = _request_json(url, body, timeout=_ARTICLE_API_TIMEOUT_SECONDS)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            raise _WeChatArticleSyncError(
-                "WeChat article API returned invalid JSON",
-                code="wechat_api_invalid_response",
-                status_code=502,
-            ) from None
-        except Exception as exc:
-            raise _WeChatArticleSyncError(
-                f"WeChat article API request failed ({type(exc).__name__})",
-                code="wechat_api_transport_error",
-                status_code=502,
-            ) from None
-
-        errcode = result.get("errcode", 0)
-        if (
-            not use_open_api
-            and type(errcode) is int
-            and errcode in _RETRYABLE_TOKEN_ERRCODES
-            and attempt == 0
-        ):
-            _invalidate_access_token_if_matches(access_token)
-            continue
-        if type(errcode) is not int:
-            raise _WeChatArticleSyncError(
-                "WeChat article API returned an invalid error code",
-                code="wechat_api_invalid_response",
-                status_code=502,
-            )
-        if errcode != 0:
-            raise _WeChatArticleSyncError(
-                f"WeChat API rejected request: errcode={errcode}",
-                code="wechat_api_rejected",
-                status_code=502,
-                errcode=errcode,
-            )
-        return result
-    raise _WeChatArticleSyncError(
-        "WeChat article API retry exhausted",
-        code="wechat_api_transport_error",
-        status_code=502,
-    )
-
-
-def _encode_article_json(value: object) -> bytes:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-
-def _forward_article_batch(target_url: str, payload: dict[str, object]) -> dict[str, object]:
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "Accept": "application/json",
-        "User-Agent": "WeChatRelay/1.0",
-    }
-    ingest_token = _ARTICLE_INGEST_TOKEN or _FORWARD_TOKEN
-    if ingest_token:
-        headers["Authorization"] = f"Bearer {ingest_token}"
-    data = _encode_article_json(payload)
-    req = URLRequest(target_url, data=data, headers=headers, method="POST")
-    try:
-        with _forward_urlopen(req, timeout=_ARTICLE_SYNC_TIMEOUT_SECONDS) as response:
-            status = getattr(response, "status", 200)
-            raw_body = _read_bounded_response(response, MAX_UPSTREAM_JSON_BYTES)
-    except HTTPError as exc:
-        raise _WeChatArticleSyncError(
-            f"Backend article ingest rejected batch with HTTP {exc.code}",
-            code="backend_ingest_http_error",
-            status_code=502,
-        ) from None
-    except ValueError:
-        raise _WeChatArticleSyncError(
-            "Backend article ingest response exceeded size limit",
-            code="backend_ingest_invalid_response",
-            status_code=502,
-        ) from None
-    except Exception as exc:
-        raise _WeChatArticleSyncError(
-            f"Backend article ingest request failed ({type(exc).__name__})",
-            code="backend_ingest_transport_error",
-            status_code=502,
-        ) from None
-
-    if not (200 <= status < 300):
-        raise _WeChatArticleSyncError(
-            f"Backend article ingest returned unexpected HTTP {status}",
-            code="backend_ingest_http_error",
-            status_code=502,
-        )
-    try:
-        decoded = json.loads(raw_body.decode("utf-8"))
-    except ValueError:
-        raise _WeChatArticleSyncError(
-            "Backend article ingest returned invalid JSON",
-            code="backend_ingest_invalid_response",
-            status_code=502,
-        ) from None
-    if not isinstance(decoded, dict) or decoded.get("ok") is not True:
-        raise _WeChatArticleSyncError(
-            "Backend article ingest did not confirm acceptance",
-            code="backend_ingest_invalid_response",
-            status_code=502,
-        )
-    return decoded
-
-
-def _int_counter(mapping: dict[str, object], key: str) -> int:
-    value = mapping.get(key)
-    return value if type(value) is int and value >= 0 else 0
-
-
-def _validate_and_count_news_items(items: list[object], *, offset: int) -> int:
-    total = 0
-    for index, entry in enumerate(items):
-        if not isinstance(entry, dict):
-            raise _WeChatArticleSyncError(
-                f"WeChat article API returned a non-object item[{index}]",
-                code="wechat_api_invalid_response",
-                next_offset=offset,
-            )
-        content = entry.get("content")
-        news_items = content.get("news_item") if isinstance(content, dict) else None
-        if not isinstance(news_items, list) or not news_items:
-            raise _WeChatArticleSyncError(
-                f"WeChat article API returned an invalid item[{index}].content.news_item list",
-                code="wechat_api_invalid_response",
-                next_offset=offset,
-            )
-        for news_index, news in enumerate(news_items):
-            if not isinstance(news, dict):
-                raise _WeChatArticleSyncError(
-                    f"WeChat article API returned a non-object item[{index}].content.news_item[{news_index}]",
-                    code="wechat_api_invalid_response",
-                    next_offset=offset,
-                )
-        total += len(news_items)
-    return total
-
-
-def _sync_wechat_articles(
-    *,
-    source: str = "freepublish",
-    start_offset: int = 0,
-    page_size: int = 20,
-    max_pages: int = 50,
-    forward_batch_size: int = 5,
-    dry_run: bool = False,
-    use_open_api: bool | None = None,
-    wx_headers: dict[str, str] | None = None,
-) -> dict[str, object]:
-    started_at = time.monotonic()
-    open_api_mode = _resolve_open_api_mode(use_open_api)
-    mode_label = "cloud_open_api" if open_api_mode else "access_token_api"
-    ingest_url = "" if dry_run else _resolve_article_ingest_url()
-    if not dry_run and not ingest_url:
-        raise _WeChatArticleSyncError(
-            "WECHAT_ARTICLE_INGEST_URL or WECHAT_FORWARD_URL must be configured",
-            code="ingest_url_missing",
-            status_code=503,
-        )
-
-    sync_run_id = f"sync-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{int(time.time() * 1000) % 100000:05d}"
-    offset = start_offset
-    total_count = 0
-    pages_fetched = 0
-    items_fetched = 0
-    articles_fetched = 0
-    batches_forwarded = 0
-    created = 0
-    updated = 0
-    unchanged = 0
-    skipped = 0
-    total_stored = 0
-
-    _LOGGER.info(
-        "WeChat article sync started: run_id=%s source=%s mode=%s start_offset=%d page_size=%d max_pages=%d dry_run=%s",
-        sync_run_id,
-        source,
-        mode_label,
-        start_offset,
-        page_size,
-        max_pages,
-        str(dry_run).lower(),
-    )
-
-    bounded_wx_headers: dict[str, str] = {}
-    if wx_headers:
-        for key, value in wx_headers.items():
-            if isinstance(key, str) and isinstance(value, str):
-                bounded_wx_headers[key.lower()[:128]] = value[:512]
-                if len(bounded_wx_headers) >= 32:
-                    break
-
-    while pages_fetched < max_pages:
-        page = _fetch_wechat_articles_page(
-            source=source,
-            offset=offset,
-            count=page_size,
-            use_open_api=open_api_mode,
-        )
-        items = page.get("item")
-        if not isinstance(items, list):
-            raise _WeChatArticleSyncError(
-                "WeChat article API returned an invalid item list",
-                code="wechat_api_invalid_response",
-                next_offset=offset,
-            )
-        pages_fetched += 1
-        raw_total = page.get("total_count")
-        if type(raw_total) is int and raw_total >= 0:
-            total_count = raw_total
-        if not items:
-            break
-
-        # Validate the whole page before the first batch can reach the archive.
-        articles_fetched += _validate_and_count_news_items(items, offset=offset)
-        items_fetched += len(items)
-
-        item_sizes = [len(_encode_article_json(item)) for item in items]
-        chunk_end = 0
-        while chunk_end < len(items):
-            chunk_start = chunk_end
-            batch_offset = offset + chunk_start
-            batch_payload: dict[str, object] = {
-                "schema_version": 1,
-                "origin_source": source,
-                "sync_run_id": sync_run_id,
-                "page_offset": batch_offset,
-                "total_count": total_count,
-                "items": [],
-            }
-            if bounded_wx_headers:
-                batch_payload["wx_headers"] = bounded_wx_headers
-            # The envelope already includes the list brackets. Only items and commas are missing.
-            body_bytes = len(_encode_article_json(batch_payload))
-            count_limit = min(chunk_start + forward_batch_size, len(items))
-            while chunk_end < count_limit:
-                candidate_bytes = body_bytes + item_sizes[chunk_end] + (chunk_end > chunk_start)
-                if candidate_bytes > _MAX_ARTICLE_INGEST_BODY_BYTES:
-                    if chunk_end == chunk_start:
-                        raise _WeChatArticleSyncError(
-                            f"WeChat article item at offset {batch_offset} needs {candidate_bytes} bytes "
-                            f"but archive requests are limited to {_MAX_ARTICLE_INGEST_BODY_BYTES} bytes",
-                            code="article_item_too_large",
-                            next_offset=batch_offset,
-                        )
-                    break
-                body_bytes = candidate_bytes
-                chunk_end += 1
-
-            if dry_run:
-                continue
-            batch_payload["items"] = items[chunk_start:chunk_end]
-            try:
-                ingest_result = _forward_article_batch(ingest_url, batch_payload)
-            except _WeChatArticleSyncError as exc:
-                exc.next_offset = batch_offset
-                raise
-            batches_forwarded += 1
-            created += _int_counter(ingest_result, "created")
-            updated += _int_counter(ingest_result, "updated")
-            unchanged += _int_counter(ingest_result, "unchanged")
-            skipped += _int_counter(ingest_result, "skipped")
-            if type(ingest_result.get("total_stored")) is int:
-                total_stored = ingest_result["total_stored"]
-
-        offset += len(items)
-        if total_count and offset >= total_count:
-            break
-        if len(items) < page_size:
-            break
-
-    has_more = bool(total_count and offset < total_count)
-    duration_ms = round((time.monotonic() - started_at) * 1000)
-    _LOGGER.info(
-        "WeChat article sync finished: run_id=%s source=%s pages=%d items=%d articles=%d batches=%d created=%d updated=%d unchanged=%d skipped=%d has_more=%s duration_ms=%d",
-        sync_run_id,
-        source,
-        pages_fetched,
-        items_fetched,
-        articles_fetched,
-        batches_forwarded,
-        created,
-        updated,
-        unchanged,
-        skipped,
-        str(has_more).lower(),
-        duration_ms,
-    )
-    return {
-        "ok": True,
-        "sync_run_id": sync_run_id,
-        "source": source,
-        "mode": mode_label,
-        "dry_run": dry_run,
-        "total_count": total_count,
-        "pages_fetched": pages_fetched,
-        "items_fetched": items_fetched,
-        "articles_fetched": articles_fetched,
-        "batches_forwarded": batches_forwarded,
-        "created": created,
-        "updated": updated,
-        "unchanged": unchanged,
-        "skipped": skipped,
-        "total_stored": total_stored,
-        "next_offset": offset,
-        "has_more": has_more,
-        "duration_ms": duration_ms,
-    }
 
 
 async def _read_bounded_body(
@@ -1630,104 +1205,6 @@ async def debug_rag_query(request: Request) -> JSONResponse:
             {"code": code, "message": message},
         ) from None
     return JSONResponse({"answer": answer}, headers=_HEADERS)
-
-
-@app.post("/sync/articles", response_class=JSONResponse)
-async def sync_wechat_articles(request: Request) -> JSONResponse:
-    expected_token = _ARTICLE_SYNC_TOKEN
-    if not expected_token:
-        raise HTTPException(404, "not found")
-    scheme, separator, supplied_token = request.headers.get("authorization", "").partition(" ")
-    if (
-        scheme.lower() != "bearer"
-        or not separator
-        or not supplied_token
-        or not hmac.compare_digest(supplied_token.encode("utf-8"), expected_token.encode("utf-8"))
-    ):
-        raise HTTPException(
-            401,
-            "invalid bearer token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    raw_body = await _read_bounded_body(
-        request, MAX_SYNC_BODY_BYTES, too_large_detail="sync request body too large"
-    )
-    if raw_body.strip():
-        try:
-            payload = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            raise HTTPException(400, "invalid JSON") from None
-        if not isinstance(payload, dict):
-            raise HTTPException(422, "JSON object required")
-    else:
-        payload = {}
-
-    source = payload.get("source", "freepublish")
-    if not isinstance(source, str) or source.strip().lower() not in {"freepublish", "material"}:
-        raise HTTPException(422, "source must be 'freepublish' or 'material'")
-    source = source.strip().lower()
-
-    start_offset = payload.get("start_offset", 0)
-    page_size = payload.get("page_size", 20)
-    max_pages = payload.get("max_pages", 50)
-    forward_batch_size = payload.get("forward_batch_size", 5)
-    dry_run = payload.get("dry_run", False)
-    use_open_api = payload.get("use_open_api", None)
-
-    if type(start_offset) is not int or start_offset < 0:
-        raise HTTPException(422, "start_offset must be a non-negative integer")
-    if type(page_size) is not int or not (1 <= page_size <= 20):
-        raise HTTPException(422, "page_size must be an integer between 1 and 20")
-    if type(max_pages) is not int or not (1 <= max_pages <= 500):
-        raise HTTPException(422, "max_pages must be an integer between 1 and 500")
-    if type(forward_batch_size) is not int or not (1 <= forward_batch_size <= 20):
-        raise HTTPException(422, "forward_batch_size must be an integer between 1 and 20")
-    if type(dry_run) is not bool:
-        raise HTTPException(422, "dry_run must be a boolean")
-    if use_open_api is not None and type(use_open_api) is not bool:
-        raise HTTPException(422, "use_open_api must be a boolean or null")
-
-    wx_headers = _extract_wx_headers(request)
-
-    def run_sync() -> dict[str, object]:
-        # The worker can outlive the request, so it owns the lock until it exits.
-        if not _ARTICLE_SYNC_LOCK.acquire(blocking=False):
-            raise _WeChatArticleSyncError(
-                "Article sync already in progress",
-                code="article_sync_in_progress",
-                status_code=409,
-            )
-        try:
-            return _sync_wechat_articles(
-                source=source,
-                start_offset=start_offset,
-                page_size=page_size,
-                max_pages=max_pages,
-                forward_batch_size=forward_batch_size,
-                dry_run=dry_run,
-                use_open_api=use_open_api,
-                wx_headers=wx_headers or None,
-            )
-        finally:
-            _ARTICLE_SYNC_LOCK.release()
-
-    try:
-        summary = await asyncio.to_thread(run_sync)
-    except _WeChatArticleSyncError as exc:
-        _LOGGER.warning(
-            "WeChat article sync failed: code=%s errcode=%s",
-            exc.code,
-            exc.errcode if exc.errcode is not None else "-",
-        )
-        detail: dict[str, object] = {"code": exc.code, "message": str(exc)}
-        if exc.errcode is not None:
-            detail["errcode"] = exc.errcode
-        if exc.next_offset is not None:
-            detail["next_offset"] = exc.next_offset
-        raise HTTPException(exc.status_code, detail) from None
-
-    return JSONResponse(summary, headers=_HEADERS)
 
 
 @app.get("/wechat", response_class=PlainTextResponse)

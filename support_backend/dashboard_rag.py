@@ -10,9 +10,9 @@ Inspects all knowledge layers without invoking embedding/LLM APIs:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
-import fcntl
 import hashlib
 import inspect
 import io
@@ -22,6 +22,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import struct
 from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -35,10 +36,13 @@ from .articles import (
     _COLLAPSE_DASH_RE,
     _SAFE_SLUG_STRIP_RE,
     _TOMBSTONE_STATES,
+    _StagedArchiveBudget,
     _backup_archive_file,
+    _coerce_int,
     _normalize_article_url,
     _remove_archive_file,
     _restore_archive_file,
+    _staged_markdown_stats,
 )
 from .assets_migration import (
     resolve_active_corpus_dirs,
@@ -57,7 +61,7 @@ from .filter_rules import (
     validate_filter_rule_markdown,
 )
 from .filters import classify_message
-from .knowledge import _chunk_sections_pure_python, _open_corpus_directory
+from .knowledge import _chunk_sections_pure_python
 from .obsidian_cleaner import (
     clean_obsidian_clipper_markdown,
     safe_obsidian_output_filename,
@@ -204,8 +208,12 @@ _POLICY_CLASSIFY_KEYS = frozenset(
 HIGH_RISK_FILTER_CATEGORIES = frozenset({"emergency", "feedback", "closing_ack", "wechat_placeholder"})
 MAX_UPLOAD_FILE_BYTES = 512 * 1024
 MAX_UPLOAD_BATCH_FILES = 20
+_STAGED_ARCHIVE_FULL = "暂存目录已达容量上限，请先分流或移除暂存文档。"
 MAX_ZIP_IMPORT_FILES = 100
 MAX_ZIP_IMPORT_TOTAL_BYTES = 8 * 1024 * 1024
+_MAX_ZIP_IMPORT_DIRECTORY_BYTES = 1024 * 1024
+_MAX_ZIP_IMPORT_ENTRIES = 1024
+_ZIP_DIRECTORY_HEADER = struct.Struct("<28x3H12x")  # Filename, extra field, and comment lengths.
 
 _FILTER_CATEGORY_META: dict[str, tuple[str, str]] = {
     "emergency": ("紧急事件", "urgent"),
@@ -1404,7 +1412,7 @@ class RagBackgroundDoc:
 
 @dataclass(frozen=True)
 class RagStagedDoc:
-    """Uploaded or synced `.md` document residing in isolated staging directory."""
+    """List metadata for an uploaded or synced Markdown document."""
 
     file_name: str
     title: str
@@ -1412,11 +1420,9 @@ class RagStagedDoc:
     author: str
     published: str
     origin_source: str
-    char_count: int
+    char_count: int | None
+    byte_size: int
     empty_content: bool
-    raw_markdown: str
-    preview_chunks: tuple[RagChunkCard, ...]
-    parse_error: str = ""
 
 
 @dataclass(frozen=True)
@@ -1927,82 +1933,29 @@ def load_rag_document_inventory(
             except (OSError, UnicodeDecodeError, ValueError) as exc:
                 _LOGGER.warning("Could not read staged manifest at %s: %s", manifest_path, exc)
 
-        md_files = sorted(
-            (p for p in staged_path.glob("*.md") if p.is_file() and not p.name.startswith(".")),
-            key=lambda p: (
-                str(manifest_by_file.get(p.name, {}).get("published") or manifest_by_file.get(p.name, {}).get("update_time") or ""),
-                _safe_mtime(p),
-            ),
-            reverse=True,
-        )
-        for md_file in md_files:
-            meta = manifest_by_file.get(md_file.name, {})
-            raw_text = ""
-            fm = {}
-            body = ""
-            parse_error = ""
-            try:
-                raw_text = md_file.read_text(encoding="utf-8")
-                fm, body = split_frontmatter(raw_text)
-            except _FILE_PARSE_ERRORS as exc:
-                _LOGGER.warning("Failed to parse staged file %s: %s", md_file, exc)
-                parse_error = _describe_file_parse_error(exc)
+        def staged_sort_key(entry: tuple[str, os.stat_result]) -> tuple[str, float]:
+            name, info = entry
+            meta = manifest_by_file.get(name, {})
+            return str(meta.get("published") or meta.get("update_time") or ""), info.st_mtime
 
-            title = str(fm.get("title") or meta.get("title") or md_file.stem).strip()
-            source_url = str(fm.get("source") or meta.get("source") or "").strip()
-            author = str(fm.get("author") or meta.get("author") or "").strip()
-            published = str(
-                fm.get("published")
-                or fm.get("update_time")
-                or meta.get("published")
-                or meta.get("update_time")
-                or _format_mtime_utc8(md_file)
-            ).strip()
-            if len(published) > 16 and "T" in published:
+        for name, info in sorted(_staged_markdown_stats(staged_path), key=staged_sort_key, reverse=True):
+            meta = manifest_by_file.get(name, {})
+            published = str(meta.get("published") or meta.get("update_time") or "").strip()
+            if not published:
+                published = datetime.fromtimestamp(info.st_mtime, tz=UTC_PLUS_8).strftime("%Y-%m-%d %H:%M")
+            elif len(published) > 16 and "T" in published:
                 published = published[:10]
-            origin_source = str(
-                fm.get("origin_source") or meta.get("origin_source") or "local_file"
-            ).strip()
-            clean_body = body.strip()
-            if parse_error:
-                empty_content = True
-                preview_chunks: tuple[RagChunkCard, ...] = ()
-            else:
-                has_real_body = _has_real_staged_body(clean_body, title)
-                fm_empty = fm.get("empty_content")
-                if isinstance(fm_empty, bool):
-                    empty_content = (
-                        (fm_empty and not has_real_body)
-                        if fm_empty
-                        else (not bool(clean_body))
-                    )
-                else:
-                    empty_content = not bool(clean_body)
-                try:
-                    preview_chunks = _preview_chunks_for_markdown(
-                        clean_body,
-                        doc_title=title,
-                        file_name=md_file.name,
-                        source_url=source_url,
-                    )
-                except ValueError as exc:
-                    _LOGGER.warning("Failed to preview chunks for staged %s: %s", md_file, exc)
-                    preview_chunks = ()
-                    parse_error = _describe_file_parse_error(exc)
-                    empty_content = True
             staged_docs.append(
                 RagStagedDoc(
-                    file_name=md_file.name,
-                    title=title,
-                    source_url=source_url,
-                    author=author,
+                    file_name=name,
+                    title=str(meta.get("title") or Path(name).stem).strip(),
+                    source_url=str(meta.get("source") or "").strip(),
+                    author=str(meta.get("author") or "").strip(),
                     published=published,
-                    origin_source=origin_source,
-                    char_count=len(clean_body),
-                    empty_content=empty_content,
-                    raw_markdown=raw_text,
-                    preview_chunks=preview_chunks,
-                    parse_error=parse_error,
+                    origin_source=str(meta.get("origin_source") or "local_file").strip(),
+                    char_count=_coerce_int(meta.get("char_count")) if "char_count" in meta else None,
+                    byte_size=info.st_size,
+                    empty_content=not info.st_size or bool(meta.get("empty_content")),
                 )
             )
 
@@ -2149,9 +2102,10 @@ def save_uploaded_markdown_files(
             prepared.append((filename, "", final_text, doc_key, entry))
 
     saved_files: list[str] = []
+    archive_full = False
     if prepared:
         store = ArticleArchiveStore(root)
-        with store.locked():
+        with store.locked(), ExitStack() as rollback:
             manifest = store.load_manifest()
             targets: list[tuple[str, str, str, dict[str, Any]]] = []
             for filename, legacy_filename, final_text, doc_key, entry in prepared:
@@ -2193,23 +2147,42 @@ def save_uploaded_markdown_files(
                     "errors": errors,
                 }
 
+            budget = _StagedArchiveBudget(root)
             new_entries: dict[str, dict[str, Any]] = {}
             seen_targets: set[str] = set()
+            backups: list[Path] = []
             for filename, final_text, doc_key, entry in targets:
                 if filename in seen_targets:
                     skipped += 1
                     continue
                 seen_targets.add(filename)
-                atomic_write_text(root / filename, final_text, mode=0o600)
+                if not budget.reserve(filename, len(final_text.encode("utf-8"))):
+                    archive_full = True
+                    skipped += 1
+                    continue
+                target = root / filename
+                if target.exists() or target.is_symlink():
+                    backup = _backup_archive_file(target)
+                    backups.append(backup)
+                    rollback.callback(_restore_archive_file, backup, target)
+                else:
+                    rollback.callback(_remove_archive_file, target)
+                atomic_write_text(target, final_text, mode=0o600)
                 new_entries[doc_key] = entry
                 saved_files.append(filename)
             store.upsert_staged_entries(new_entries)
+            rollback.pop_all()
+            for backup in backups:
+                _remove_archive_file(backup)
 
+    if archive_full:
+        errors.append(_STAGED_ARCHIVE_FULL)
     return {
         "saved": len(saved_files),
         "skipped": skipped,
         "files": saved_files,
         "errors": errors,
+        "archive_full": archive_full,
     }
 
 
@@ -2303,8 +2276,8 @@ def _resolve_staged_file(staged_dir: Path, filename: str) -> Path | None:
         or not clean_name.lower().endswith(".md")
     ):
         return None
-    target = (root / clean_name).resolve()
-    if target.parent != root or not target.is_file():
+    target = root / clean_name
+    if target.is_symlink() or not target.is_file():
         return None
     return target
 
@@ -2539,12 +2512,9 @@ def save_edited_staged_markdown_file(
     fm_after, body_after = split_frontmatter(final_markdown)
     has_real_body = _has_real_staged_body(body_after, validation.title)
     is_empty = not has_real_body and bool(fm_after.get("empty_content", not bool(body_after.strip())))
-    content_sha256 = hashlib.sha256(final_markdown.encode("utf-8")).hexdigest()
-
     root = Path(staged_dir).resolve()
     store = ArticleArchiveStore(root)
-    with store.locked(), _open_corpus_directory(root) as directory_fd:
-        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+    with store.locked():
         manifest = store.load_manifest()
         locked_target = _resolve_staged_file(staged_dir, target.name)
         if locked_target is None:
@@ -2562,6 +2532,9 @@ def save_edited_staged_markdown_file(
                 raise MarkdownEditConflictError from exc
             if markdown_edit_revision(current) != expected_revision:
                 raise MarkdownEditConflictError
+        if not _StagedArchiveBudget(root).reserve(locked_target.name, validation.byte_size):
+            return False, dataclass_replace(validation, ok=False, errors=(_STAGED_ARCHIVE_FULL,))
+        content_sha256 = hashlib.sha256(final_markdown.encode("utf-8")).hexdigest()
         backup = _backup_archive_file(locked_target)
         try:
             atomic_write_text(locked_target, final_markdown, mode=0o600)
@@ -3428,6 +3401,64 @@ def run_filter_eval_regression(
     return failures
 
 
+class _ZipDirectoryTooLarge(zipfile.BadZipFile):
+    pass
+
+
+def _preflight_zip_directory(
+    payload: bytes, *, max_directory_bytes: int, max_entries: int,
+) -> io.BytesIO:
+    """Bound the directory that ZipFile will read and parse into ZipInfo objects."""
+    stream = io.BytesIO(payload)
+    try:
+        # Use ZipFile's bounded footer lookup so it cannot pick a different end record.
+        end_record = zipfile._EndRecData(stream)
+    except OSError as exc:
+        raise zipfile.BadZipFile("Cannot read ZIP end record") from exc
+    if end_record is None or len(end_record[zipfile._ECD_COMMENT]) != end_record[zipfile._ECD_COMMENT_SIZE]:
+        raise zipfile.BadZipFile("Missing or truncated ZIP end record")
+
+    directory_bytes = end_record[zipfile._ECD_SIZE]
+    declared_entries = end_record[zipfile._ECD_ENTRIES_TOTAL]
+    if directory_bytes > max_directory_bytes or declared_entries > max_entries:
+        raise _ZipDirectoryTooLarge("ZIP directory exceeds import limits")
+    if (
+        end_record[zipfile._ECD_DISK_NUMBER]
+        or end_record[zipfile._ECD_DISK_START]
+        or end_record[zipfile._ECD_ENTRIES_THIS_DISK] != declared_entries
+    ):
+        raise zipfile.BadZipFile("Unsupported split ZIP archive")
+
+    directory_end = end_record[zipfile._ECD_LOCATION]
+    if (
+        end_record[zipfile._ECD_SIGNATURE] == zipfile.stringEndArchive64
+        and payload.startswith(zipfile.stringEndArchive, directory_end)
+    ):
+        # Older Python versions leave the location at the classic record for ZIP64.
+        directory_end -= zipfile.sizeEndCentDir64 + zipfile.sizeEndCentDir64Locator
+    position = directory_end - directory_bytes
+    if position < end_record[zipfile._ECD_OFFSET]:
+        raise zipfile.BadZipFile("Invalid ZIP directory offset")
+
+    entries = 0
+    while position < directory_end:
+        if entries == max_entries:
+            raise _ZipDirectoryTooLarge("ZIP directory contains too many entries")
+        if (
+            directory_end - position < _ZIP_DIRECTORY_HEADER.size
+            or not payload.startswith(zipfile.stringCentralDir, position)
+        ):
+            raise zipfile.BadZipFile("Invalid ZIP directory header")
+        name_bytes, extra_bytes, comment_bytes = _ZIP_DIRECTORY_HEADER.unpack_from(payload, position)
+        position += _ZIP_DIRECTORY_HEADER.size + name_bytes + extra_bytes + comment_bytes
+        if position > directory_end:
+            raise zipfile.BadZipFile("Truncated ZIP directory entry")
+        entries += 1
+    if entries != declared_entries:
+        raise zipfile.BadZipFile("ZIP directory entry count does not match end record")
+    return stream
+
+
 def _read_bounded_zip_entry(zf: zipfile.ZipFile, info: zipfile.ZipInfo, *, max_bytes: int) -> bytes:
     if info.file_size > max_bytes:
         raise ValueError("zip_entry_too_large")
@@ -3463,7 +3494,14 @@ def unpack_asset_upload_entries(
                 errors.append(f"已跳过空压缩包：{safe_base}")
                 continue
             try:
-                zf = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
+                stream = _preflight_zip_directory(
+                    raw_bytes,
+                    max_directory_bytes=_MAX_ZIP_IMPORT_DIRECTORY_BYTES,
+                    max_entries=_MAX_ZIP_IMPORT_ENTRIES,
+                )
+                zf = zipfile.ZipFile(stream, "r")
+            except _ZipDirectoryTooLarge:
+                return [], [f"压缩包目录大小或条目数超出安全上限：{safe_base}"], True
             except zipfile.BadZipFile:
                 return [], [f"压缩包损坏或格式非法：{safe_base}"], True
             with zf:
@@ -4029,16 +4067,8 @@ def render_admin_rag_page(
         if _matches_query(q_lower, doc.title, doc.file_name, doc.source_url, doc.raw_markdown)
     ]
     staged_filtered = [
-        doc
-        for doc in inventory.staged_docs
-        if _matches_query(
-            q_lower,
-            doc.title,
-            doc.file_name,
-            doc.source_url,
-            doc.author,
-            doc.raw_markdown,
-        )
+        doc for doc in inventory.staged_docs
+        if _matches_query(q_lower, doc.title, doc.file_name, doc.source_url, doc.author)
     ]
 
     total_docs = (
@@ -4176,12 +4206,13 @@ def render_admin_rag_page(
         for t_key, t_label, t_count in tab_defs
     )
 
+    search_hint = "搜索标题、文件名、来源或作者…" if tab == "staged" else "搜索标题、文件名、ID 或正文…"
     toolbar = (
         '<div class="rag-toolbar">'
         f'<nav class="view-tabs rag-tabs" aria-label="知识与规则资产分类筛选">{tabs_html}</nav>'
         '<form class="rag-search-form" method="get" action="/dashboard/admin/rag">'
         f'<input type="hidden" name="tab" value="{_esc(tab)}">'
-        f'<input class="rag-search-input" type="search" name="q" value="{_esc(clean_query)}" placeholder="搜索标题、文件名、ID 或正文…">'
+        f'<input class="rag-search-input" type="search" name="q" value="{_esc(clean_query)}" placeholder="{search_hint}">'
         '<button class="button button--ghost" type="submit">筛选</button>'
         + (f'<a class="button button--ghost" href="/dashboard/admin/rag?tab={_esc(tab)}">清空</a>' if clean_query else "")
         + "</form>"
@@ -4891,8 +4922,8 @@ def render_admin_rag_page(
         for doc in staged_filtered:
             link_icon = _render_source_link_icon(doc.source_url)
             origin_label = _ORIGIN_LABELS.get(doc.origin_source, doc.origin_source or "暂存")
-            err_badge = f'<span class="badge urgent">{_esc(doc.parse_error)}</span>' if doc.parse_error else ""
-            empty_suffix = " · 解析异常" if doc.parse_error else (" · 纯图/空正文" if doc.empty_content else "")
+            size_label = f"{doc.byte_size:,} 字节" if doc.char_count is None else f"{doc.char_count:,} 字"
+            empty_suffix = " · 纯图/空正文" if doc.empty_content else ""
             promote_menu = (
                 '<details class="rag-promote-menu">'
                 f'{_menu_trigger("分流")}'
@@ -4915,7 +4946,7 @@ def render_admin_rag_page(
                 "</button>"
                 "</form>"
                 "</details>"
-                if not doc.empty_content and not doc.parse_error
+                if not doc.empty_content
                 else ""
             )
             delete_form = (
@@ -4928,25 +4959,16 @@ def render_admin_rag_page(
                 "</form>"
                 "</details>"
             )
-            edit_href = (
-                f'/dashboard/admin/rag/staged/edit?filename={quote(doc.file_name, safe="")}&tab={_esc(tab)}'
-                if (doc.raw_markdown or not doc.parse_error)
-                else ""
+            edit_href = f'/dashboard/admin/rag/staged/edit?filename={quote(doc.file_name, safe="")}&tab={_esc(tab)}'
+            detail_link = (
+                f'<a class="button button--quiet" href="{edit_href}" data-rag-edit aria-haspopup="dialog" '
+                f'aria-label="编辑此文档" title="查看或编辑暂存 Markdown">{_ICONS["编辑"]}</a>'
             )
             check = (
                 '<input class="rag-staged-check rag-batch-check" type="checkbox" form="rag-staged-batch-form" '
                 f'name="filename" value="{_esc(doc.file_name)}" aria-label="选择 {_esc(doc.title)}">'
             )
-            tags = (
-                '<span class="rag-tier-tag rag-tier-tag--staged">暂存文档</span>'
-                f"{err_badge}"
-            )
-            previews = _render_previews(
-                f"staged-{len(rows)}", doc.title,
-                doc.raw_markdown, edit_href,
-                meta=f"暂存文件 · {len(doc.raw_markdown.encode('utf-8')):,} 字节",
-                chunks=doc.preview_chunks, chunk_label="查看模拟切块卡片",
-            )
+            tags = '<span class="rag-tier-tag rag-tier-tag--staged">暂存文档</span>'
             row_body = (
                 '<div class="rag-doc-head">'
                 '<div class="rag-doc-title-group">'
@@ -4954,11 +4976,11 @@ def render_admin_rag_page(
                 f'<code class="rag-file-code" title="{_esc(doc.file_name)}">{_esc(doc.file_name)}</code>'
                 + (f'<span class="rag-inline-meta">{_esc(doc.published)}</span>' if doc.published else "")
                 + (f'<span class="rag-inline-meta">{_esc(doc.author)}</span>' if doc.author else "")
-                + f'<span class="rag-tab-count">{_esc(origin_label)} · {len(doc.preview_chunks)} 模拟块 · {doc.char_count:,} 字{_esc(empty_suffix)}</span>'
+                + f'<span class="rag-tab-count">{_esc(origin_label)} · {size_label}{_esc(empty_suffix)}</span>'
                 + "</div>"
                 '<div class="rag-row-actions">'
                 f"{link_icon}"
-                f"{previews}"
+                f"{detail_link}"
                 f"{promote_menu}"
                 f"{delete_form}"
                 "</div>"
@@ -5110,6 +5132,8 @@ def render_staged_markdown_editor_page(
         else:
             err_items = "".join(f"<li>{_esc(err)}</li>" for err in validation.errors)
             heading = "格式校验未通过，未保存更改" if attempted_save else "格式校验未通过"
+            if _STAGED_ARCHIVE_FULL in validation.errors:
+                heading = "暂存目录已满，未保存更改"
             modal_details = list(validation.errors) + [f"建议：{w}" for w in validation.warnings]
             details_attr = (
                 f' data-feedback-details="{_esc(json.dumps(modal_details, ensure_ascii=False))}"'
@@ -5141,20 +5165,32 @@ def render_staged_markdown_editor_page(
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
+    preview_chunks = validation.preview_chunks if validation is not None else ()
     if edit_conflict:
         validation_html, action_buttons = _render_markdown_edit_conflict(filename, safe_tab, "staged")
+    elif validation is None and not attempted_save:
+        try:
+            meta, body = split_frontmatter(markdown_content)
+            preview_chunks = _preview_chunks_for_markdown(
+                body,
+                doc_title=str(meta.get("title") or Path(filename).stem),
+                file_name=filename,
+                source_url=str(meta.get("source") or ""),
+            )
+        except _FILE_PARSE_ERRORS as exc:
+            validation_html = render_notice_html(_describe_file_parse_error(exc), "error")
 
     preview_section = ""
-    if validation is not None and validation.preview_chunks:
+    if preview_chunks:
         preview_section = (
             '<section class="panel panel--span-12" aria-labelledby="rag-editor-preview-title">'
             '<div class="panel-head">'
             "<div>"
-            f'<h2 id="rag-editor-preview-title">模拟切块预览（{len(validation.preview_chunks)} 张）</h2>'
+            f'<h2 id="rag-editor-preview-title">模拟切块预览（{len(preview_chunks)} 张）</h2>'
             '<p class="panel-note">基于当前编辑器内容实时模拟切分，保存前可确认章节与分块效果。</p>'
             "</div>"
             "</div>"
-            f"{_render_chunk_cards(validation.preview_chunks)}"
+            f"{_render_chunk_cards(preview_chunks)}"
             "</section>"
         )
 

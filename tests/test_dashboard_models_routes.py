@@ -82,6 +82,22 @@ class TestDashboardModelsRoutes(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 403)
 
+    def test_provider_save_requires_https_outside_loopback(self) -> None:
+        form = {
+            "id": "p1", "name": "External provider", "protocol": "openai_responses",
+            "base_url": "http://provider.example.com/v1", "api_key": "sk-test-key", "enabled": "1",
+        }
+        self.client.post("/dashboard/admin/models/provider/save", headers=self.admin_headers, data=form)
+        self.assertFalse(self.cfg_path.exists())
+
+        form["base_url"] = "https://provider.example.com/v1"
+        saved = self.client.post(
+            "/dashboard/admin/models/provider/save", headers=self.admin_headers, data=form, follow_redirects=False,
+        )
+        self.assertEqual(saved.status_code, 303)
+        self.assertIn("result=provider-saved", saved.headers["location"])
+        self.assertEqual(self.registry.get_config().provider_map()["p1"].base_url, form["base_url"])
+
     def test_full_provider_model_slot_and_probe_lifecycle(self) -> None:
         # 1. Create two providers (systemone + openai_chat)
         r_p1 = self.client.post(

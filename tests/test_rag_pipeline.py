@@ -639,7 +639,7 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.assertTrue((self.corpus_dir / "0. 常见问题.md").is_file())
 
     def test_promotion_preserves_sync_update_written_after_staged_snapshot(self):
-        from support_backend.articles import ArticleArchiveStore
+        from support_backend.articles import ArticleArchiveStore, normalize_wechat_article_items
 
         archive = ArticleArchiveStore(self.staged_dir)
 
@@ -658,9 +658,7 @@ class RagPromotionPipelineTests(unittest.TestCase):
                 },
             }
 
-        initial = archive.ingest_payload(
-            {"origin_source": "freepublish", "items": [article("v1旧版内容")]}
-        )
+        initial = archive.ingest_articles(normalize_wechat_article_items({"items": [article("v1旧版内容")]}))
         filename = initial.processed[0]["filename"]
         snapshot_barrier = threading.Barrier(2)
         update_written_barrier = threading.Barrier(2)
@@ -691,9 +689,7 @@ class RagPromotionPipelineTests(unittest.TestCase):
             worker.start()
             snapshot_barrier.wait(timeout=5)
             try:
-                updated = archive.ingest_payload(
-                    {"origin_source": "freepublish", "items": [article("v2新版内容")]}
-                )
+                updated = archive.ingest_articles(normalize_wechat_article_items({"items": [article("v2新版内容")]}))
                 self.assertEqual(updated.updated, 1)
             finally:
                 update_written_barrier.wait(timeout=5)
@@ -1153,7 +1149,7 @@ class RagPromotionPipelineTests(unittest.TestCase):
     def test_promote_writes_promoted_tombstone_preflights_corrupt_manifest_and_blocks_title_only_body(self):
         import sqlite3
         from unittest.mock import patch
-        from support_backend.articles import ArticleArchiveStore
+        from support_backend.articles import ArticleArchiveStore, normalize_wechat_article_items
 
         # 1) Archive a real article via ArticleArchiveStore, then promote -> manifest state MUST be "promoted" (not "deleted").
         archive = ArticleArchiveStore(self.staged_dir)
@@ -1180,7 +1176,7 @@ class RagPromotionPipelineTests(unittest.TestCase):
                 }
             ],
         }
-        ingested = archive.ingest_payload(batch)
+        ingested = archive.ingest_articles(normalize_wechat_article_items(batch))
         self.assertEqual(ingested.created, 2)
         real_fname = ingested.processed[0]["filename"]
         title_only_fname = ingested.processed[1]["filename"]
@@ -1205,7 +1201,7 @@ class RagPromotionPipelineTests(unittest.TestCase):
         self.assertTrue(promoted_entry.get("promoted_at"))
 
         # Re-sync must NOT resurrect the promoted article.
-        resync = archive.ingest_payload(batch)
+        resync = archive.ingest_articles(normalize_wechat_article_items(batch))
         self.assertEqual(resync.created, 0)
         self.assertEqual(resync.processed[0]["status"], "skipped_promoted")
 

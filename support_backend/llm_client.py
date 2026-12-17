@@ -411,6 +411,7 @@ def _default_openai_responses_caller(
             {"role": str(m.get("role") or "user").strip().lower() or "user", "content": str(m.get("content") or "")}
             for m in messages
         ],
+        "store": False,
     }
     eff_temp = temperature if temperature is not None else resolved.model.temperature
     if eff_temp is not None:

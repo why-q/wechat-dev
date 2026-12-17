@@ -7,11 +7,13 @@ frontmatter in an isolated directory for future RAG ingestion.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -19,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import threading
 from typing import Any
 from uuid import uuid4
@@ -34,6 +37,9 @@ _LOGGER = logging.getLogger(__name__)
 
 
 UTC_PLUS_8 = timezone(timedelta(hours=8))
+
+MAX_STAGED_ARCHIVE_FILES = 2_000
+MAX_STAGED_ARCHIVE_BYTES = 128 * 1024 * 1024
 
 MANIFEST_STATE_STAGED = "staged"
 MANIFEST_STATE_EDITED = "edited"
@@ -239,18 +245,6 @@ class ArticleIngestSummary:
     total_stored: int
     articles_dir: str
     processed: list[dict[str, Any]]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "created": self.created,
-            "updated": self.updated,
-            "unchanged": self.unchanged,
-            "skipped": self.skipped,
-            "total_stored": self.total_stored,
-            "articles_dir": self.articles_dir,
-            "processed": list(self.processed),
-        }
 
 
 def normalize_wechat_article_items(
@@ -742,6 +736,7 @@ def safe_article_filename(article: CleanedArticle) -> str:
 
 _ARCHIVE_LOCKS_GUARD = threading.Lock()
 _ARCHIVE_LOCKS: dict[Path, threading.RLock] = {}
+_ARCHIVE_LOCK_FDS = threading.local()
 
 
 def get_article_archive_lock(root_dir: Path) -> threading.RLock:
@@ -753,6 +748,42 @@ def get_article_archive_lock(root_dir: Path) -> threading.RLock:
             lock = threading.RLock()
             _ARCHIVE_LOCKS[key] = lock
         return lock
+
+
+def _staged_markdown_stats(root_dir: Path) -> Iterator[tuple[str, os.stat_result]]:
+    with os.scandir(root_dir) as entries:
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.name.lower().endswith(".md"):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                yield entry.name, info
+
+
+class _StagedArchiveBudget:
+    """Track the staged files and bytes reserved within one archive write lock."""
+
+    def __init__(self, root_dir: Path) -> None:
+        self.sizes = {name: info.st_size for name, info in _staged_markdown_stats(root_dir)}
+        self.total_bytes = sum(self.sizes.values())
+
+    def reserve(self, filename: str, size: int, *, obsolete: str = "") -> bool:
+        count = len(self.sizes)
+        next_count = count + (filename not in self.sizes) - (obsolete in self.sizes)
+        next_bytes = self.total_bytes + size - self.sizes.get(filename, 0) - self.sizes.get(obsolete, 0)
+        # Keep legacy archives intact, but do not let an already over-limit dimension grow.
+        if (
+            next_count > max(MAX_STAGED_ARCHIVE_FILES, count)
+            or next_bytes > max(MAX_STAGED_ARCHIVE_BYTES, self.total_bytes)
+        ):
+            return False
+        self.sizes.pop(obsolete, None)
+        self.sizes[filename] = size
+        self.total_bytes = next_bytes
+        return True
 
 
 def _active_manifest_count(entries: dict[str, dict[str, Any]]) -> int:
@@ -815,10 +846,20 @@ class ArticleArchiveStore:
             self._policy_catalog_getter = getter
 
     @contextmanager
-    def locked(self) -> Iterator[None]:
-        """Acquire the per-directory archive lock shared across sync and dashboard mutations."""
+    def locked(self) -> Iterator[int]:
+        """Lock the archive directory across threads and processes; yield its file descriptor."""
         with self._lock:
-            yield
+            fds = _ARCHIVE_LOCK_FDS.__dict__.setdefault("fds", {})
+            if self._lock in fds:
+                yield fds[self._lock]
+                return
+            with _open_corpus_directory(self.root_dir.resolve()) as directory_fd:
+                fcntl.flock(directory_fd, fcntl.LOCK_EX)
+                fds[self._lock] = directory_fd
+                try:
+                    yield directory_fd
+                finally:
+                    del fds[self._lock]
 
     def _ensure_dir(self) -> None:
         self.root_dir.mkdir(parents=True, exist_ok=True)
@@ -871,7 +912,7 @@ class ArticleArchiveStore:
         """Atomically merge uploaded/staged entries into ``manifest.json`` under the archive lock."""
         if not new_entries:
             return
-        with self._lock:
+        with self.locked():
             self._ensure_dir()
             manifest = self._load_manifest_unlocked()
             for doc_key, entry in new_entries.items():
@@ -896,7 +937,7 @@ class ArticleArchiveStore:
         if not target_names:
             return 0
         now_iso = _now_utc8_iso()
-        with self._lock:
+        with self.locked():
             if not self.manifest_path.is_file():
                 return 0
             manifest = self._load_manifest_unlocked()
@@ -945,7 +986,7 @@ class ArticleArchiveStore:
         """Record a manual dashboard edit in ``manifest.json`` under lock so sync preserves it."""
         clean_name = Path(str(filename)).name
         now_iso = _now_utc8_iso()
-        with self._lock:
+        with self.locked():
             self._ensure_dir()
             manifest = self._load_manifest_unlocked()
             matched_key: str | None = None
@@ -984,25 +1025,6 @@ class ArticleArchiveStore:
             self._save_manifest_unlocked(manifest)
             return dict(updated_entry)
 
-    def _append_run_log_unlocked(self, record: dict[str, Any]) -> None:
-        with _open_corpus_directory(self.runs_log_path.parent) as directory_fd:
-            _append_rotating_jsonl(directory_fd, self.runs_log_path.name, record)
-
-    def ingest_payload(
-        self,
-        payload: dict[str, Any],
-        *,
-        sync_run_id: str | None = None,
-    ) -> ArticleIngestSummary:
-        """Normalize, clean, and store all articles from a batch ingest payload."""
-        articles = normalize_wechat_article_items(payload)
-        run_id = sync_run_id or (
-            payload.get("sync_run_id").strip()
-            if isinstance(payload.get("sync_run_id"), str) and payload.get("sync_run_id").strip()
-            else ""
-        )
-        return self.ingest_articles(articles, sync_run_id=run_id or None)
-
     def ingest_articles(
         self,
         articles: list[RawWeChatArticle],
@@ -1011,9 +1033,11 @@ class ArticleArchiveStore:
     ) -> ArticleIngestSummary:
         """Clean and atomically persist articles with manifest deduplication."""
         fetched_at = _now_utc8_iso()
-        with self._lock, ExitStack() as rollback:
-            self._ensure_dir()
+        with self.locked() as directory_fd, ExitStack() as rollback:
             manifest = self._load_manifest_unlocked()
+            filename_refs = Counter(
+                name for entry in manifest.values() if isinstance(name := entry.get("filename"), str)
+            )
 
             created = 0
             updated = 0
@@ -1022,7 +1046,7 @@ class ArticleArchiveStore:
             processed: list[dict[str, Any]] = []
             seen_in_batch: set[str] = set()
             cleanup_paths: list[Path] = []
-            obsolete_filenames: set[str] = set()
+            budget = None
 
             for raw_article in articles:
                 if raw_article.is_deleted:
@@ -1127,6 +1151,29 @@ class ArticleArchiveStore:
                     )
                     continue
 
+                if budget is None:
+                    budget = _StagedArchiveBudget(self.root_dir)
+                previous_filename = existing.get("filename") if existing is not None else None
+                obsolete = (
+                    previous_filename
+                    if isinstance(previous_filename, str)
+                    and previous_filename != filename
+                    and filename_refs[previous_filename] == 1
+                    and previous_filename in budget.sizes
+                    else ""
+                )
+                if not budget.reserve(filename, len(cleaned.markdown_text.encode("utf-8")), obsolete=obsolete):
+                    skipped += 1
+                    processed.append(
+                        {
+                            "doc_key": cleaned.doc_key,
+                            "title": cleaned.title,
+                            "filename": filename,
+                            "status": "skipped_archive_limit",
+                        }
+                    )
+                    continue
+
                 backup_path = None
                 if target_path.exists() or target_path.is_symlink():
                     backup_path = _backup_archive_file(target_path)
@@ -1142,10 +1189,15 @@ class ArticleArchiveStore:
                 else:
                     rollback.callback(_restore_archive_file, backup_path, target_path)
                     cleanup_paths.append(backup_path)
+                if obsolete:
+                    old_path = self.root_dir / obsolete
+                    old_backup = old_path.rename(self.root_dir / f".ingest-{uuid4().hex}.bak")
+                    rollback.callback(_restore_archive_file, old_backup, old_path)
+                    cleanup_paths.append(old_backup)
+                if isinstance(previous_filename, str):
+                    filename_refs[previous_filename] -= 1
+                filename_refs[filename] += 1
                 if existing is not None:
-                    old_filename = existing.get("filename")
-                    if isinstance(old_filename, str) and old_filename and old_filename != filename:
-                        obsolete_filenames.add(Path(old_filename).name)
                     updated += 1
                     status = "updated"
                 else:
@@ -1185,17 +1237,13 @@ class ArticleArchiveStore:
                 self._save_manifest_unlocked(manifest)
             rollback.pop_all()
 
-            if obsolete_filenames:
-                obsolete_filenames.difference_update(
-                    Path(name).name for entry in manifest.values()
-                    if isinstance(name := entry.get("filename"), str)
-                )
-                cleanup_paths.extend(self.root_dir / name for name in obsolete_filenames)
             for path in cleanup_paths:
                 _remove_archive_file(path)
 
             active_total = _active_manifest_count(manifest)
-            self._append_run_log_unlocked(
+            _append_rotating_jsonl(
+                directory_fd,
+                self.runs_log_path.name,
                 {
                     "ts": fetched_at,
                     "sync_run_id": sync_run_id or "",
@@ -1205,7 +1253,8 @@ class ArticleArchiveStore:
                     "unchanged": unchanged,
                     "skipped": skipped,
                     "total_stored": active_total,
-                }
+                },
+                already_locked=True,
             )
 
             return ArticleIngestSummary(

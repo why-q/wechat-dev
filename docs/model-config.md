@@ -36,7 +36,9 @@
 ## 3. 安全护栏
 
 - **密钥隔离**：前端与接口永不明文回显 `api_key`（仅展示掩码）；留空编辑仅在 `base_url` 主机与协议未变更时沿用旧 Key，跨主机或换协议必须重填 Key，防止窃取。
-- **SSRF 防护**：默认拒绝内网/环回地址及 IDNA 绕过，禁用 HTTP 重定向；仅接入校内私有模型服务时才开启 `SUPPORT_ALLOW_PRIVATE_MODEL_URLS=true`。
+- 模型端点在配置和调用时都必须使用 HTTPS。仅 `localhost` 和环回 IP 可以使用 HTTP。主服务与保留的离线 PoC 都不跟随模型请求的重定向。
+- 主服务默认拒绝内网、环回地址及其 IDNA 变体。接入私有模型服务或本机模型时可开启 `SUPPORT_ALLOW_PRIVATE_MODEL_URLS=true`。非环回地址仍须使用 HTTPS。
+- Responses 请求均发送 `store=false`，包括连通测试和兼容性重试。
 
 ## 4. 后台管理与建库命令
 

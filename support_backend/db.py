@@ -25,6 +25,7 @@ from .auth import (
     DUMMY_PASSWORD_HASH,
     VALID_ROLES,
     DashboardPrincipal,
+    VerifiedDashboardCredentials,
     generate_session_token,
     hash_password,
     hash_session_token,
@@ -10294,41 +10295,36 @@ class SupportStore:
         *,
         now_epoch: float | None = None,
     ) -> DashboardPrincipal | None:
-        """Authenticate an active DB dashboard user without holding the DB lock during PBKDF2."""
+        """Authenticate an active DB dashboard user."""
+        verified = self.verify_dashboard_credentials(username, password, now_epoch=now_epoch)
+        return verified.principal if verified is not None else None
+
+    def verify_dashboard_credentials(
+        self,
+        username: str,
+        password: str,
+        *,
+        now_epoch: float | None = None,
+    ) -> VerifiedDashboardCredentials | None:
+        """Authenticate outside the DB lock and carry the exact verified credential to session creation."""
         clean_user = username.strip() if isinstance(username, str) else ""
         if not clean_user or not isinstance(password, str):
             return None
         with self._lock:
-            row = self._conn.execute(
+            snapshot = self._conn.execute(
                 """
-                SELECT user_id, username, display_name, password_hash, role, permissions_json, is_active
+                SELECT user_id, password_hash, is_active
                 FROM dashboard_users
                 WHERE username = ?
                 """,
                 (clean_user,),
             ).fetchone()
-            snapshot = (
-                (
-                    int(row["user_id"]),
-                    str(row["username"]),
-                    str(row["display_name"]),
-                    str(row["password_hash"]),
-                    str(row["role"]),
-                    str(row["permissions_json"]),
-                    bool(row["is_active"]),
-                )
-                if row is not None
-                else None
-            )
 
-        if snapshot is None:
+        if snapshot is None or not snapshot["is_active"]:
             verify_password(password, DUMMY_PASSWORD_HASH)
             return None
-
-        user_id, db_username, display_name, password_hash, role, perms_json, is_active = snapshot
-        if not is_active:
-            verify_password(password, DUMMY_PASSWORD_HASH)
-            return None
+        user_id = int(snapshot["user_id"])
+        password_hash = str(snapshot["password_hash"])
         if not verify_password(password, password_hash):
             return None
 
@@ -10366,13 +10362,16 @@ class SupportStore:
             if role == "admin"
             else frozenset(normalize_permissions(self._parse_json_str_list(perms_json)))
         )
-        return DashboardPrincipal(
-            username=db_username,
-            display_name=display_name,
-            role=role,
-            permissions=perms,
-            department=fresh["department"],
-            source="db",
+        return VerifiedDashboardCredentials(
+            DashboardPrincipal(
+                username=db_username,
+                display_name=display_name,
+                role=role,
+                permissions=perms,
+                department=fresh["department"],
+                source="db",
+            ),
+            password_hash,
         )
 
     def create_dashboard_session(
@@ -10382,8 +10381,9 @@ class SupportStore:
         *,
         ttl_seconds: float = 12 * 3600,
         now_epoch: float | None = None,
-    ) -> str:
-        """Create a persisted dashboard session and return the raw bearer/cookie token."""
+        expected_password_hash: str | None = None,
+    ) -> str | None:
+        """Issue a session unless the verified DB credential is no longer active."""
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive")
         clean_user = username.strip() if isinstance(username, str) else ""
@@ -10399,15 +10399,22 @@ class SupportStore:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             expires_at = now_val + float(ttl_seconds)
             with self._conn:
-                self._conn.execute(
+                cursor = self._conn.execute(
                     """
                     INSERT INTO dashboard_sessions(
                         token_hash, username, role, created_at_epoch, expires_at_epoch, last_seen_epoch
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ) SELECT ?, ?, ?, ?, ?, ?
+                    WHERE ? IS NULL OR EXISTS (
+                        SELECT 1 FROM dashboard_users
+                        WHERE username = ? AND is_active = 1 AND password_hash = ?
+                    )
                     """,
-                    (token_hash, clean_user, clean_role, now_val, expires_at, now_val),
+                    (
+                        token_hash, clean_user, clean_role, now_val, expires_at, now_val,
+                        expected_password_hash, clean_user, expected_password_hash,
+                    ),
                 )
-        return token
+        return token if cursor.rowcount else None
 
     def get_dashboard_session(
         self, token: str, *, now_epoch: float | None = None

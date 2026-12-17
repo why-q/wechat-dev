@@ -724,6 +724,7 @@ class TestServiceMonitorModelRegistry(unittest.IsolatedAsyncioTestCase):
                     assert body is not None
                     self.assertEqual(body["model"], "gpt-5-mini")
                     self.assertEqual(body["input"], [{"role": "user", "content": "ping"}])
+                    self.assertIs(body["store"], False)
                     self.assertEqual(body["max_output_tokens"], 16)
                     self.assertNotIn("temperature", body)
 

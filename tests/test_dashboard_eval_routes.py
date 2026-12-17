@@ -391,10 +391,10 @@ if (!question.required) throw Error('text messages must require a question');
                         raise OSError("injected failure after asset replacement")
                     return result
 
-                def rollback_backup(snapshot):
+                def rollback_backup(*args, **kwargs):
                     if rollback:
                         pause_restore()
-                    restore_snapshot(snapshot)
+                    restore_snapshot(*args, **kwargs)
 
                 def edit_case():
                     edit_started.set()

@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 import time
@@ -90,13 +91,28 @@ def _now_utc8_iso() -> str:
 def _lock_corpus_writes(
     root: Path, *, db_path: Path | None = None, index_mutation: bool = False,
 ) -> Iterator[None]:
-    with _open_corpus_directory(root) as directory_fd:
-        fcntl.flock(directory_fd, fcntl.LOCK_EX)
-        if index_mutation and db_path is not None:
-            with corpus_index_mutation_request(db_path):
+    absolute = Path(os.path.abspath(root))
+    if root.resolve() != absolute:
+        raise OSError("unsafe_asset_path")
+    root = absolute
+    # A sibling file keeps the lock stable when an initially absent corpus is created or rolled back.
+    name = hashlib.sha256(os.fsencode(root.name)).hexdigest()
+    with _open_corpus_directory(root.parent, create=True) as parent_fd:
+        fd = os.open(
+            f".corpus-write-{name}.lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent_fd,
+        )
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("unsafe_corpus_lock")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if index_mutation and db_path is not None:
+                with corpus_index_mutation_request(db_path):
+                    yield
+            else:
                 yield
-        else:
-            yield
+        finally:
+            os.close(fd)
 
 
 def _append_audit_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -787,20 +803,19 @@ class RagPromotionManager:
                         actor=actor,
                         promoted_from=clean_name,
                     )
-                    dest_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    with archive_store.locked():
+                    # Mixed uploads also lock the corpus before the staged archive.
+                    with _lock_corpus_writes(
+                        dest_path.parent.resolve(),
+                        db_path=self.db_path,
+                        index_mutation=clean_target == "tier2",
+                    ), archive_store.locked():
                         current_file = self._validate_staged_file(clean_name)
                         if current_file is None or markdown_edit_revision(
                             current_file.read_text(encoding="utf-8")
                         ) != markdown_edit_revision(raw_text):
                             errors.append(f"暂存文件已更新，保留新版待分流：{clean_name}")
                             continue
-                        with _lock_corpus_writes(
-                            dest_path.parent.resolve(),
-                            db_path=self.db_path,
-                            index_mutation=clean_target == "tier2",
-                        ):
-                            _atomic_create_new_text(dest_path, rendered, mode=0o600, dir_mode=0o700)
+                        _atomic_create_new_text(dest_path, rendered, mode=0o600, dir_mode=0o700)
                 except (yaml.YAMLError, UnicodeDecodeError, OSError) as exc:
                     errors.append(f"写入目标目录失败：{clean_name}（{type(exc).__name__}）")
                     continue
@@ -945,23 +960,15 @@ class RagPromotionManager:
             seen.add(clean_name)
             prepared.append((clean_name, _validate_corpus_markdown(raw_markdown)))
 
-        existed = self.dynamic_corpus_dir.exists()
-        self.dynamic_corpus_dir.mkdir(parents=True, exist_ok=True)
-        if not existed:
-            try:
-                os.chmod(self.dynamic_corpus_dir, 0o700)
-            except OSError:
-                pass
-
         root = self.dynamic_corpus_dir.resolve()
-        _, overlay = resolve_active_corpus_dirs(self.corpus_dir, self.dynamic_corpus_dir)
-        static_corpus_active = overlay is not None
         targets = [(name, root / name, content) for name, content in prepared]
         with _lock_corpus_writes(
             root,
             db_path=self.db_path,
             index_mutation=any(name.startswith("0.") for name, _, _ in targets),
         ):
+            _, overlay = resolve_active_corpus_dirs(self.corpus_dir, self.dynamic_corpus_dir)
+            static_corpus_active = overlay is not None
             for name, target, _ in targets:
                 if target.is_symlink() or target.exists():
                     raise FileExistsError(f"语料文档已存在：{name}")
@@ -1000,14 +1007,6 @@ class RagPromotionManager:
         """Atomically write a corpus document, checking the editor snapshot when provided."""
         clean_name = _validate_corpus_filename(filename)
         content = _validate_corpus_markdown(raw_markdown)
-
-        existed = self.dynamic_corpus_dir.exists()
-        self.dynamic_corpus_dir.mkdir(parents=True, exist_ok=True)
-        if not existed:
-            try:
-                os.chmod(self.dynamic_corpus_dir, 0o700)
-            except OSError:
-                pass
 
         root = self.dynamic_corpus_dir.resolve()
         target = root / clean_name
@@ -1079,14 +1078,6 @@ class RagPromotionManager:
             clean_name = _build_created_corpus_filename(clean_prefix, clean_title)
 
         content = _validate_corpus_markdown(raw_markdown)
-
-        existed = self.dynamic_corpus_dir.exists()
-        self.dynamic_corpus_dir.mkdir(parents=True, exist_ok=True)
-        if not existed:
-            try:
-                os.chmod(self.dynamic_corpus_dir, 0o700)
-            except OSError:
-                pass
 
         root = self.dynamic_corpus_dir.resolve()
         target = root / clean_name

@@ -256,11 +256,15 @@ class SharedHelpersTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_http_base_url(bad)
 
-        # allow_private=True permits LAN/loopback, but NEVER cloud metadata/link-local (even via IDNA).
         self.assertEqual(
-            validate_http_base_url("http://127.0.0.1:11434/v1/", allow_private=True),
-            "http://127.0.0.1:11434/v1",
+            validate_http_base_url("https://192.168.1.10/v1", allow_private=True),
+            "https://192.168.1.10/v1",
         )
+        for host in ("localhost", "127.0.0.1", "[::1]", "[::ffff:127.0.0.1]"):
+            url = f"http://{host}:11434/v1"
+            with self.subTest(url=url):
+                self.assertEqual(validate_http_base_url(f"{url}/", allow_private=True), url)
+        # The private-address opt-in never permits metadata or link-local addresses.
         for meta in (
             "http://169.254.169.254/latest",
             "http://169\u3002254\u3002169\u3002254/latest",
@@ -284,6 +288,27 @@ class SharedHelpersTests(unittest.TestCase):
             with self.subTest(meta=meta):
                 with self.assertRaises(ValueError):
                     validate_http_base_url(meta, allow_private=True)
+
+    def test_model_transports_require_https_for_non_loopback_http(self) -> None:
+        from urllib.request import Request as URLRequest
+
+        opener = build_ssrf_safe_opener(allow_private=True, http_loopback_only=True)
+        with (
+            build_ssrf_safe_httpx_client(timeout=1.0, allow_private=True) as client,
+            patch("socket.getaddrinfo", side_effect=AssertionError("unexpected DNS lookup")),
+            patch("socket.create_connection", side_effect=AssertionError("unexpected TCP connection")),
+        ):
+            for host in ("api.example.com", "192.168.1.10", "localhost.example.com"):
+                url = f"http://{host}/v1"
+                with self.subTest(url=url):
+                    with self.assertRaisesRegex(ValueError, "must use HTTPS"):
+                        validate_http_base_url(url, allow_private=True)
+                    with self.assertRaisesRegex(SSRFBlockedError, "must use HTTPS"):
+                        opener.open(URLRequest(url), timeout=1.0)
+                    with self.assertRaisesRegex(SSRFBlockedError, "must use HTTPS"):
+                        client.get(url)
+            with self.assertRaisesRegex(SSRFBlockedError, "must use HTTPS"):
+                client.get("ws://api.example.com/v1")
 
     def test_dns_ssrf_validation_and_pinned_transports(self) -> None:
         import socket
@@ -311,6 +336,8 @@ class SharedHelpersTests(unittest.TestCase):
                 resolve_and_validate_ssrf_ips("api.example.com", 443, allow_private=False),
                 ("93.184.216.34",),
             )
+            with self.assertRaisesRegex(SSRFBlockedError, "localhost must resolve only to loopback"):
+                resolve_and_validate_ssrf_ips("localhost", 80, allow_private=True)
 
         # urllib opener blocks DNS resolving to private/metadata IPs at connect time
         opener = build_ssrf_safe_opener(allow_private=False)
@@ -322,7 +349,7 @@ class SharedHelpersTests(unittest.TestCase):
         with patch("support_backend.shared.socket.getaddrinfo", return_value=fake_meta):
             with build_ssrf_safe_httpx_client(timeout=1.0, allow_private=True) as client:
                 with self.assertRaises(Exception) as ctx:
-                    client.get("http://meta.example/v1")
+                    client.get("https://meta.example/v1")
                 self.assertTrue(
                     isinstance(ctx.exception, SSRFBlockedError)
                     or "metadata" in str(ctx.exception).lower()
@@ -419,7 +446,7 @@ class SharedHelpersTests(unittest.TestCase):
                 self.assertFalse(client.trust_env)
                 self.assertEqual(client._mounts, {})
                 with self.assertRaises(SSRFBlockedError):
-                    client.get("http://169.254.169.254/latest/meta-data/")
+                    client.get("https://169.254.169.254/latest/meta-data/")
 
         # Loopback proxy env must NOT hijack public URLs into 127.0.0.1 SSRFBlockedError.
         loopback_proxy_env = {

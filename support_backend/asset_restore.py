@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
 import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
+import tempfile
 import uuid
 from zipfile import ZipFile
 
@@ -110,66 +111,6 @@ def write_validated_backup_assets(
 
     # An empty corpus also removes indexed documents.
     return restored_count, restored_categories, "corpus" in restored_categories
-
-
-@dataclass(slots=True)
-class AssetSnapshot:
-    categories: dict[str, tuple[Path, bool, dict[str, bytes]]]
-    seed_path: Path
-    seed_bytes: bytes | None
-
-
-def snapshot_backup_asset_targets(
-    categories: Iterable[str], target_dirs: Mapping[str, Path | None], runtime_root: Path,
-) -> AssetSnapshot:
-    snapshots = {}
-    for cat in categories:
-        dst_dir = target_dirs.get(cat)
-        if dst_dir is None:
-            continue
-        _reject_asset_directory_symlink(dst_dir)
-        files = {
-            path.name: path.read_bytes() for path in sorted(dst_dir.iterdir())
-            if not path.is_symlink() and path.is_file()
-            and (path.name == SEED_STATE_FILENAME or is_backup_asset_file(cat, path.name))
-        } if dst_dir.is_dir() else {}
-        snapshots[cat] = (dst_dir, dst_dir.exists(), files)
-    seed_path = runtime_root / SEED_STATE_FILENAME
-    seed_bytes = seed_path.read_bytes() if not seed_path.is_symlink() and seed_path.is_file() else None
-    return AssetSnapshot(snapshots, seed_path, seed_bytes)
-
-
-def restore_backup_asset_targets(snapshot: AssetSnapshot) -> None:
-    """Restore the exact previous files, including the seed markers."""
-    for cat, (dst_dir, existed, prev_files) in snapshot.categories.items():
-        _reject_asset_directory_symlink(dst_dir)
-        if dst_dir.is_dir():
-            for path in sorted(dst_dir.iterdir()):
-                if path.is_symlink() or not path.is_file():
-                    continue
-                if path.name != SEED_STATE_FILENAME and not is_backup_asset_file(cat, path.name):
-                    continue
-                if path.name not in prev_files:
-                    path.unlink(missing_ok=True)
-        for leaf, raw_bytes in prev_files.items():
-            # Local files may contain bytes that cannot be decoded as UTF-8.
-            atomic_write_text(dst_dir / leaf, raw_bytes.decode("latin-1"), encoding="latin-1")
-        if dst_dir.is_dir():
-            fsync_asset_directory(dst_dir)
-            if not existed:
-                try:
-                    dst_dir.rmdir()
-                except OSError:
-                    pass
-                else:
-                    fsync_asset_directory(dst_dir.parent)
-    seed_path = snapshot.seed_path
-    if not seed_path.is_symlink():
-        if snapshot.seed_bytes is None:
-            seed_path.unlink(missing_ok=True)
-        else:
-            atomic_write_text(seed_path, snapshot.seed_bytes.decode("latin-1"), encoding="latin-1")
-        fsync_asset_directory(seed_path.parent)
 
 
 def _rollback_path(stage: Path) -> Path:
@@ -357,9 +298,11 @@ def stage_asset_restore(
     by_category: Mapping[str, Mapping[str, str]],
     seed_state_text: str | None,
     target_dirs: Mapping[str, Path | None],
-    previous: AssetSnapshot,
+    *,
+    max_bytes: int,
+    max_files: int,
 ) -> Path:
-    """Persist both asset snapshots before SQLite can commit its restore epoch."""
+    """Persist both asset snapshots under the asset locks, before SQLite commits."""
     stage, pending, rollback = _journal_paths(db_path)
     if any(path.exists() or path.is_symlink() for path in (stage, rollback)):
         raise FileExistsError("history_asset_restore_pending")
@@ -367,22 +310,58 @@ def stage_asset_restore(
     try:
         with os.fdopen(fd, "wb") as state_file:
             with ZipFile(state_file, "w") as archive:
+                remaining_bytes, remaining_files = max_bytes, max_files
+
+                def snapshot_file(path: Path, member: str) -> None:
+                    nonlocal remaining_bytes, remaining_files
+                    if remaining_files <= 0:
+                        raise ValueError("backup_too_large")
+                    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(fd, "rb") as source:
+                        info = os.fstat(source.fileno())
+                        if not stat.S_ISREG(info.st_mode):
+                            raise OSError("unsafe_asset_path")
+                        if info.st_size > remaining_bytes:
+                            raise ValueError("backup_too_large")
+                        with archive.open(member, "w") as snapshot:
+                            while chunk := source.read(min(64 * 1024, remaining_bytes + 1)):
+                                remaining_bytes -= len(chunk)
+                                if remaining_bytes < 0:
+                                    raise ValueError("backup_too_large")
+                                snapshot.write(chunk)
+                    remaining_files -= 1
+
+                previous = {}
+                for cat in by_category:
+                    directory = target_dirs.get(cat)
+                    if directory is None:
+                        continue
+                    _reject_asset_directory_symlink(directory)
+                    names = []
+                    if directory.is_dir():
+                        with os.scandir(directory) as entries:
+                            for entry in entries:
+                                if entry.name != SEED_STATE_FILENAME and not is_backup_asset_file(cat, entry.name):
+                                    continue
+                                if entry.is_file(follow_symlinks=False):
+                                    snapshot_file(Path(entry.path), f"previous/{cat}/{len(names)}")
+                                    names.append(entry.name)
+                    previous[cat] = (directory.exists(), names)
+                seed_path = db_path.parent / SEED_STATE_FILENAME
+                if not seed_path.is_symlink() and seed_path.is_file():
+                    snapshot_file(seed_path, "previous/seed")
+
+                for cat, files in by_category.items():
+                    for index, text in enumerate(files.values()):
+                        archive.writestr(f"target/{cat}/{index}", text)
+                if seed_state_text is not None:
+                    archive.writestr("target/seed", seed_state_text)
                 archive.writestr("manifest.json", json.dumps({
                     "epoch": epoch,
                     "paths": _selected_paths(by_category, target_dirs),
                     "target": {cat: list(files) for cat, files in by_category.items()},
-                    "previous": {cat: [existed, list(files)] for cat, (_, existed, files) in previous.categories.items()},
+                    "previous": previous,
                 }))
-                for cat, files in by_category.items():
-                    for index, text in enumerate(files.values()):
-                        archive.writestr(f"target/{cat}/{index}", text)
-                for cat, (_, _, files) in previous.categories.items():
-                    for index, raw in enumerate(files.values()):
-                        archive.writestr(f"previous/{cat}/{index}", raw)
-                if seed_state_text is not None:
-                    archive.writestr("target/seed", seed_state_text)
-                if previous.seed_bytes is not None:
-                    archive.writestr("previous/seed", previous.seed_bytes)
             state_file.flush()
             os.fsync(state_file.fileno())
         pending.replace(stage)
@@ -409,15 +388,84 @@ def finish_asset_restore(stage: Path) -> None:
     fsync_asset_directory(stage.parent)
 
 
-def _read_staged_assets(
-    archive: ZipFile, snapshot: str, category: str, names: list[str],
-) -> Iterator[tuple[str, bytes]]:
+def _staged_asset_members(snapshot: str, category: str, names: list[str]) -> Iterator[tuple[str, str]]:
     for index, name in enumerate(names):
         if Path(name).name != name or not (
             (snapshot == "previous" and name == SEED_STATE_FILENAME) or is_backup_asset_file(category, name)
         ):
             raise OSError("invalid_history_asset_restore_journal")
-        yield name, archive.read(f"{snapshot}/{category}/{index}")
+        yield name, f"{snapshot}/{category}/{index}"
+
+
+def _write_staged_asset(archive: ZipFile, member: str, target: Path) -> None:
+    with archive.open(member) as source:
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".history-asset-", delete=False) as output:
+            temporary = Path(output.name)
+            try:
+                shutil.copyfileobj(source, output, length=64 * 1024)
+                output.flush()
+                os.fsync(output.fileno())
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+
+def _restore_previous_assets(
+    archive: ZipFile,
+    previous: Mapping[str, tuple[bool, list[str]]],
+    paths: Mapping[str, str | None],
+    target_dirs: Mapping[str, Path | None],
+    runtime_root: Path,
+) -> None:
+    if previous.keys() - paths.keys():
+        raise OSError("invalid_history_asset_restore_journal")
+    for cat, (existed, names) in previous.items():
+        directory = target_dirs.get(cat)
+        if directory is None:
+            raise OSError("invalid_history_asset_restore_journal")
+        _reject_asset_directory_symlink(directory)
+        members = dict(_staged_asset_members("previous", cat, names))
+        if directory.is_dir():
+            for path in directory.iterdir():
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if path.name == SEED_STATE_FILENAME or is_backup_asset_file(cat, path.name):
+                    if path.name not in members:
+                        path.unlink(missing_ok=True)
+        if members:
+            _ensure_asset_directory(directory)
+        for name, member in members.items():
+            _write_staged_asset(archive, member, directory / name)
+        if directory.is_dir():
+            fsync_asset_directory(directory)
+            if not existed:
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+                else:
+                    fsync_asset_directory(directory.parent)
+
+    seed_path = runtime_root / SEED_STATE_FILENAME
+    if not seed_path.is_symlink():
+        try:
+            _write_staged_asset(archive, "previous/seed", seed_path)
+        except KeyError:
+            seed_path.unlink(missing_ok=True)
+        fsync_asset_directory(seed_path.parent)
+
+
+def _validate_staged_paths(paths: Mapping[str, str | None], target_dirs: Mapping[str, Path | None]) -> None:
+    if any(cat not in ASSET_CATEGORIES for cat in paths) or paths != _selected_paths(paths, target_dirs):
+        raise OSError("invalid_history_asset_restore_journal")
+
+
+def restore_backup_asset_targets(stage: Path, target_dirs: Mapping[str, Path | None]) -> None:
+    """Restore previous files from the journal while the restore still holds the asset locks."""
+    with ZipFile(stage) as archive:
+        state = json.loads(archive.read("manifest.json"))
+        _validate_staged_paths(state["paths"], target_dirs)
+        _restore_previous_assets(archive, state["previous"], state["paths"], target_dirs, stage.parent)
 
 
 def _read_seed(archive: ZipFile, snapshot: str) -> bytes | None:
@@ -432,49 +480,51 @@ def recover_asset_restore(
 ) -> bool:
     """Replay the snapshot matching SQLite before any asset catalogs read its files."""
     stage, pending, rollback = _journal_paths(db_path)
-    pending.unlink(missing_ok=True)
-    rolling_back = rollback.exists() or rollback.is_symlink()
-    if rolling_back:
-        stage = rollback
-    try:
-        info = stage.lstat()
-    except FileNotFoundError:
+    if not any(path.exists() or path.is_symlink() for path in (stage, pending, rollback)):
         return False
-    if not stat.S_ISREG(info.st_mode):
-        raise OSError("invalid_history_asset_restore_journal")
-    rebuild_corpus = False
-    with ZipFile(stage) as archive:
-        state = json.loads(archive.read("manifest.json"))
-        epoch = state["epoch"]
-        if type(epoch) is not int or epoch < 1:
+    # Imported here because the corpus manager also records mutations in this module.
+    from .rag_pipeline import _lock_corpus_writes
+
+    corpus_dir = target_dirs.get("corpus")
+    corpus_guard = _lock_corpus_writes(corpus_dir) if corpus_dir is not None else nullcontext()
+    with corpus_guard:
+        pending.unlink(missing_ok=True)
+        rolling_back = rollback.exists() or rollback.is_symlink()
+        if rolling_back:
+            stage = rollback
+        try:
+            info = stage.lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(info.st_mode):
             raise OSError("invalid_history_asset_restore_journal")
-        if committed_epoch == epoch or (rolling_back and committed_epoch > epoch):
-            paths = state["paths"]
-            if any(cat not in ASSET_CATEGORIES for cat in paths) or paths != _selected_paths(paths, target_dirs):
+        rebuild_corpus = False
+        with ZipFile(stage) as archive:
+            state = json.loads(archive.read("manifest.json"))
+            epoch = state["epoch"]
+            if type(epoch) is not int or epoch < 1:
                 raise OSError("invalid_history_asset_restore_journal")
-            if committed_epoch == epoch:
-                categories = {
-                    cat: {name: raw.decode("utf-8") for name, raw in _read_staged_assets(archive, "target", cat, names)}
-                    for cat, names in state["target"].items() if cat in paths
-                }
-                seed = _read_seed(archive, "target")
-                _, _, rebuild_corpus = write_validated_backup_assets(
-                    categories, seed.decode("utf-8") if seed is not None else None,
-                    target_dirs=target_dirs, runtime_root=db_path.parent,
-                )
-            else:
-                previous = {}
-                for cat, (existed, names) in state["previous"].items():
-                    directory = target_dirs.get(cat) if cat in paths else None
-                    if directory is None:
-                        raise OSError("invalid_history_asset_restore_journal")
-                    files = dict(_read_staged_assets(archive, "previous", cat, names))
-                    previous[cat] = (directory, existed, files)
-                restore_backup_asset_targets(AssetSnapshot(
-                    previous, db_path.parent / SEED_STATE_FILENAME, _read_seed(archive, "previous"),
-                ))
-                rebuild_corpus = "corpus" in previous
-    if rebuild_corpus:
-        request_corpus_index_rebuild(db_path, committed_epoch)
-    finish_asset_restore(stage)
-    return rebuild_corpus
+            if committed_epoch == epoch or (rolling_back and committed_epoch > epoch):
+                paths = state["paths"]
+                _validate_staged_paths(paths, target_dirs)
+                if committed_epoch == epoch:
+                    categories = {
+                        cat: {
+                            name: archive.read(member).decode("utf-8")
+                            for name, member in _staged_asset_members("target", cat, names)
+                        }
+                        for cat, names in state["target"].items() if cat in paths
+                    }
+                    seed = _read_seed(archive, "target")
+                    _, _, rebuild_corpus = write_validated_backup_assets(
+                        categories, seed.decode("utf-8") if seed is not None else None,
+                        target_dirs=target_dirs, runtime_root=db_path.parent,
+                    )
+                else:
+                    previous = state["previous"]
+                    _restore_previous_assets(archive, previous, paths, target_dirs, db_path.parent)
+                    rebuild_corpus = "corpus" in previous
+        if rebuild_corpus:
+            request_corpus_index_rebuild(db_path, committed_epoch)
+        finish_asset_restore(stage)
+        return rebuild_corpus

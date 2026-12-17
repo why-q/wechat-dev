@@ -1401,7 +1401,7 @@ class TestScorecardMarkdown(unittest.TestCase):
 
         lan_env = {
             "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "true",
-            "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+            "SUPPORT_DECISION_BASE_URL": "https://192.168.1.10:8000",
             "SUPPORT_DECISION_API_KEY": "sk-lan-key",
         }
         with patch.dict(os.environ, {}, clear=False):
@@ -1410,13 +1410,13 @@ class TestScorecardMarkdown(unittest.TestCase):
             client = _maybe_build_decision_client(lan_env)
             self.assertIsNotNone(client)
             assert client is not None
-            self.assertEqual(client.endpoint_url, "http://192.168.1.10:8000/v1/systemone")
+            self.assertEqual(client.endpoint_url, "https://192.168.1.10:8000/v1/systemone")
 
             # Without SUPPORT_ALLOW_PRIVATE_MODEL_URLS in env or os.environ, private LAN IP is still rejected.
             with self.assertRaises(ValueError):
                 _maybe_build_decision_client(
                     {
-                        "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+                        "SUPPORT_DECISION_BASE_URL": "https://192.168.1.10:8000",
                         "SUPPORT_DECISION_API_KEY": "sk-lan-key",
                     }
                 )
@@ -1437,7 +1437,7 @@ class TestScorecardMarkdown(unittest.TestCase):
                 _maybe_build_decision_client(
                     {
                         "SUPPORT_ALLOW_PRIVATE_MODEL_URLS": "false",
-                        "SUPPORT_DECISION_BASE_URL": "http://192.168.1.10:8000",
+                        "SUPPORT_DECISION_BASE_URL": "https://192.168.1.10:8000",
                         "SUPPORT_DECISION_API_KEY": "sk-lan-key",
                     }
                 )

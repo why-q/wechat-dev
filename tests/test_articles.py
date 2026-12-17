@@ -1,27 +1,20 @@
-"""Tests for WeChat article HTML-to-Markdown cleaning and archive ingest endpoints."""
+"""Tests for WeChat article cleaning, local archiving, and the archive listing."""
 
 from __future__ import annotations
 
 import errno
-import io
 import json
+import multiprocessing
 import os
-import socket
 import stat
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
 
-import uvicorn
 import yaml
 
-os.environ.setdefault("WECHAT_TOKEN", "test-only-token")
-
-import app as wechat_app
 import relay_receiver
 from support_backend.articles import (
     ArticleArchiveError,
@@ -45,6 +38,17 @@ def _parse_frontmatter(md_text: str) -> tuple[dict, str]:
     assert md_text.startswith("---\n"), "markdown must start with YAML frontmatter"
     _, fm_raw, body = md_text.split("---\n", 2)
     return yaml.safe_load(fm_raw), body.lstrip("\n")
+
+
+def _competing_stage_write(root, article_id, start, outcomes):
+    store = ArticleArchiveStore(root)
+    records = normalize_wechat_article_items(
+        {"articles": [{"article_id": article_id, "title": article_id, "content": "<p>同步正文</p>"}]},
+    )
+    with patch("support_backend.articles.MAX_STAGED_ARCHIVE_FILES", 1):
+        start.wait(timeout=5)
+        result = store.ingest_articles(records)
+    outcomes.put(result.processed[0]["status"])
 
 
 class ArticleCleanerTests(unittest.TestCase):
@@ -348,7 +352,8 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
                 }
             ],
         }
-        first = self.store.ingest_payload(batch)
+        records = normalize_wechat_article_items(batch)
+        first = self.store.ingest_articles(records, sync_run_id="run-001")
         self.assertEqual((first.created, first.updated, first.unchanged, first.skipped), (1, 0, 0, 1))
         self.assertEqual(first.total_stored, 1)
 
@@ -362,14 +367,14 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
         self.assertNotIn("mmbiz.qpic.cn", body)
 
         # Second ingest with identical content should be unchanged.
-        second = self.store.ingest_payload(batch)
+        second = self.store.ingest_articles(records, sync_run_id="run-001")
         self.assertEqual((second.created, second.updated, second.unchanged, second.skipped), (0, 0, 1, 1))
 
         # Updated title & body should rewrite file and remove old slug filename.
         old_file = md_files[0]
         batch["items"][0]["content"]["news_item"][0]["title"] = "静音舱预约指南（修订版）"
         batch["items"][0]["content"]["news_item"][0]["content"] = "<p>新增扫码签到说明。</p>"
-        third = self.store.ingest_payload(batch)
+        third = self.store.ingest_articles(normalize_wechat_article_items(batch), sync_run_id="run-001")
         self.assertEqual((third.created, third.updated, third.unchanged, third.skipped), (0, 1, 0, 1))
         self.assertFalse(old_file.exists())
         new_files = list(self.articles_dir.glob("*.md"))
@@ -379,6 +384,84 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
         # Audit log should have 3 lines.
         runs = (self.articles_dir / "sync-runs.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(runs), 3)
+
+    def test_stage_budget_counts_legacy_and_new_files_across_batches(self):
+        legacy = self.articles_dir / "legacy.md"
+        legacy.write_text("保存的旧文章\n", encoding="utf-8")
+        records = normalize_wechat_article_items({
+            "articles": [
+                {"article_id": "first", "title": "第一篇", "content": "<p>文章内容</p>"},
+                {"article_id": "second", "title": "第二篇", "content": "<p>文章内容</p>"},
+            ],
+        })
+        with patch("support_backend.articles.MAX_STAGED_ARCHIVE_FILES", 2):
+            initial = self.store.ingest_articles(records)
+            repeat = ArticleArchiveStore(self.articles_dir).ingest_articles(records)
+        self.assertEqual([item["status"] for item in initial.processed], ["created", "skipped_archive_limit"])
+        self.assertEqual([item["status"] for item in repeat.processed], ["unchanged", "skipped_archive_limit"])
+        self.assertCountEqual([p.name for p in self.articles_dir.glob("*.md")], [legacy.name, initial.processed[0]["filename"]])
+        self.assertEqual(legacy.read_text(encoding="utf-8"), "保存的旧文章\n")
+
+    def test_stage_replacement_uses_net_utf8_bytes_and_preserves_rejected_original(self):
+        article = {"article_id": "sync", "title": "阅览室开放须知", "content": "<p>原有文章正文内容。</p>"}
+        batch = {"articles": [article]}
+        record, = normalize_wechat_article_items(batch)
+        byte_limit = len(render_article_markdown(record).markdown_text.encode("utf-8"))
+        with (
+            patch("support_backend.articles.MAX_STAGED_ARCHIVE_BYTES", byte_limit),
+            patch("support_backend.articles.MAX_STAGED_ARCHIVE_FILES", 1),
+        ):
+            initial = self.store.ingest_articles([record])
+            self.assertEqual(initial.created, 1)
+            original_path = self.articles_dir / initial.processed[0]["filename"]
+            original_body = original_path.read_bytes()
+            original_manifest = self.store.manifest_path.read_bytes()
+            self.assertEqual(len(original_body), byte_limit)
+
+            other = normalize_wechat_article_items({"articles": [{**article, "article_id": "other"}]})
+            with patch("support_backend.articles.MAX_STAGED_ARCHIVE_FILES", 2):
+                rejected_new = self.store.ingest_articles(other)
+            self.assertEqual(rejected_new.processed[0]["status"], "skipped_archive_limit")
+
+            article["content"] = "<p>原有文章正文内容。修订。</p>"
+            rejected = self.store.ingest_articles(normalize_wechat_article_items(batch))
+            self.assertEqual(rejected.processed[0]["status"], "skipped_archive_limit")
+            self.assertEqual(original_path.read_bytes(), original_body)
+            self.assertEqual(self.store.manifest_path.read_bytes(), original_manifest)
+
+            article.update(title="新须知", content="<p>新正文。</p>")
+            with patch("support_backend.articles.MAX_STAGED_ARCHIVE_BYTES", 1):
+                # A legacy archive may already exceed the new cap. A shrinking rename still fits.
+                replacement = self.store.ingest_articles(normalize_wechat_article_items(batch))
+        self.assertEqual(replacement.updated, 1)
+        updated_path = self.articles_dir / replacement.processed[0]["filename"]
+        self.assertEqual(list(self.articles_dir.glob("*.md")), [updated_path])
+        self.assertLess(updated_path.stat().st_size, byte_limit)
+        self.assertIn("新正文。", updated_path.read_text(encoding="utf-8"))
+
+    def test_stage_concurrent_processes_share_the_same_remaining_slot(self):
+        ctx = multiprocessing.get_context("fork")
+        start = ctx.Barrier(2)
+        outcomes = ctx.Queue()
+        workers = [
+            ctx.Process(target=_competing_stage_write, args=(self.articles_dir, article_id, start, outcomes))
+            for article_id in ("同期甲", "同期乙")
+        ]
+        try:
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=5)
+                self.assertEqual(worker.exitcode, 0)
+            self.assertCountEqual([outcomes.get(timeout=1), outcomes.get(timeout=1)], ["created", "skipped_archive_limit"])
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(timeout=2)
+            outcomes.close()
+        [article] = self.store.list_articles()["articles"]
+        self.assertEqual([p.name for p in self.articles_dir.glob("*.md")], [article["filename"]])
 
     def test_ingest_rotates_sync_run_log_without_changing_the_manifest(self):
         self.store.ingest_articles([], sync_run_id="run-1")
@@ -393,7 +476,7 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
 
     def test_manifest_write_failure_preserves_same_filename_update(self):
         article = {"article_id": "same", "title": "入馆须知", "content": "<p>原正文</p>"}
-        original = self.store.ingest_payload({"articles": [article]})
+        original = self.store.ingest_articles(normalize_wechat_article_items({"articles": [article]}))
         filename = original.processed[0]["filename"]
         path = self.articles_dir / filename
         manifest_before = self.store.manifest_path.read_bytes()
@@ -409,7 +492,7 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
 
         with patch("support_backend.shared.os.replace", side_effect=fail_manifest_replace):
             with self.assertRaisesRegex(OSError, "manifest replace failed"):
-                self.store.ingest_payload({"articles": [article]})
+                self.store.ingest_articles(normalize_wechat_article_items({"articles": [article]}))
 
         self.assertEqual(self.store.manifest_path.read_bytes(), manifest_before)
         self.assertEqual(path.read_bytes(), article_before)
@@ -418,21 +501,21 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
     def test_manifest_write_failure_preserves_archive_without_hard_links(self):
         article = {"article_id": "same", "title": "入馆须知", "content": "<p>原正文</p>"}
         batch = {"articles": [article]}
-        self.store.ingest_payload(batch)
+        self.store.ingest_articles(normalize_wechat_article_items(batch))
         before = {p.name: p.read_bytes() for p in self.articles_dir.iterdir()}
         article["content"] = "<p>新版正文</p>"
 
         with patch("support_backend.articles.os.link", side_effect=OSError(errno.ENOTSUP, "hard links unsupported")):
             with patch.object(self.store, "_save_manifest_unlocked", side_effect=OSError("manifest write failed")):
                 with self.assertRaisesRegex(OSError, "manifest write failed"):
-                    self.store.ingest_payload(batch)
+                    self.store.ingest_articles(normalize_wechat_article_items(batch))
 
         self.assertEqual({p.name: p.read_bytes() for p in self.articles_dir.iterdir()}, before)
 
     def test_manifest_write_failure_rolls_back_renames_and_batch(self):
         same = {"article_id": "same", "title": "入馆须知", "content": "<p>旧须知</p>"}
         renamed = {"article_id": "renamed", "title": "借阅通知", "content": "<p>旧通知</p>"}
-        original = self.store.ingest_payload({"articles": [same, renamed]})
+        original = self.store.ingest_articles(normalize_wechat_article_items({"articles": [same, renamed]}))
         same_filename, old_filename = (row["filename"] for row in original.processed)
         before = {p.name: p.read_bytes() for p in self.articles_dir.iterdir()}
         same["content"] = "<p>新须知</p>"
@@ -449,11 +532,11 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
 
         with patch("support_backend.shared.os.replace", side_effect=fail_batch_replace):
             with self.assertRaisesRegex(OSError, "manifest replace failed"):
-                self.store.ingest_payload(batch)
+                self.store.ingest_articles(normalize_wechat_article_items(batch))
 
         self.assertEqual({p.name: p.read_bytes() for p in self.articles_dir.iterdir()}, before)
 
-        result = self.store.ingest_payload(batch)
+        result = self.store.ingest_articles(normalize_wechat_article_items(batch))
         self.assertEqual((result.created, result.updated, result.skipped), (1, 2, 1))
         manifest = self.store.load_manifest()
         self.assertEqual(manifest["freepublish:same:0"]["filename"], same_filename)
@@ -471,7 +554,7 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
         first = {"article_id": "first", "title": "入馆须知", "content": "<p>旧须知</p>"}
         second = {"article_id": "second", "title": "借阅通知", "content": "<p>旧通知</p>"}
         batch = {"articles": [first, second]}
-        original = self.store.ingest_payload(batch)
+        original = self.store.ingest_articles(normalize_wechat_article_items(batch))
         second_path = self.articles_dir / original.processed[1]["filename"]
         before = {p.name: p.read_bytes() for p in self.articles_dir.iterdir()}
         first["content"] = "<p>新须知</p>"
@@ -485,63 +568,31 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
 
         with patch("support_backend.shared.os.replace", side_effect=fail_article_replace):
             with self.assertRaisesRegex(OSError, "second article replace failed"):
-                self.store.ingest_payload(batch)
+                self.store.ingest_articles(normalize_wechat_article_items(batch))
 
         self.assertEqual({p.name: p.read_bytes() for p in self.articles_dir.iterdir()}, before)
 
-    def test_relay_articles_endpoints_require_auth_and_ingest_and_list(self):
-        payload = json.dumps(
-            {
-                "origin_source": "freepublish",
-                "items": [
-                    {
-                        "article_id": "pub-200",
-                        "update_time": 1764460800,
-                        "content": {
-                            "news_item": [
-                                {
-                                    "title": "入馆须知",
-                                    "author": "汕大图书馆",
-                                    "digest": "请刷校园卡入馆",
-                                    "content": "<p>读者请刷<strong>校园卡</strong>入馆。</p>",
-                                    "url": "https://mp.weixin.qq.com/s/entry-rules",
-                                }
-                            ]
-                        },
-                    }
-                ],
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
+    def test_relay_articles_lists_existing_archive_for_admin(self):
+        articles = normalize_wechat_article_items({"articles": [{
+            "article_id": "pub-200",
+            "title": "入馆须知",
+            "content_html": "<p>读者请刷<strong>校园卡</strong>入馆。</p>",
+            "url": "https://mp.weixin.qq.com/s/entry-rules",
+        }]})
+        self.store.ingest_articles(articles)
 
-        with patch.object(relay_receiver, "_AUTH_TOKEN", "secret-token"):
-            unauth = self.client.request("POST", "/relay/articles/ingest", body=payload)
+        with patch.object(relay_receiver, "_ADMIN_TOKEN", "admin-token"):
+            unauth = self.client.request("GET", "/relay/articles")
             self.assertEqual(unauth.status_code, 401)
-
-            auth = {"authorization": "Bearer secret-token"}
-            bad = self.client.request(
-                "POST",
-                "/relay/articles/ingest",
-                body=b'{"not_items": 123}',
-                headers=auth,
-            )
-            self.assertEqual(bad.status_code, 422)
-
-            ok = self.client.request("POST", "/relay/articles/ingest", body=payload, headers=auth)
-            self.assertEqual(ok.status_code, 200)
-            body = json.loads(ok.text)
-            self.assertTrue(body["ok"])
-            self.assertEqual(body["created"], 1)
-            self.assertEqual(body["total_stored"], 1)
-
             listing = self.client.request(
-                "GET", "/relay/articles", query="limit=10", headers=auth
+                "GET", "/relay/articles", query="limit=10",
+                headers={"authorization": "Bearer admin-token"},
             )
-            self.assertEqual(listing.status_code, 200)
-            listed = json.loads(listing.text)
-            self.assertEqual(listed["total_count"], 1)
-            self.assertEqual(listed["non_empty_count"], 1)
-            self.assertEqual(listed["articles"][0]["title"], "入馆须知")
+        self.assertEqual(listing.status_code, 200)
+        listed = json.loads(listing.text)
+        self.assertEqual(listed["total_count"], 1)
+        self.assertEqual(listed["non_empty_count"], 1)
+        self.assertEqual(listed["articles"][0]["title"], "入馆须知")
 
     def test_deleted_and_promoted_tombstones_prevent_resurrection_on_resync(self):
         batch = {
@@ -575,7 +626,7 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
                 },
             ],
         }
-        first = self.store.ingest_payload(batch)
+        first = self.store.ingest_articles(normalize_wechat_article_items(batch))
         self.assertEqual((first.created, first.skipped, first.total_stored), (2, 0, 2))
         del_fname = first.processed[0]["filename"]
         prom_fname = first.processed[1]["filename"]
@@ -595,7 +646,7 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
         # Deleted articles stay suppressed; promoted articles accept changed upstream versions.
         batch["items"][0]["content"]["news_item"][0]["content"] = "<p>上游更新后的正文一</p>"
         batch["items"][1]["content"]["news_item"][0]["content"] = "<p>上游更新后的正文二</p>"
-        resync = self.store.ingest_payload(batch)
+        resync = self.store.ingest_articles(normalize_wechat_article_items(batch))
         self.assertEqual((resync.created, resync.updated, resync.unchanged, resync.skipped), (0, 1, 0, 1))
         self.assertEqual(resync.total_stored, 1)
         self.assertEqual(len(list(self.articles_dir.glob("*.md"))), 1)
@@ -622,7 +673,7 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
                 }
             ],
         }
-        first = self.store.ingest_payload(batch)
+        first = self.store.ingest_articles(normalize_wechat_article_items(batch))
         fname = first.processed[0]["filename"]
         edited_text = "---\ntitle: \"馆员手工修订标题\"\nsource: \"https://mp.weixin.qq.com/s/edit-1\"\n---\n\n# 馆员手工修订标题\n\n馆员修订后的权威说明。\n"
         (self.articles_dir / fname).write_text(edited_text, encoding="utf-8")
@@ -640,7 +691,7 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
         # Upstream changes both title and body; sync must NOT overwrite librarian's edit.
         batch["items"][0]["content"]["news_item"][0]["title"] = "上游改名后的通知"
         batch["items"][0]["content"]["news_item"][0]["content"] = "<p>上游覆盖正文</p>"
-        second = self.store.ingest_payload(batch)
+        second = self.store.ingest_articles(normalize_wechat_article_items(batch))
         self.assertEqual((second.created, second.updated, second.unchanged, second.skipped), (0, 0, 0, 1))
         self.assertEqual(second.processed[0]["status"], "skipped_edited")
         self.assertEqual(second.total_stored, 1)
@@ -677,454 +728,11 @@ class ArticleArchiveStoreAndEndpointTests(unittest.TestCase):
         }
         with self.assertLogs("support_backend.articles", level="ERROR") as logs:
             with self.assertRaises(ArticleArchiveError):
-                self.store.ingest_payload(batch)
+                self.store.ingest_articles(normalize_wechat_article_items(batch))
         self.assertTrue(any("Corrupt" in msg for msg in logs.output))
         # Corrupt manifest must remain intact on disk (never silently wiped to {}).
         self.assertEqual(manifest_path.read_text(encoding="utf-8"), corrupt_payload)
         self.assertEqual(list(self.articles_dir.glob("*.md")), [])
-
-
-def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-class CloudArticleSyncTests(unittest.TestCase):
-    def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
-        self.articles_dir = Path(self.tmpdir.name) / "articles"
-        self.cloud_client = _ASGIClient(wechat_app.app)
-
-    def tearDown(self):
-        self.tmpdir.cleanup()
-
-    def test_sync_articles_auth_validation_and_dry_run(self):
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", ""),
-            patch.object(wechat_app, "_FORWARD_TOKEN", ""),
-        ):
-            disabled = self.cloud_client.request("POST", "/sync/articles")
-        self.assertEqual(disabled.status_code, 404)
-
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
-            patch.object(wechat_app, "_FORWARD_TOKEN", "shared-token"),
-            patch.object(wechat_app, "_CLOUD_PUSH_ENABLED", True),
-            patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
-        ):
-            unauth = self.cloud_client.request("POST", "/sync/articles")
-            self.assertEqual(unauth.status_code, 401)
-
-            wrong_tok = self.cloud_client.request(
-                "POST", "/sync/articles", headers={"authorization": "Bearer shared-token"}
-            )
-            self.assertEqual(wrong_tok.status_code, 401)
-
-            auth = {"authorization": "Bearer sync-secret-token"}
-            bad_source = self.cloud_client.request(
-                "POST",
-                "/sync/articles",
-                body=b'{"source":"unknown"}',
-                headers=auth,
-            )
-            self.assertEqual(bad_source.status_code, 422)
-
-            mock_page = {
-                "total_count": 12,
-                "item_count": 1,
-                "item": [
-                    {
-                        "article_id": "a-1",
-                        "update_time": 1764460800,
-                        "content": {
-                            "news_item": [
-                                {
-                                    "title": "测试通知",
-                                    "content": "<p>正文</p>",
-                                    "url": "https://mp.weixin.qq.com/s/test1",
-                                }
-                            ]
-                        },
-                    }
-                ],
-            }
-            with patch.object(wechat_app, "_request_json", return_value=mock_page) as mock_req:
-                res = self.cloud_client.request(
-                    "POST",
-                    "/sync/articles",
-                    body=b'{"dry_run":true,"page_size":1,"max_pages":1}',
-                    headers=auth,
-                )
-            self.assertEqual(res.status_code, 200)
-            data = json.loads(res.text)
-            self.assertTrue(data["ok"])
-            self.assertTrue(data["dry_run"])
-            self.assertEqual(data["mode"], "cloud_open_api")
-            self.assertEqual(data["total_count"], 12)
-            self.assertEqual(data["items_fetched"], 1)
-            self.assertEqual(data["batches_forwarded"], 0)
-            self.assertTrue(data["has_more"])
-            called_url = mock_req.call_args[0][0]
-            self.assertEqual(called_url, "http://api.weixin.qq.com/cgi-bin/freepublish/batchget")
-
-    def test_sync_articles_surfaces_wechat_api_errcode(self):
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
-            patch.object(wechat_app, "_FORWARD_TOKEN", "shared-token"),
-            patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
-            patch.object(
-                wechat_app,
-                "_request_json",
-                return_value={"errcode": 48001, "errmsg": "api unauthorized rid: article-request-123"},
-            ),
-        ):
-            res = self.cloud_client.request(
-                "POST",
-                "/sync/articles",
-                body=b'{"dry_run":true}',
-                headers={"authorization": "Bearer sync-secret-token"},
-            )
-        self.assertEqual(res.status_code, 502)
-        detail = json.loads(res.text)["detail"]
-        self.assertEqual(detail["code"], "wechat_api_rejected")
-        self.assertEqual(detail["errcode"], 48001)
-        self.assertNotIn("article-request-123", res.text)
-
-    def test_sync_rejects_invalid_article_page(self):
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
-            patch.object(wechat_app, "_request_json") as fetch,
-            patch.object(wechat_app, "_forward_article_batch") as forward,
-        ):
-            for source in ("freepublish", "material"):
-                for page in ({}, {"item": None}, {"item": {"article_id": "broken"}}):
-                    with self.subTest(source=source, page=page):
-                        fetch.return_value = page
-                        res = self.cloud_client.request(
-                            "POST",
-                            "/sync/articles",
-                            body=json.dumps({"source": source, "use_open_api": True}).encode(),
-                            headers={"authorization": "Bearer sync-secret-token"},
-                        )
-                        self.assertEqual(res.status_code, 502)
-                        self.assertEqual(json.loads(res.text)["detail"]["code"], "wechat_api_invalid_response")
-            forward.assert_not_called()
-
-    def test_sync_accepts_empty_article_page(self):
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
-            patch.object(wechat_app, "_request_json", return_value={"total_count": 0, "item_count": 0, "item": []}),
-            patch.object(wechat_app, "_forward_article_batch") as forward,
-        ):
-            for source in ("freepublish", "material"):
-                with self.subTest(source=source):
-                    res = self.cloud_client.request(
-                        "POST",
-                        "/sync/articles",
-                        body=json.dumps({"source": source, "use_open_api": True}).encode(),
-                        headers={"authorization": "Bearer sync-secret-token"},
-                    )
-                    self.assertEqual(res.status_code, 200)
-                    summary = json.loads(res.text)
-                    self.assertTrue(summary["ok"])
-                    self.assertFalse(summary["has_more"])
-                    self.assertEqual(summary["items_fetched"], 0)
-            forward.assert_not_called()
-
-    def test_sync_splits_pages_by_encoded_body_size_and_dry_run_keeps_offsets(self):
-        start_offset = 98
-        items = [
-            {
-                "article_id": f"a-{offset}",
-                "content": {"news_item": [{"title": "通知", "content": "文" * size + '"\\\n'}]},
-            }
-            for offset, size in enumerate((75, 1, 1, 75, 75), start_offset)
-        ]
-        headers = {"authorization": "Bearer sync-secret-token", "x-wx-env": "test-env"}
-        byte_limit = len(json.dumps({
-            "schema_version": 1,
-            "origin_source": "freepublish",
-            "sync_run_id": "sync-20000101T000000Z-00000",
-            "page_offset": 102,
-            "total_count": 103,
-            "items": [items[-1]],
-            "wx_headers": {"x-wx-env": "test-env"},
-        }, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        fetch_offsets = []
-        forwarded = []
-        wire_sizes = []
-
-        def fetch_page(url, body, *, timeout):
-            offset = body["offset"]
-            fetch_offsets.append(offset)
-            index = offset - start_offset
-            return {"total_count": 103, "item": items[index:index + body["count"]]}
-
-        def archive(request, *, timeout):
-            wire_sizes.append(len(request.data))
-            if wire_sizes[-1] > byte_limit:
-                raise HTTPError(request.full_url, 413, "too large", {}, None)
-            payload = json.loads(request.data)
-            forwarded.append((payload["page_offset"], payload["items"]))
-            return io.BytesIO(json.dumps({"ok": True, "created": len(payload["items"])}).encode())
-
-        params = {"start_offset": start_offset, "page_size": 4, "forward_batch_size": 20, "use_open_api": True}
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
-            patch.object(wechat_app, "_MAX_ARTICLE_INGEST_BODY_BYTES", byte_limit),
-            patch.object(wechat_app, "_request_json", side_effect=fetch_page),
-            patch.object(wechat_app, "_forward_urlopen", side_effect=archive) as send,
-        ):
-            dry = self.cloud_client.request(
-                "POST", "/sync/articles", body=json.dumps(dict(params, dry_run=True)).encode(), headers=headers,
-            )
-            self.assertEqual(dry.status_code, 200, dry.text)
-            dry_offsets = fetch_offsets.copy()
-            send.assert_not_called()
-            fetch_offsets.clear()
-            live = self.cloud_client.request(
-                "POST", "/sync/articles", body=json.dumps(params).encode(), headers=headers,
-            )
-
-        self.assertEqual(live.status_code, 200, live.text)
-        self.assertEqual(fetch_offsets, [98, 102])
-        self.assertEqual(dry_offsets, fetch_offsets)
-        self.assertEqual(forwarded, [(98, items[:1]), (99, items[1:3]), (101, items[3:4]), (102, items[4:])])
-        self.assertEqual(wire_sizes[-1], byte_limit)
-        dry_summary, live_summary = json.loads(dry.text), json.loads(live.text)
-        for key in ("next_offset", "has_more", "pages_fetched", "items_fetched", "articles_fetched"):
-            self.assertEqual(dry_summary[key], live_summary[key])
-        self.assertEqual(live_summary["next_offset"], 103)
-        self.assertFalse(live_summary["has_more"])
-        self.assertEqual(live_summary["created"], 5)
-        self.assertEqual(live_summary["batches_forwarded"], 4)
-        self.assertEqual(dry_summary["batches_forwarded"], 0)
-        self.assertEqual(dry_summary["created"], 0)
-
-    def test_sync_rejects_unsplittable_item_at_same_offset_in_dry_run(self):
-        items = [
-            {"article_id": article_id, "content": {"news_item": [{"content": content}]}}
-            for article_id, content in (("first", "正文"), ("too-big", "文" * 256), ("last", "正文"))
-        ]
-        headers = {"authorization": "Bearer sync-secret-token"}
-        params = {"start_offset": 9, "use_open_api": True}
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
-            patch.object(wechat_app, "_MAX_ARTICLE_INGEST_BODY_BYTES", 512),
-            patch.object(wechat_app, "_request_json", return_value={"total_count": 12, "item": items}),
-            patch.object(wechat_app, "_forward_urlopen", return_value=io.BytesIO(b'{"ok":true}')) as send,
-        ):
-            dry = self.cloud_client.request(
-                "POST", "/sync/articles", body=json.dumps(dict(params, dry_run=True)).encode(), headers=headers,
-            )
-            send.assert_not_called()
-            live = self.cloud_client.request(
-                "POST", "/sync/articles", body=json.dumps(params).encode(), headers=headers,
-            )
-
-        self.assertEqual(dry.status_code, 502, dry.text)
-        self.assertEqual(live.status_code, 502, live.text)
-        detail = json.loads(live.text)["detail"]
-        self.assertEqual(json.loads(dry.text)["detail"], detail)
-        self.assertEqual(detail["code"], "article_item_too_large")
-        self.assertEqual(detail["next_offset"], 10)
-        self.assertRegex(detail["message"], r"offset 10 needs [89]\d\d bytes.*512 bytes")
-        send.assert_called_once()
-        self.assertEqual(json.loads(send.call_args.args[0].data)["items"], items[:1])
-
-    def test_sync_reports_retry_offset_after_an_ingest_batch_fails(self):
-        items = [
-            {"article_id": article_id, "content": {"news_item": [{"content": "正文"}]}}
-            for article_id in ("first", "second", "third")
-        ]
-        headers = {"authorization": "Bearer sync-secret-token"}
-        archived = []
-
-        def fetch_page(url, body, *, timeout):
-            return {"total_count": 43, "item": items[body["offset"] - 40:]}
-
-        def archive(request, *, timeout):
-            payload = json.loads(request.data)
-            if payload["page_offset"] == 41 and len(archived) == 1 and not retrying:
-                raise HTTPError(request.full_url, 503, "unavailable", {}, None)
-            archived.extend(payload["items"])
-            return io.BytesIO(b'{"ok":true,"created":1}')
-
-        retrying = False
-        params = {"start_offset": 40, "forward_batch_size": 1, "use_open_api": True}
-        with (
-            patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", "sync-secret-token"),
-            patch.object(wechat_app, "_ARTICLE_INGEST_URL", "https://receiver.invalid/relay/articles/ingest"),
-            patch.object(wechat_app, "_request_json", side_effect=fetch_page),
-            patch.object(wechat_app, "_forward_urlopen", side_effect=archive),
-        ):
-            failure = self.cloud_client.request(
-                "POST", "/sync/articles", body=json.dumps(params).encode(), headers=headers,
-            )
-            self.assertEqual(failure.status_code, 502, failure.text)
-            detail = json.loads(failure.text)["detail"]
-            self.assertEqual(detail["code"], "backend_ingest_http_error")
-            self.assertEqual(detail["next_offset"], 41)
-            self.assertEqual(archived, items[:1])
-            retrying = True
-            resumed = self.cloud_client.request(
-                "POST", "/sync/articles", body=json.dumps(dict(params, start_offset=detail["next_offset"])).encode(),
-                headers=headers,
-            )
-
-        self.assertEqual(resumed.status_code, 200, resumed.text)
-        self.assertEqual(json.loads(resumed.text)["next_offset"], 43)
-        self.assertEqual(archived, items)
-
-    def test_end_to_end_cloud_sync_paginates_and_writes_cleaned_markdown_on_backend(self):
-        port = _free_tcp_port()
-        log_path = Path(self.tmpdir.name) / "relay" / "events.jsonl"
-        db_path = Path(self.tmpdir.name) / "relay" / "support.db"
-        auth_token = "e2e-article-token"
-
-        with (
-            patch.object(relay_receiver, "_AUTH_TOKEN", auth_token),
-            patch.object(relay_receiver, "_LOG_PATH", log_path),
-            patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(db_path)),
-            patch.object(relay_receiver, "_SUPPORT_ARTICLES_DIR_RAW", str(self.articles_dir)),
-            patch.object(relay_receiver, "_SUPPORT_TIER2_ENABLED", False),
-            patch.object(relay_receiver, "_CLOUD_EXPECTED_SOURCE", ""),
-            patch.object(relay_receiver, "_CLOUD_EXPECTED_ENV", ""),
-            patch.object(relay_receiver, "_CLOUD_EXPECTED_APPID", ""),
-        ):
-            config = uvicorn.Config(
-                relay_receiver.app,
-                host="127.0.0.1",
-                port=port,
-                log_level="warning",
-                access_log=False,
-            )
-            server = uvicorn.Server(config)
-            thread = threading.Thread(target=server.run, daemon=True)
-            thread.start()
-            try:
-                deadline = time.monotonic() + 5.0
-                while not server.started and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertTrue(server.started, "relay receiver server failed to start")
-
-                pages = {
-                    0: {
-                        "total_count": 3,
-                        "item_count": 2,
-                        "item": [
-                            {
-                                "article_id": "art-001",
-                                "update_time": 1764460800,
-                                "content": {
-                                    "news_item": [
-                                        {
-                                            "title": "图书馆座位预约说明",
-                                            "author": "汕大图书馆",
-                                            "digest": "座位预约规则",
-                                            "content": "<h2>预约流程</h2><p>通过公众号菜单进入预约。</p><img data-src='https://mmbiz.qpic.cn/seat.png'/>",
-                                            "url": "https://mp.weixin.qq.com/s/seat-guide",
-                                        }
-                                    ]
-                                },
-                            },
-                            {
-                                "article_id": "art-002",
-                                "update_time": 1764374400,
-                                "content": {
-                                    "news_item": [
-                                        {
-                                            "title": "电子资源校外访问",
-                                            "author": "技术部",
-                                            "digest": "CARSI 登录说明",
-                                            "content": "<p>支持<strong>CARSI</strong>校外访问知网。</p>",
-                                            "url": "https://mp.weixin.qq.com/s/carsi",
-                                        }
-                                    ]
-                                },
-                            },
-                        ],
-                    },
-                    2: {
-                        "total_count": 3,
-                        "item_count": 1,
-                        "item": [
-                            {
-                                "article_id": "art-003",
-                                "update_time": 1764288000,
-                                "content": {
-                                    "news_item": [
-                                        {
-                                            "title": "纯海报推送",
-                                            "author": "宣传部",
-                                            "digest": "活动海报",
-                                            "content": "<p><img data-src='https://mmbiz.qpic.cn/poster.jpg'/></p>",
-                                            "url": "https://mp.weixin.qq.com/s/poster-only",
-                                        }
-                                    ]
-                                },
-                            }
-                        ],
-                    },
-                }
-
-                def fake_wechat_api(url: str, payload: dict | None = None, *, timeout: float = 5):
-                    self.assertEqual(url, "http://api.weixin.qq.com/cgi-bin/freepublish/batchget")
-                    assert payload is not None
-                    return pages[payload["offset"]]
-
-                forward_url = f"http://127.0.0.1:{port}/relay/wechat"
-                with (
-                    patch.object(wechat_app, "_FORWARD_URL", forward_url),
-                    patch.object(wechat_app, "_FORWARD_TOKEN", auth_token),
-                    patch.object(wechat_app, "_ARTICLE_SYNC_TOKEN", auth_token),
-                    patch.object(wechat_app, "_ARTICLE_INGEST_URL", ""),
-                    patch.object(wechat_app, "_WECHAT_OPEN_API_ENABLED", True),
-                    patch.object(wechat_app, "_request_json", side_effect=fake_wechat_api),
-                ):
-                    first = self.cloud_client.request(
-                        "POST",
-                        "/sync/articles",
-                        body=b'{"page_size":2,"forward_batch_size":1}',
-                        headers={"authorization": f"Bearer {auth_token}"},
-                    )
-                    self.assertEqual(first.status_code, 200)
-                    first_data = json.loads(first.text)
-                    self.assertEqual(first_data["pages_fetched"], 2)
-                    self.assertEqual(first_data["items_fetched"], 3)
-                    self.assertEqual(first_data["batches_forwarded"], 3)
-                    self.assertEqual(first_data["created"], 3)
-                    self.assertEqual(first_data["total_stored"], 3)
-                    self.assertFalse(first_data["has_more"])
-
-                    # Re-syncing identical articles must be idempotent.
-                    second = self.cloud_client.request(
-                        "POST",
-                        "/sync/articles",
-                        body=b'{"page_size":2,"forward_batch_size":2}',
-                        headers={"authorization": f"Bearer {auth_token}"},
-                    )
-                    self.assertEqual(second.status_code, 200)
-                    second_data = json.loads(second.text)
-                    self.assertEqual(second_data["created"], 0)
-                    self.assertEqual(second_data["unchanged"], 3)
-
-                md_files = sorted(self.articles_dir.glob("*.md"))
-                self.assertEqual(len(md_files), 3)
-                combined_text = "\n".join(p.read_text(encoding="utf-8") for p in md_files)
-                self.assertIn("通过公众号菜单进入预约", combined_text)
-                self.assertIn("**CARSI**", combined_text)
-                self.assertNotIn("mmbiz.qpic.cn", combined_text)
-                self.assertTrue((self.articles_dir / "manifest.json").is_file())
-                self.assertTrue((self.articles_dir / "sync-runs.jsonl").is_file())
-            finally:
-                server.should_exit = True
-                thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":

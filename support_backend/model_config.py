@@ -147,7 +147,7 @@ def validate_http_base_url(
     protocol: str = "openai_chat",
     allow_private: bool | None = None,
 ) -> str:
-    """Validate an HTTP(S) base URL using shared SSRF/credential rules without query or fragment."""
+    """Validate a model base URL against transport, SSRF and protocol rules."""
     validated = _shared_validate_http_base_url(
         url,
         field_name="base_url",
@@ -865,6 +865,9 @@ class ModelRegistry:
             source="file",
         )
         validated.validate()
+        allow_private = self.allow_private_urls()
+        for provider in validated.providers:
+            validate_http_base_url(provider.base_url, protocol=provider.protocol, allow_private=allow_private)
         payload = json.dumps(validated.to_dict(mask_secrets=False), ensure_ascii=False, indent=2) + "\n"
         with self._lock:
             atomic_write_text(self.config_path, payload, mode=0o600)
