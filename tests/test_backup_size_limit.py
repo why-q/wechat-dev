@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from support_backend import SupportStore
-from support_backend import dashboard
+from support_backend import dashboard_backup
 
 
 class BackupSizeLimitTests(unittest.TestCase):
@@ -19,9 +19,9 @@ class BackupSizeLimitTests(unittest.TestCase):
             proxy = Mock(wraps=connection)
             proxy.backup.side_effect = AssertionError("oversized database was copied")
             try:
-                with patch.object(store, "_conn", proxy), patch.object(dashboard, "MAX_BACKUP_SQLITE_BYTES", 1):
+                with patch.object(store, "_conn", proxy), patch.object(dashboard_backup, "MAX_BACKUP_SQLITE_BYTES", 1):
                     with self.assertRaisesRegex(ValueError, "backup_too_large"):
-                        dashboard._build_history_backup_zip(
+                        dashboard_backup.build_history_backup_zip(
                             store, relay_store=None, operator="admin", now_epoch=0,
                         )
                 proxy.backup.assert_not_called()

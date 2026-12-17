@@ -1771,7 +1771,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertEqual(remove.read_text(encoding="utf-8"), "remove")
 
     def test_backup_asset_count_includes_eval_and_seed_files(self) -> None:
-        from support_backend import dashboard
+        from support_backend import dashboard_backup
         from support_backend.assets_migration import EVAL_CASES_FILENAME, SEED_STATE_FILENAME
 
         eval_file = self.root / EVAL_CASES_FILENAME
@@ -1780,16 +1780,16 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         seed_file.write_text("{}", encoding="utf-8")
         asset_dirs = {"eval": self.root, "runtime_root": self.root}
         with (
-            patch.object(dashboard, "_MAX_BACKUP_ASSET_FILES", 1),
-            patch.object(dashboard, "resolve_active_eval_cases_path", return_value=eval_file),
+            patch.object(dashboard_backup, "_MAX_BACKUP_ASSET_FILES", 1),
+            patch.object(dashboard_backup, "resolve_active_eval_cases_path", return_value=eval_file),
             self.assertRaisesRegex(ValueError, "backup_too_large"),
         ):
-            dashboard._collect_backup_asset_entries(asset_dirs)
+            dashboard_backup._collect_backup_asset_entries(asset_dirs)
 
     def test_history_backup_rejects_excess_asset_file_count(self) -> None:
-        from support_backend import dashboard
+        from support_backend import dashboard_backup
 
-        with patch.object(dashboard, "_MAX_BACKUP_ASSET_FILES", 1):
+        with patch.object(dashboard_backup, "_MAX_BACKUP_ASSET_FILES", 1):
             (self.dynamic_corpus_dir / "0. backup-limit-a.md").write_text("a", encoding="utf-8")
             (self.dynamic_corpus_dir / "9. backup-limit-b.md").write_text("b", encoding="utf-8")
             response = self.client.https_request(
@@ -1799,9 +1799,9 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertEqual(response.status_code, 413)
 
     def test_history_backup_rejects_unrestorable_sizes(self) -> None:
-        for setting in ("MAX_BACKUP_SQLITE_BYTES", "_MAX_BACKUP_UPLOAD_BYTES",
+        for setting in ("MAX_BACKUP_SQLITE_BYTES", "MAX_BACKUP_UPLOAD_BYTES",
                         "MAX_UPLOAD_FILE_BYTES", "_MAX_BACKUP_ASSETS_TOTAL_BYTES"):
-            with self.subTest(setting=setting), patch(f"support_backend.dashboard.{setting}", 100):
+            with self.subTest(setting=setting), patch(f"support_backend.dashboard_backup.{setting}", 100):
                 response = self.client.https_request(
                     "POST", "/dashboard/admin/history/backup", body=b"include_assets=yes",
                     headers=self.admin_post_headers,

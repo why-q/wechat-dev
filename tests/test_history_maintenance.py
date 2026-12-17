@@ -30,6 +30,7 @@ from fastapi import FastAPI
 import relay_receiver
 from support_backend import SupportPipeline, SupportStore
 from support_backend import dashboard as dashboard_module
+from support_backend import dashboard_backup
 from support_backend.auth import PERM_CLOSE_CASE, PERM_VIEW_WORKBENCH
 from support_backend.dashboard import CLEAR_HISTORY_CONFIRM_PHRASE, create_dashboard_router
 from support_backend.db import OPERATIONAL_HISTORY_TABLES
@@ -2816,7 +2817,7 @@ with SupportStore(root / "support.sqlite") as store:
         self.assertEqual(self.store.history_table_counts(), before_counts)
 
     def test_backup_rejects_relay_log_exceeding_uncompressed_import_limit(self) -> None:
-        with patch.object(dashboard_module, "MAX_BACKUP_RELAY_BYTES", 1):
+        with patch.object(dashboard_backup, "MAX_BACKUP_RELAY_BYTES", 1):
             response = self.client.request(
                 "POST", "/dashboard/admin/history/backup", headers=self._admin_headers(same_origin=True)
             )
@@ -2854,8 +2855,8 @@ with SupportStore(root / "support.sqlite") as store:
     def test_backup_with_media_enforces_restore_upload_ceiling_and_roundtrips(self) -> None:
         assert self.store.media_store is not None
         self.assertLessEqual(
-            dashboard_module._MAX_BACKUP_MEDIA_TOTAL_BYTES,
-            dashboard_module._MAX_BACKUP_UPLOAD_BYTES,
+            dashboard_backup._MAX_BACKUP_MEDIA_TOTAL_BYTES,
+            dashboard_backup.MAX_BACKUP_UPLOAD_BYTES,
         )
 
         case = self.store.create_staff_case(
@@ -2890,7 +2891,7 @@ with SupportStore(root / "support.sqlite") as store:
 
         # Tight upload ceiling where 2 images + SQLite + relay fit, but all 3 (~72 KiB) exceed the cap
         tight_limit = 80 * 1024
-        with patch.object(dashboard_module, "_MAX_BACKUP_UPLOAD_BYTES", tight_limit):
+        with patch.object(dashboard_backup, "MAX_BACKUP_UPLOAD_BYTES", tight_limit):
             backup_resp = self.client.request(
                 "POST",
                 "/dashboard/admin/history/backup",
@@ -2901,7 +2902,7 @@ with SupportStore(root / "support.sqlite") as store:
             zip_bytes = backup_resp.content
             self.assertLessEqual(
                 len(zip_bytes),
-                tight_limit - dashboard_module._BACKUP_MULTIPART_HEADROOM_BYTES,
+                tight_limit - dashboard_backup._BACKUP_MULTIPART_HEADROOM_BYTES,
             )
 
             with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
