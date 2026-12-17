@@ -697,6 +697,19 @@ class StartupWiringAndDeployConfigTests(unittest.TestCase):
         cases_block = extract_block("location ^~ /dashboard/librarian/cases/")
         inbox_block = extract_block("location ^~ /dashboard/librarian/inbox/")
         dashboard_block = extract_block("location ^~ /dashboard/")
+        upload_blocks = (
+            extract_block("location = /dashboard/admin/history/restore"),
+            extract_block("location = /dashboard/admin/rag/upload"),
+            cases_block,
+            inbox_block,
+            extract_block("location = /dashboard/staff-feedback/submit"),
+        )
+        self.assertIn('limit_conn_zone $wechat_upload_key zone=wechat_uploads:1m;', text)
+        self.assertIn('~^(GET|HEAD):0?:$ "";', text)
+        for block in upload_blocks:
+            self.assertIn("limit_conn wechat_uploads 4;", block)
+            self.assertIn("limit_conn_status 429;", block)
+        self.assertIn("limit_conn wechat_feedback 2;", upload_blocks[-1])
 
         for name, block in (("cases", cases_block), ("inbox", inbox_block)):
             with self.subTest(block=name):
@@ -710,6 +723,7 @@ class StartupWiringAndDeployConfigTests(unittest.TestCase):
                 self.assertIn("proxy_set_header X-Forwarded-For $remote_addr;", block)
 
         self.assertIn("client_max_body_size 128k;", dashboard_block)
+        self.assertNotIn("limit_conn wechat_uploads", dashboard_block)
         self.assertLess(
             text.index("location ^~ /dashboard/librarian/cases/"),
             text.index("location ^~ /dashboard/ {"),
