@@ -664,6 +664,34 @@ class DashboardLogsRoutesTest(unittest.TestCase):
         self.assertGreaterEqual(len(txt_lines), 1)
         self.assertTrue(all("[ERROR]" in line for line in txt_lines))
 
+    def test_admin_log_routes_hide_legacy_wechat_error_text(self) -> None:
+        old = self.store.record_system_log(
+            level="warning",
+            component="outbound",
+            event="outbound.rejected",
+            summary="WeChat rejected request with errcode=45015",
+            detail={"errcode": 45015, "errmsg": "request echoed legacy-reader-123"},
+            reply_id=77,
+        )
+
+        status, _, body = self.client.https_request(
+            "GET", "/dashboard/admin/logs/feed", query="reply_id=77", headers=self.admin_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"legacy-reader-123", body)
+        (item,) = json.loads(body)["items"]
+        self.assertEqual(item["log_id"], old.log_id)
+        self.assertEqual(item["detail"], {"errcode": 45015, "reason": "wechat_api_rejected"})
+
+        status, headers, body = self.client.https_request(
+            "GET", "/dashboard/admin/logs/export",
+            query="reply_id=77&format=jsonl", headers=self.admin_headers,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["x-export-count"], "1")
+        self.assertNotIn(b"legacy-reader-123", body)
+        self.assertEqual(json.loads(body)["detail"], item["detail"])
+
     def test_feed_burst_over_50_returns_has_more_and_catches_up_without_drops(self) -> None:
         base = self.store.record_system_log(
             level="info",

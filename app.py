@@ -480,13 +480,6 @@ def _get_access_token() -> str:
         return token
 
 
-def _safe_errmsg(value: object) -> str:
-    if not isinstance(value, str):
-        return ""
-    cleaned = "".join(ch if (ch.isascii() and (ch.isalnum() or ch in " .,:;-_/()")) else " " for ch in value)
-    return " ".join(cleaned.split())[:96]
-
-
 def _resolve_open_api_mode(override: bool | None = None) -> bool:
     if override is not None:
         return override
@@ -547,12 +540,10 @@ def _send_customer_message(
     if type(errcode) is not int or errcode != 0:
         duration_ms = round((time.monotonic() - request_started_at) * 1000)
         if type(errcode) is int:
-            errmsg = _safe_errmsg(result.get("errmsg"))
             _LOGGER.warning(
-                "WeChat delayed reply failed: mode=%s errcode=%d errmsg=%s duration_ms=%d",
+                "WeChat delayed reply failed: mode=%s errcode=%d reason=wechat_api_rejected duration_ms=%d",
                 mode,
                 errcode,
-                errmsg or "-",
                 duration_ms,
             )
             return False
@@ -1248,14 +1239,18 @@ def _fetch_wechat_articles_page(
         ):
             _invalidate_access_token_if_matches(access_token)
             continue
-        if isinstance(errcode, bool) or errcode != 0:
-            safe_msg = _safe_errmsg(result.get("errmsg")) or "wechat api error"
-            parsed_errcode = errcode if type(errcode) is int else None
+        if type(errcode) is not int:
             raise _WeChatArticleSyncError(
-                f"WeChat API rejected request: errcode={errcode} errmsg={safe_msg}",
+                "WeChat article API returned an invalid error code",
+                code="wechat_api_invalid_response",
+                status_code=502,
+            )
+        if errcode != 0:
+            raise _WeChatArticleSyncError(
+                f"WeChat API rejected request: errcode={errcode}",
                 code="wechat_api_rejected",
                 status_code=502,
-                errcode=parsed_errcode,
+                errcode=errcode,
             )
         return result
     raise _WeChatArticleSyncError(

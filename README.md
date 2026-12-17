@@ -34,7 +34,7 @@ flowchart LR
 | 路径 | 职责 |
 |---|---|
 | [app.py](app.py) | 微信云托管转发入口（含 3 次明确拒收后的静态维护提示与备用 `/sync/articles`） |
-| [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 主服务：Token 鉴权、`x-wx-*` 校验、回调事件日志（`relay-events.jsonl`，`0600`，默认不自动过期，管理员清空历史时删除）与 `/relay/*` 接口 |
+| [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 主服务：Token 鉴权、`x-wx-*` 校验、原始回调日志（`relay-events.jsonl`，`0600`，默认保留 30 天）与 `/relay/*` 接口 |
 | [support_backend/](support_backend/) | 核心业务模块：存储（`schema.py`/`db.py`）、过滤与调度（`filters.py`/`pipeline.py`）、问答与检索（`presets.py`/`decision_client.py`/`knowledge.py`/`responder.py`）、自学习与多模态（`learned_rules.py`/`media.py`）、动态 Markdown 资产迁移与热加载（`assets_migration.py`/`templates.py`/`filter_rules.py`/`prompts.py`/`policies.py`/`articles.py`/`obsidian_cleaner.py`/`rag_pipeline.py`）、模型路由（`model_config.py`/`llm_client.py`）、评测（`eval_*.py`）、监控日志与通知（`monitor.py`/`runtime_logs.py`/`notifications.py`）与后台页面（`dashboard*.py`） |
 | [rag-poc/](rag-poc/) | 只读初始种子语料（`corpus/`：`0.*` 5 份、`1.*` 3 份、`9.*` 3 份）、`uv.lock` 虚拟环境与离线 PoC CLI |
 | [data/](data/) | 脱敏真实样本（[Questions.md](data/Questions.md)）、评测报告目录（`eval/reports/`）与启动种子资产（`seed-assets/`：32 份 Markdown 文件，包括 8 条过滤规则、4 项策略、8 个系统提示词、`BASE.md` 和 11 个模板；`eval/cases.jsonl` 含 68 道只读基线题） |
@@ -70,7 +70,7 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 | AI 模型与路由 | 统一在 `/dashboard/admin/models` 录入并落盘至 `models.json`（`0600`），冷启动无需在 `.env` 配模型密钥 |
 | 调度、灰度、续聊与学习 | `SUPPORT_AUTO_REPLY_ENABLED`、`SUPPORT_AUTO_REPLY_ALLOWLIST`、`SUPPORT_GRAY_ENROLL_KEYWORD`、`SUPPORT_MERGE_ENABLED`（默认 `true`；读者连续发消息时，等 5 秒没有新消息再一起处理。从第一条算起，最多等 15 秒）、`SUPPORT_MAX_CONCURRENT_TRIAGE`（默认 `4`）、`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS`（默认 `259200`）、`SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180`）、`SUPPORT_AUTO_LEARN_ENABLED`（默认 `true`）、`SUPPORT_RAG_PRESET_SCAN_ENABLED`（默认 `false`） |
 | 后台认证与公网源 | `SUPPORT_DASHBOARD_ADMIN_PASSWORD`、`SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD`、`SUPPORT_DASHBOARD_PUBLIC_ORIGIN` |
-| 监控与日志留存 | `SUPPORT_MONITOR_INTERVAL_SECONDS`（`300`）、`SUPPORT_MONITOR_RETENTION_DAYS`（`14`）、`SUPPORT_LOG_RETENTION_DAYS`（`7`）、`SUPPORT_LOG_DEBUG_RETENTION_DAYS`（`3`） |
+| 监控与日志留存 | `RELAY_LOG_RETENTION_DAYS`（原始回调，默认 `30`）、`SUPPORT_MONITOR_INTERVAL_SECONDS`（`300`）、`SUPPORT_MONITOR_RETENTION_DAYS`（`14`）、`SUPPORT_LOG_RETENTION_DAYS`（`7`）、`SUPPORT_LOG_DEBUG_RETENTION_DAYS`（`3`） |
 
 ## 核心路由一览
 
@@ -93,7 +93,9 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 
 线上更新 `0.*` 资料后，在管理后台的知识库页面点「立即重建向量索引」，查看完成状态和索引块数。服务会使用当前生效的语料并热加载 `SUPPORT_RUNTIME_INDEX_DIR`。启动时优先读取该目录，重建下方的仓库基线不会替换已有的运行时索引。
 
-读者消息和中继日志默认长期保留。请监测状态目录的磁盘余量和日志大小。中继日志超过 64 MiB 时，在线备份和需要替换日志的恢复会停止。请先停服并离线备份完整状态目录，妥善保管其中的读者数据。
+原始回调按中继接收时间默认保留 30 天。可在 `/etc/wechat-relay.env` 将 `RELAY_LOG_RETENTION_DAYS` 设为正整数并重启服务。中继在启动、每小时维护及恢复备份中的回调日志时清理过期记录。缺少有效接收时间的旧记录会继续保留。待写入业务库的回调在写入完成后才清理。读者消息、工单等业务历史沿用业务库的保留规则。
+
+请监测状态目录的磁盘余量和日志大小。在线备份及恢复支持的原始回调日志大小上限为 64 MiB。日志超过上限时，请先停服并离线备份完整状态目录，妥善保管其中的读者数据。
 
 ```bash
 # 仅重建仓库中的离线基线（自动读取 models.json，也支持 --env-file rag-poc/.env）

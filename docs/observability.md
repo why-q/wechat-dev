@@ -37,5 +37,6 @@
 ### 存储、脱敏与检索导出
 
 - **存储与清理**：写入 SQLite `system_logs` 表（同步落盘防丢日志，无库时退回 500 条内存环形缓冲），并桥接 `uvicorn.error` 与 `support_backend` 标准库 logger。默认留存普通日志 `7` 天（`SUPPORT_LOG_RETENTION_DAYS`）、`debug` 日志 `3` 天（`SUPPORT_LOG_DEBUG_RETENTION_DAYS`）、总上限 `50,000` 条（`SUPPORT_LOG_MAX_ROWS`），随 `SupportPipeline.purge_expired_now()` 自动清理。
-- **隐私脱敏**：永不落盘明文 OpenID、私信正文、密钥、Token、Cookie 或 URL query；误入的 OpenID 自动转为不可逆短哈希 `r#<8hex>`。
+- **隐私脱敏**：运行日志不写入明文 OpenID、私信正文、密钥、Token、Cookie 或 URL 查询参数。日志中的读者标识字段使用不可逆短哈希 `r#<8hex>`。
+- **微信错误**：发送和探活失败时，日志和新存储的记录只保留整数 `errcode` 与本地生成的原因。微信原始 `errmsg` 可能带有读者标识或请求编号，因此不记录。运行日志页面、实时刷新和导出会过滤可识别的旧微信错误文本。旧数据库和备份中的原始记录仍按原有策略留存。
 - **检索与导出**：支持按等级、模块、时间窗、关键词筛选，点击 `seq`/`batch`/`case` 一键串联追踪整条消息链路，支持 5 秒可开关实时增量刷新（`/dashboard/admin/logs/feed`）及受 CSRF 保护的清理（`/dashboard/admin/logs/purge`）。操作栏与链路追踪横幅均支持按当前筛选条件导出 **JSONL / CSV（UTF-8 BOM + 防公式注入）/ TXT**（`/dashboard/admin/logs/export`，单次上限 10,000 条）。

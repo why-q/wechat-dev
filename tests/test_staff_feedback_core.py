@@ -249,8 +249,9 @@ class StaffFeedbackStoreTests(unittest.TestCase):
                     ),
                     (False, []),
                 )
-                # Mark seen clears unread flag
-                self.assertEqual(store.mark_staff_feedback_replies_seen("lib_a"), 1)
+                revisions = {fb1["feedback_id"]: store.staff_feedback_reply_revision(updated)}
+                self.assertEqual(store.mark_staff_feedback_replies_seen("lib_b", revisions), 0)
+                self.assertEqual(store.mark_staff_feedback_replies_seen("lib_a", revisions), 1)
                 self.assertEqual(
                     store.count_staff_feedback(submitter_username="lib_a")["unread_reply"],
                     0,

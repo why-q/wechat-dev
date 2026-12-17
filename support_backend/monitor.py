@@ -46,7 +46,7 @@ from .runtime_logs import (
     log_warning,
 )
 from .schema import utc_iso
-from .shared import build_ssrf_safe_opener, safe_errmsg, validate_http_base_url
+from .shared import build_ssrf_safe_opener, validate_http_base_url
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
@@ -1224,6 +1224,7 @@ class ServiceMonitor:
                     return None, {
                         "error_code": f"wechat_errcode_{code}",
                         "summary": f"获取微信 access_token 失败（errcode={code}）",
+                        "errcode": int(code),
                     }
                 return None, {
                     "error_code": "token_fetch_failed",
@@ -1284,12 +1285,18 @@ class ServiceMonitor:
                 "summary": "微信 token 接口返回非对象响应",
             }
         errcode = data.get("errcode", 0)
-        if errcode not in (0, None):
+        if type(errcode) is not int:
+            return None, {
+                "http_status": resp.status_code,
+                "error_code": "invalid_errcode",
+                "summary": "微信 token 接口返回无效错误码",
+            }
+        if errcode != 0:
             return None, {
                 "http_status": resp.status_code,
                 "error_code": f"wechat_errcode_{errcode}",
                 "summary": f"获取微信 access_token 失败（errcode={errcode}）",
-                "errmsg": safe_errmsg(data.get("errmsg")),
+                "errcode": errcode,
             }
         token = data.get("access_token")
         expires_in = data.get("expires_in", 7200)
@@ -1342,8 +1349,8 @@ class ServiceMonitor:
                     )
                 latency_ms = round((time.monotonic() - started) * 1000)
                 detail: dict[str, Any] = {"endpoint": _WECHAT_TOKEN_URL, "stage": "token"}
-                if token_err.get("errmsg"):
-                    detail["errmsg"] = token_err["errmsg"]
+                if "errcode" in token_err:
+                    detail["errcode"] = token_err["errcode"]
                 return self._make_result(
                     service_key="wechat_api",
                     probe_mode=mode,
@@ -1432,6 +1439,18 @@ class ServiceMonitor:
                 )
 
             errcode = data.get("errcode", 0)
+            if type(errcode) is not int:
+                return self._make_result(
+                    service_key="wechat_api",
+                    probe_mode=mode,
+                    status="down",
+                    latency_ms=latency_ms,
+                    http_status=resp.status_code,
+                    error_code="invalid_errcode",
+                    summary="微信公众平台 API 返回无效错误码",
+                    detail={"endpoint": _WECHAT_DOMAIN_IP_URL},
+                    extra_secrets=used_tokens,
+                )
             if errcode == 40001 and attempt == 0 and not force_refresh:
                 retried = True
                 with self._wechat_token_lock:
@@ -1439,11 +1458,7 @@ class ServiceMonitor:
                     self._wechat_token_expires_at = 0.0
                 continue
 
-            if errcode not in (0, None):
-                detail = {"endpoint": _WECHAT_DOMAIN_IP_URL, "errcode": errcode}
-                err_txt = safe_errmsg(data.get("errmsg"))
-                if err_txt:
-                    detail["errmsg"] = err_txt
+            if errcode != 0:
                 return self._make_result(
                     service_key="wechat_api",
                     probe_mode=mode,
@@ -1452,7 +1467,7 @@ class ServiceMonitor:
                     http_status=resp.status_code,
                     error_code=f"wechat_errcode_{errcode}",
                     summary=f"微信 API 返回错误码 {errcode}",
-                    detail=detail,
+                    detail={"endpoint": _WECHAT_DOMAIN_IP_URL, "errcode": errcode},
                     extra_secrets=used_tokens,
                 )
 

@@ -214,7 +214,7 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                         )
                     return HttpProbeResponse(
                         status_code=200,
-                        body=json.dumps({"errcode": 40164, "errmsg": "invalid ip"}).encode(),
+                        body=json.dumps({"errcode": 40164, "errmsg": "invalid ip rid: monitor-request-123"}).encode(),
                     )
 
                 monitor_err = ServiceMonitor(
@@ -225,6 +225,23 @@ class ServiceMonitorProbesTest(unittest.IsolatedAsyncioTestCase):
                 err_res = await monitor_err.probe_one("wechat_api")
                 self.assertEqual(err_res["status"], "down")
                 self.assertEqual(err_res["error_code"], "wechat_errcode_40164")
+                self.assertEqual(err_res["detail"]["errcode"], 40164)
+                self.assertNotIn("monitor-request-123", json.dumps(monitor_err.get_dashboard_payload()))
+
+                for code, reason in ((40013, "wechat_errcode_40013"), ("monitor-request-123", "invalid_errcode")):
+                    with self.subTest(token_error_code=code):
+                        monitor_token_error = ServiceMonitor(
+                            store,
+                            env={"WECHAT_APP_ID": "wx123", "WECHAT_APP_SECRET": "sec_12345"},
+                            http_request_fn=lambda *args, **kwargs: HttpProbeResponse(
+                                status_code=200,
+                                body=json.dumps({"errcode": code, "errmsg": "rid: monitor-request-123"}).encode(),
+                            ),
+                        )
+                        token_error = await monitor_token_error.probe_one("wechat_api")
+                        self.assertEqual(token_error["error_code"], reason)
+                        self.assertEqual(token_error["detail"].get("errcode"), code if type(code) is int else None)
+                        self.assertNotIn("monitor-request-123", json.dumps(monitor_token_error.get_dashboard_payload()))
 
                 def timeout_http(*args, **kwargs):
                     raise TimeoutError("timed out")

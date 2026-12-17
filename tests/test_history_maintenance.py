@@ -2161,6 +2161,9 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
         )
 
         # Admin backup succeeds with valid zip containing sqlite, manifest, and relay log
+        with self.store._conn as live:
+            live.execute("INSERT INTO dashboard_sessions VALUES ('private-session-hash', 'admin', 'admin', 1, 4102444800, 1)")
+            live.execute("INSERT INTO schema_meta VALUES ('private_key', 'private-meta-value')")
         resp = self.client.request(
             "POST",
             "/dashboard/admin/history/backup",
@@ -2182,9 +2185,16 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
             self.assertGreater(manifest["history_total_rows"], 0)
 
             extracted_db = self.root / "restored.sqlite"
-            extracted_db.write_bytes(zf.read("support.sqlite"))
+            snapshot = zf.read("support.sqlite")
+            self.assertNotIn(b"private-session-hash", snapshot)
+            self.assertNotIn(b"private-meta-value", snapshot)
+            extracted_db.write_bytes(snapshot)
             conn = sqlite3.connect(str(extracted_db))
             try:
+                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                self.assertTrue({"dashboard_users", "dashboard_sessions"}.isdisjoint(tables))
+                self.assertIn("announcements", tables)
+                self.assertIsNotNone(conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone())
                 fb_cnt = int(conn.execute("SELECT COUNT(*) FROM feedback_records").fetchone()[0])
             finally:
                 conn.close()

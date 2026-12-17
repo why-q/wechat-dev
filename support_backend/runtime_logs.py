@@ -316,7 +316,7 @@ def sanitize_log_detail(detail: Mapping[str, Any] | None) -> dict[str, Any]:
     return sanitized if isinstance(sanitized, dict) else {}
 
 
-def format_exception_detail(exc: BaseException) -> dict[str, Any]:
+def format_exception_detail(exc: BaseException, *, include_error_detail: bool = True) -> dict[str, Any]:
     """Extract safe diagnostic metadata from an exception without dumping raw secrets."""
     tb = exc.__traceback__
     frames = traceback.extract_tb(tb) if tb is not None else []
@@ -324,13 +324,12 @@ def format_exception_detail(exc: BaseException) -> dict[str, Any]:
         f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}"
         for frame in frames[-4:]
     ]
-    detail: dict[str, Any] = {
-        "error_type": type(exc).__name__,
-        "error_msg": sanitize_log_text(str(exc), max_chars=300),
-    }
-    code = getattr(exc, "code", None) or getattr(exc, "reason_code", None)
-    if isinstance(code, str) and code.strip():
-        detail["error_code"] = sanitize_log_text(code, max_chars=80)
+    detail: dict[str, Any] = {"error_type": type(exc).__name__}
+    if include_error_detail:
+        detail["error_msg"] = sanitize_log_text(str(exc), max_chars=300)
+        code = getattr(exc, "code", None) or getattr(exc, "reason_code", None)
+        if isinstance(code, str) and code.strip():
+            detail["error_code"] = sanitize_log_text(code, max_chars=80)
     if tail_frames:
         detail["loc"] = tail_frames[-1]
         detail["frames"] = tail_frames

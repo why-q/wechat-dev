@@ -4293,6 +4293,13 @@ def _staff_feedback_filters(
     )
 
 
+def _staff_feedback_read_tag(
+    key: bytes, username: str, filters: tuple[str, str, int], snapshot: str,
+) -> str:
+    payload = json.dumps((username, filters, snapshot)).encode()
+    return hmac.digest(key, payload, "sha256").hex()
+
+
 def _staff_feedback_redirect_url(
     result: str,
     *,
@@ -5491,6 +5498,7 @@ def create_dashboard_router(
         max_failures=_STAFF_FEEDBACK_RATE_LIMIT_MAX,
         window_seconds=_STAFF_FEEDBACK_RATE_LIMIT_WINDOW_SECONDS,
     )
+    staff_feedback_read_key = os.urandom(32)
     preset_publish_lock = asyncio.Lock()
     templates_lock = asyncio.Lock()
     filters_lock = asyncio.Lock()
@@ -11906,15 +11914,21 @@ def create_dashboard_router(
             category=active_category,
             submitter_username=None if principal.is_admin else principal.username,
             page=page,
-            mark_replies_seen=(
-                request.headers.get("x-requested-with") != "staff-feedback-refresh"
-                and "prefetch" not in request.headers.get("sec-purpose", "")
-            ),
             focus_id=focus_id if 1 <= focus_id <= _MAX_SQLITE_INTEGER else None,
         )
-        unread_ids = frozenset(
-            row["feedback_id"] for row in items if row["submitter_unread_reply"]
-        ) if not principal.is_admin else frozenset()
+        unread_revisions = {
+            row["feedback_id"]: store.staff_feedback_reply_revision(row)
+            for row in items if row["submitter_unread_reply"]
+        } if not principal.is_admin else {}
+        read_snapshot = ""
+        if unread_revisions:
+            snapshot = base64.urlsafe_b64encode(
+                json.dumps(unread_revisions, separators=(",", ":")).encode(),
+            ).decode("ascii")
+            tag = _staff_feedback_read_tag(
+                staff_feedback_read_key, principal.username, (active_status, active_category, page), snapshot,
+            )
+            read_snapshot = f"{snapshot}.{tag}"
         notice, notice_kind = STAFF_FEEDBACK_RESULT_NOTICES.get(
             request.query_params.get("result", "").strip().lower(),
             ("", "info"),
@@ -11945,7 +11959,8 @@ def create_dashboard_router(
                 page_count=page_count,
                 notice=notice,
                 notice_kind=notice_kind,
-                unread_reply_ids=unread_ids,
+                unread_reply_ids=frozenset(unread_revisions),
+                read_snapshot=read_snapshot,
             )
         )
         badge_cnt = counts["open" if principal.is_admin else "unread_reply"]
@@ -11971,6 +11986,37 @@ def create_dashboard_router(
         if clear_ann_cookie:
             _clear_login_announce_cookie(resp)
         return resp
+
+    @router.post("/dashboard/staff-feedback/mark-read")
+    async def staff_feedback_mark_read(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if principal.is_admin:
+            return _plain_error(403, "librarian access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        form = await _read_form(request, max_bytes=16 * 1024, max_fields=4)
+        if form is None:
+            return _plain_error(400, "invalid form")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+
+        filters = _staff_feedback_filters(form, prefix="filter_")
+        status, category, page = filters
+        snapshot, separator, tag = form.get("read_snapshot", "").partition(".")
+        if not snapshot or not separator:
+            return _plain_error(400, "invalid feedback snapshot")
+        expected = _staff_feedback_read_tag(staff_feedback_read_key, principal.username, filters, snapshot)
+        if not hmac.compare_digest(expected.encode(), tag.encode()):
+            return _redirect_staff_feedback("mark-read-stale", status=status, category=category, page=page)
+
+        revisions = {
+            int(fid): version for fid, version in json.loads(base64.urlsafe_b64decode(snapshot)).items()
+        }
+        await asyncio.to_thread(store.mark_staff_feedback_replies_seen, principal.username, revisions)
+        return _redirect_staff_feedback("", status=status, category=category, page=page)
 
     @router.post("/dashboard/staff-feedback/submit")
     async def staff_feedback_submit(request: Request) -> Response:

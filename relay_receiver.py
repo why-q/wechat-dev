@@ -13,6 +13,7 @@ import os
 import re
 import sqlite3
 import stat
+import tempfile
 import threading
 import time
 import traceback
@@ -105,9 +106,9 @@ from support_backend.shared import (
     env_float as _env_float,
     env_int as _env_int,
     parse_allowlist as _parse_allowlist,
-    safe_errmsg as _safe_errmsg,
     safe_token as _safe_token,
     truncate_utf8 as _truncate_utf8,
+    wechat_delivery_reason,
 )
 
 
@@ -115,6 +116,7 @@ _AUTH_TOKEN = os.environ.get("RELAY_AUTH_TOKEN", "")
 _INGEST_TOKEN = os.environ.get("RELAY_INGEST_TOKEN", "").strip()
 _ADMIN_TOKEN = os.environ.get("RELAY_ADMIN_TOKEN", "").strip()
 _LOG_PATH = Path(os.environ.get("RELAY_LOG_PATH", "data/relay-events.jsonl"))
+_RELAY_LOG_RETENTION_SECONDS = (_env_int("RELAY_LOG_RETENTION_DAYS", 30) or 30) * 86400
 _SUPPORT_DB_PATH_RAW = os.environ.get("SUPPORT_DB_PATH", "").strip()
 _SUPPORT_QUIET_SECONDS = _env_float("SUPPORT_QUIET_SECONDS", DEFAULT_QUIET_SECONDS)
 _SUPPORT_MAX_WAIT_SECONDS = _env_float("SUPPORT_MAX_WAIT_SECONDS", DEFAULT_MAX_WAIT_SECONDS)
@@ -545,7 +547,7 @@ class _WeChatDirectClient:
                 "ok": errcode == 0,
                 "media_id": media_id if errcode == 0 else "",
                 "errcode": errcode,
-                "errmsg": _safe_errmsg(result.get("errmsg")),
+                "errmsg": wechat_delivery_reason(ok=errcode == 0, errcode=errcode),
                 "duration_ms": round((time.monotonic() - started_at) * 1000),
             }
         raise WeChatTransportError("retry_exhausted")
@@ -576,7 +578,7 @@ class _WeChatDirectClient:
             return {
                 "ok": errcode == 0,
                 "errcode": errcode,
-                "errmsg": _safe_errmsg(result.get("errmsg")),
+                "errmsg": wechat_delivery_reason(ok=errcode == 0, errcode=errcode),
                 "duration_ms": round((time.monotonic() - t0) * 1000),
                 "mode": "direct_https",
             }
@@ -606,10 +608,12 @@ class _WeChatDirectClient:
             mime_type=mime_type,
         )
         if not upload.get("ok") or not upload.get("media_id"):
+            raw_errcode = upload.get("errcode")
+            errcode = raw_errcode if type(raw_errcode) is int else None
             return {
                 "ok": False,
-                "errcode": upload.get("errcode"),
-                "errmsg": upload.get("errmsg", ""),
+                "errcode": errcode,
+                "errmsg": wechat_delivery_reason(ok=False, errcode=errcode),
                 "duration_ms": upload.get("duration_ms", round((time.monotonic() - started_at) * 1000)),
                 "mode": "direct_https",
                 "wechat_media_id": "",
@@ -655,8 +659,13 @@ def _record_timestamp_epoch(item: dict[str, Any]) -> float | None:
     return None
 
 
+def _record_expired(item: dict[str, Any], cutoff: float) -> bool:
+    timestamp = _record_timestamp_epoch(item)
+    return timestamp is not None and timestamp < cutoff
+
+
 class RelayEventStore:
-    """Append-only callback log with a private disk index and pending SQLite imports."""
+    """Retained callback log with a private disk index and pending SQLite imports."""
 
     def __init__(
         self, log_path: Path, *, max_recent: int = _MAX_RECENT_EVENTS, recover_epoch: int | None = None,
@@ -990,31 +999,59 @@ class RelayEventStore:
                 return self._parse_line(handle.readline())
 
     def purge_expired(
-        self, retention_seconds: float, *, now_epoch: float | None = None
+        self, retention_seconds: float | None = None, *, now_epoch: float | None = None
     ) -> int:
-        """Atomically remove expired JSONL events when retention is positive."""
+        """Remove expired JSONL events atomically after their business import has finished."""
+        if retention_seconds is None:
+            retention_seconds = _RELAY_LOG_RETENTION_SECONDS
         if retention_seconds <= 0:
             return 0
-        now_val = time.time() if now_epoch is None else float(now_epoch)
-        cutoff = now_val - float(retention_seconds)
+        cutoff = (time.time() if now_epoch is None else now_epoch) - retention_seconds
         with self._lock, closing(self._open_index()) as index:
             self._refresh_index(index)
             if not self.log_path.exists():
                 return 0
-            kept_lines: list[str] = []
-            purged = 0
-            with self.log_path.open("rb") as handle:
-                for line in handle:
-                    item = self._parse_line(line)
-                    if item is None:
-                        continue
-                    ts = _record_timestamp_epoch(item)
-                    if ts is not None and ts < cutoff:
-                        purged += 1
-                        continue
-                    kept_lines.append(line.decode("utf-8").strip() + "\n")
-            if purged:
-                self._replace_log(index, "".join(kept_lines), discard_pending=False)
+            pending = {seq for (seq,) in index.execute("SELECT seq FROM pending_ingest")}
+
+            def expired(line: bytes) -> bool:
+                item = self._parse_line(line)
+                return item is not None and _record_expired(item, cutoff) and str(item.get("seq")) not in pending
+
+            with self.log_path.open("rb") as source:
+                for line in source:
+                    if expired(line):
+                        break
+                else:
+                    return 0
+                offset = source.tell()
+                prefix_size = offset - len(line)
+
+                temp = tempfile.NamedTemporaryFile(
+                    dir=self.log_path.parent, prefix=f".{self.log_path.name}.", suffix=".tmp", delete=False,
+                )
+                replacement = Path(temp.name)
+                purged = 1
+                try:
+                    with temp:
+                        # Copy the prefix only once we know the log needs a replacement.
+                        source.seek(0)
+                        while prefix_size:
+                            chunk = source.read(min(prefix_size, 64 * 1024))
+                            if not chunk:
+                                raise OSError("relay log changed during compaction")
+                            temp.write(chunk)
+                            prefix_size -= len(chunk)
+                        source.seek(offset)
+                        for line in source:
+                            if expired(line):
+                                purged += 1
+                            else:
+                                temp.write(line)
+                        temp.flush()
+                        os.fsync(temp.fileno())
+                    self._publish_log(index, lambda: replacement.replace(self.log_path), discard_pending=False)
+                finally:
+                    replacement.unlink(missing_ok=True)
             return purged
 
     def history_guard(self) -> AbstractContextManager[Any]:
@@ -1034,11 +1071,19 @@ class RelayEventStore:
                 return None
 
     def _replace_log(self, index: sqlite3.Connection, text: str, *, discard_pending: bool) -> None:
+        self._publish_log(
+            index, lambda: _atomic_write_text(self.log_path, text, mode=0o600, dir_mode=0o700),
+            discard_pending=discard_pending,
+        )
+
+    def _publish_log(
+        self, index: sqlite3.Connection, replace: Callable[[], Path], *, discard_pending: bool
+    ) -> None:
         # Retain pending entries only when the replacement contains their log generation.
         with index:
             index.execute("UPDATE log_checkpoint SET discard_on_replace=?", (discard_pending,))
         try:
-            _atomic_write_text(self.log_path, text, mode=0o600, dir_mode=0o700)
+            replace()
         except OSError:
             if not discard_pending:
                 with index:
@@ -1061,6 +1106,7 @@ class RelayEventStore:
             text = raw_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError("invalid_relay_log_encoding") from exc
+        cutoff = time.time() - _RELAY_LOG_RETENTION_SECONDS
         lines: list[str] = []
         for line in text.split("\n"):
             stripped = line.strip()
@@ -1072,7 +1118,8 @@ class RelayEventStore:
                 raise ValueError("invalid_relay_log_json") from exc
             if not isinstance(item, dict):
                 raise ValueError("invalid_relay_log_json")
-            lines.append(stripped + "\n")
+            if not _record_expired(item, cutoff):
+                lines.append(stripped + "\n")
         return "".join(lines), len(lines)
 
     @staticmethod
@@ -1526,11 +1573,10 @@ async def _run_direct_echo(seq: int, to_user: str, text: str) -> None:
         _LOGGER.warning("Relay direct echo failed: seq=%d reason=%s", seq, str(exc) or "transport_error")
         return
     _LOGGER.info(
-        "Relay direct echo finished: seq=%d ok=%s errcode=%d errmsg=%s duration_ms=%d",
+        "Relay direct echo finished: seq=%d ok=%s errcode=%d duration_ms=%d",
         seq,
         str(result["ok"]).lower(),
         result["errcode"],
-        result["errmsg"] or "-",
         result["duration_ms"],
     )
 
@@ -1864,9 +1910,7 @@ async def _lifespan(application: FastAPI):
         async def _compact_relay_log() -> None:
             try:
                 purged_relay = await asyncio.to_thread(
-                    _get_store(application).purge_expired,
-                    support_store.retention_seconds,
-                    now_epoch=support_store.now(),
+                    relay_store.purge_expired, now_epoch=support_store.now(),
                 )
                 if purged_relay > 0:
                     _LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
@@ -2136,7 +2180,10 @@ async def receive_forwarded_wechat(
         log_seq = relay_seq
         if ingest_result is not None:
             log_seq = ingest_result.seq
-            background_tasks.add_task(pipeline.process_ingest_side_effects, ingest_result, original)
+            if ingest_result.duplicate:
+                duplicate = True
+            else:
+                background_tasks.add_task(pipeline.process_ingest_side_effects, ingest_result, original)
         elif duplicate:
             existing = await asyncio.to_thread(pipeline.store.find_inbound_message, payload)
             if existing is not None:
@@ -2328,7 +2375,7 @@ async def send_test_reply(request: Request) -> JSONResponse:
             detail={
                 "ok": False,
                 "errcode": result["errcode"],
-                "errmsg": result["errmsg"] or "-",
+                "reason": wechat_delivery_reason(ok=False, errcode=result["errcode"]),
                 "mode": result.get("mode", "direct_https"),
                 "reader_hash": mask_reader_id(target_user),
                 "text_len": len(text),
@@ -2337,11 +2384,10 @@ async def send_test_reply(request: Request) -> JSONResponse:
             also_stdlib=False,
         )
     _LOGGER.info(
-        "Relay send-test finished: seq=%s ok=%s errcode=%d errmsg=%s duration_ms=%d",
+        "Relay send-test finished: seq=%s ok=%s errcode=%d duration_ms=%d",
         resolved_seq if resolved_seq is not None else "-",
         str(result["ok"]).lower(),
         result["errcode"],
-        result["errmsg"] or "-",
         result["duration_ms"],
         extra={"_runtime_log_recorded": True},
     )
@@ -2556,9 +2602,7 @@ async def purge_expired_support_events(request: Request) -> JSONResponse:
     deleted = await pipeline.purge_expired_now()
     if getattr(pipeline, "on_purge", None) is None:
         purged_relay = await asyncio.to_thread(
-            _get_store(request.app).purge_expired,
-            pipeline.store.retention_seconds,
-            now_epoch=pipeline.store.now(),
+            _get_store(request.app).purge_expired, now_epoch=pipeline.store.now(),
         )
         if purged_relay > 0:
             _LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)

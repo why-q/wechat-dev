@@ -261,16 +261,45 @@ class RelayReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.app.state.relay_store.get_event(1)["msg_id"], "restored-history")
             self.assertEqual(self.app.state.support_pipeline.store.list_events(), [])
 
-    async def test_maintenance_compaction_keeps_unexpired_pending_callbacks(self):
+    async def test_maintenance_compaction_keeps_pending_callbacks_until_business_import(self):
         now = datetime.now(timezone.utc)
         async with self._start():
             with patch.object(relay_receiver, "datetime", wraps=datetime) as clock:
-                clock.now.return_value = now - timedelta(days=2)
+                clock.now.return_value = now - timedelta(days=31)
                 await self._fail_before_db_commit(_text("expired"))
             await self._fail_before_db_commit(_text("keep"))
-            self.assertEqual(self.app.state.relay_store.purge_expired(86400, now_epoch=now.timestamp()), 1)
+            self.assertEqual(self.app.state.relay_store.purge_expired(now_epoch=now.timestamp()), 0)
         async with self._start():
-            self.assertEqual([event["msg_id"] for event in self.app.state.support_pipeline.store.list_events()], ["keep"])
+            self.assertCountEqual(
+                [event["msg_id"] for event in self.app.state.support_pipeline.store.list_events()],
+                ["expired", "keep"],
+            )
+            self.assertEqual([event["msg_id"] for event in self.app.state.relay_store.recent_events()], ["keep"])
+
+    async def test_relay_retention_preserves_business_history_and_retry_deduplication(self):
+        with (
+            patch.multiple(relay_receiver, _CLOUD_ECHO_TEXT="cloud echo", _DIRECT_ECHO_TEXT="direct echo"),
+            patch.object(
+                relay_receiver._DIRECT_CLIENT, "send_text",
+                return_value={"ok": True, "errcode": 0, "duration_ms": 0},
+            ) as send,
+        ):
+            async with self._start():
+                with patch.object(relay_receiver, "datetime", wraps=datetime) as clock:
+                    clock.now.return_value = datetime.now(timezone.utc) - timedelta(days=31)
+                    first = await self._post(_text("expire-raw"))
+                self.assertEqual(first["cloud_test_reply"], "cloud echo")
+                await self._post({**_text("keep-raw"), "received_at_utc": "2000-01-01T00:00:00Z"})
+                before = self.app.state.support_pipeline.store.list_events()
+                self.assertCountEqual([event["msg_id"] for event in before], ["expire-raw", "keep-raw"])
+                self.assertEqual(send.call_count, 2)
+            async with self._start():
+                self.assertEqual([event["msg_id"] for event in self.app.state.relay_store.recent_events()], ["keep-raw"])
+                retry = await self._post(_text("expire-raw"))
+                self.assertTrue(retry["duplicate"])
+                self.assertNotIn("cloud_test_reply", retry)
+                self.assertEqual(self.app.state.support_pipeline.store.list_events(), before)
+                self.assertEqual(send.call_count, 2)
 
     async def test_historical_duplicate_does_not_import_legacy_history(self):
         with self.log_path.open("w", encoding="utf-8") as log:
@@ -286,6 +315,47 @@ class RelayReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RelayEventStoreRecoveryTests(unittest.TestCase):
+    def test_staged_and_direct_history_restore_apply_configured_relay_retention(self):
+        now = datetime.now(timezone.utc)
+        rows = [
+            {"seq": 1, "msg_id": "expired", "relay_received_at_utc": (now - timedelta(days=8)).isoformat()},
+            {"seq": 2, "msg_id": "retained", "relay_received_at_utc": (now - timedelta(days=6)).isoformat()},
+        ]
+        snapshot = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(relay_receiver, "_RELAY_LOG_RETENTION_SECONDS", 7 * 86400),
+        ):
+            staged = relay_receiver.RelayEventStore(Path(folder) / "staged.jsonl")
+            staged.stage_history_restore(1, snapshot)
+            self.assertEqual(staged.publish_history_restore(1), 1)
+            staged.finish_history_restore(1)
+            self.assertEqual(staged.recent_events(), rows[1:])
+            self.assertIsNone(staged.get_event(1))
+
+            direct = relay_receiver.RelayEventStore(Path(folder) / "direct.jsonl")
+            self.assertEqual(direct.restore_bytes(snapshot), 1)
+            self.assertEqual(direct.snapshot_bytes(), staged.snapshot_bytes())
+
+    def test_failed_compaction_keeps_original_log_and_appends(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log_path = Path(folder) / "relay.jsonl"
+            now = datetime.now(timezone.utc)
+            fresh = {"seq": 1, "relay_received_at_utc": now.isoformat(), "msg_id": "keep", "content": "保留"}
+            old = {"seq": 2, "relay_received_at_utc": (now - timedelta(days=31)).isoformat(), "msg_id": "old"}
+            original = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in (fresh, old)).encode("utf-8")
+            log_path.write_bytes(original)
+            store = relay_receiver.RelayEventStore(log_path)
+            with patch.object(Path, "replace", side_effect=OSError("injected write failure")):
+                with self.assertRaisesRegex(OSError, "injected write failure"):
+                    store.purge_expired(now_epoch=now.timestamp())
+            self.assertEqual(log_path.read_bytes(), original)
+            self.assertEqual(store.record_event(_text("after"), client_ip="127.0.0.1"), (False, 3))
+            self.assertEqual(store.purge_expired(now_epoch=now.timestamp()), 1)
+            self.assertEqual([event["msg_id"] for event in store.recent_events()], ["after", "keep"])
+            self.assertEqual(store.get_event(1), fresh)
+            self.assertIsNone(store.get_event(2))
+
     def test_get_event_uses_restored_record_positions_after_clear_and_reload(self):
         with tempfile.TemporaryDirectory() as folder:
             log_path = Path(folder) / "relay.jsonl"

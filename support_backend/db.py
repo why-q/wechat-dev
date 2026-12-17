@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 import os
@@ -7149,15 +7150,40 @@ class SupportStore:
                 return True
             return False
 
+    def _check_backup_size_locked(self, max_bytes: int) -> None:
+        pages = self._conn.execute("PRAGMA page_count").fetchone()[0]
+        page_size = self._conn.execute("PRAGMA page_size").fetchone()[0]
+        if pages * page_size > max_bytes:
+            raise ValueError("backup_too_large")
+
+    def export_download_history(self, target: Path, *, max_bytes: int) -> dict[str, int]:
+        """Copy only restorable data into a fresh file, including no unused source pages."""
+        with self._lock:
+            self._check_backup_size_locked(max_bytes)
+            target.touch(mode=0o600, exist_ok=False)
+            self._conn.execute("ATTACH DATABASE ? AS download", (str(target),))
+            try:
+                with self._conn:
+                    self._conn.execute("BEGIN")
+                    counts = self._history_table_counts_locked()
+                    for table in OPERATIONAL_HISTORY_TABLES + RESTORABLE_CONFIG_TABLES:
+                        self._conn.execute(
+                            f'CREATE TABLE download."{table}" AS SELECT * FROM main."{table}"'
+                        )
+                    self._conn.execute(
+                        "CREATE TABLE download.schema_meta AS SELECT key, value FROM main.schema_meta "
+                        "WHERE key IN ('schema_version', 'announcement_publish_seq')"
+                    )
+                return counts
+            finally:
+                self._conn.execute("DETACH DATABASE download")
+
     def export_sqlite_backup(self, dest_path: str | Path, *, max_bytes: int | None = None) -> dict[str, int]:
         """Write a WAL-safe snapshot, rejecting oversized downloads before copying."""
         target = Path(dest_path)
         with self._lock:
             if max_bytes is not None:
-                pages = self._conn.execute("PRAGMA page_count").fetchone()[0]
-                page_size = self._conn.execute("PRAGMA page_size").fetchone()[0]
-                if pages * page_size > max_bytes:
-                    raise ValueError("backup_too_large")
+                self._check_backup_size_locked(max_bytes)
             counts = self._history_table_counts_locked()
             dst = sqlite3.connect(str(target))
             try:
@@ -14374,16 +14400,13 @@ class SupportStore:
         category: str,
         submitter_username: str | None,
         page: int,
-        mark_replies_seen: bool,
         focus_id: int | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, int], int, int]:
-        """Load a filtered page and acknowledge displayed replies on active visits."""
+        """Read one filtered page, its pagination, and counts from the same snapshot."""
         page_size = 200
-        seen_by = submitter_username if mark_replies_seen else None
         where_sql, params = self._staff_feedback_where(status, category, submitter_username)
         with self._lock, self._conn:
-            # Another connection must not write a reply between the page snapshot and acknowledgment.
-            self._conn.execute("BEGIN IMMEDIATE" if seen_by is not None else "BEGIN")
+            self._conn.execute("BEGIN")
             counts = self.count_staff_feedback(submitter_username=submitter_username)
             if category in STAFF_FEEDBACK_CATEGORIES:
                 total = self._conn.execute(
@@ -14407,11 +14430,6 @@ class SupportStore:
                     page = preceding // page_size + 1
 
             rows = self._list_staff_feedback_locked(where_sql, params, page_size, (page - 1) * page_size)
-            if seen_by is not None:
-                unread_ids = [row["feedback_id"] for row in rows if row["submitter_unread_reply"]]
-                counts["unread_reply"] -= self._mark_staff_feedback_replies_seen_locked(
-                    seen_by.strip(), feedback_ids=unread_ids,
-                )
             return rows, counts, page, page_count
 
     def count_staff_feedback(
@@ -14547,29 +14565,42 @@ class SupportStore:
                 "staff_feedback_revision": int((row[1] or 0) * 1_000_000),
             }
 
-    def _mark_staff_feedback_replies_seen_locked(
-        self, submitter_username: str, *, feedback_ids: Sequence[int] | None = None,
-    ) -> int:
-        scope_sql = ""
-        params: tuple[str | int, ...] = (submitter_username,)
-        if feedback_ids is not None:
-            if not feedback_ids:
-                return 0
-            scope_sql = f" AND feedback_id IN ({','.join('?' for _ in feedback_ids)})"
-            params = (*params, *feedback_ids)
-        return self._conn.execute(
-            "UPDATE staff_feedback_items SET submitter_unread_reply = 0"
-            " WHERE submitter_username = ? AND submitter_unread_reply = 1" + scope_sql,
-            params,
-        ).rowcount
+    @staticmethod
+    def staff_feedback_reply_revision(row: Mapping[str, Any] | sqlite3.Row) -> str:
+        """Identify the displayed admin update, including changes at the same timestamp."""
+        fields = (
+            row["handled_at_epoch"], row["handled_by"], row["handled_by_display_name"],
+            row["status"], row["admin_reply"],
+        )
+        return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()[:32]
 
-    def mark_staff_feedback_replies_seen(self, submitter_username: str) -> int:
-        """Mark all existing admin replies for one submitter seen."""
-        clean_user = str(submitter_username or "").strip()
-        if not clean_user:
+    def mark_staff_feedback_replies_seen(
+        self, submitter_username: str, revisions: Mapping[int, str],
+    ) -> int:
+        """Acknowledge only the submitter's unread updates that match the page they saw."""
+        if not revisions:
             return 0
+        owner_scope = "submitter_username = ? AND submitter_unread_reply = 1"
+        placeholders = ",".join("?" for _ in revisions)
         with self._lock, self._conn:
-            return self._mark_staff_feedback_replies_seen_locked(clean_user)
+            # Keep the revision check and update atomic across database connections.
+            self._conn.execute("BEGIN IMMEDIATE")
+            rows = self._conn.execute(
+                "SELECT feedback_id, handled_at_epoch, handled_by, handled_by_display_name, status, admin_reply"
+                f" FROM staff_feedback_items WHERE {owner_scope} AND feedback_id IN ({placeholders})",
+                (submitter_username, *revisions),
+            )
+            seen = [
+                row["feedback_id"] for row in rows
+                if revisions[row["feedback_id"]] == self.staff_feedback_reply_revision(row)
+            ]
+            if not seen:
+                return 0
+            return self._conn.execute(
+                "UPDATE staff_feedback_items SET submitter_unread_reply = 0"
+                f" WHERE {owner_scope} AND feedback_id IN ({','.join('?' for _ in seen)})",
+                (submitter_username, *seen),
+            ).rowcount
 
     def _staff_feedback_storage_names_locked(self, feedback_id: int) -> list[str]:
         return [row[0] for row in self._conn.execute(

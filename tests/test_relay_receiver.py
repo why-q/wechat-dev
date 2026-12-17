@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
@@ -316,7 +317,7 @@ class RelayReceiverTests(unittest.TestCase):
             {"errcode": 40001, "errmsg": "invalid credential"},
             {"access_token": "token-2", "expires_in": 7200},
             {"errcode": 0, "errmsg": "ok"},
-            {"errcode": 48001, "errmsg": "api unauthorized rid: 123"},
+            {"errcode": 48001, "errmsg": "api unauthorized reader-open-id-xyz rid: send-request-123"},
         ])
 
         def fake_request(url, payload=None):
@@ -362,13 +363,16 @@ class RelayReceiverTests(unittest.TestCase):
         err_body = json.loads(r_48001.text)
         self.assertFalse(err_body["ok"])
         self.assertEqual(err_body["errcode"], 48001)
-        self.assertIn("api unauthorized", err_body["errmsg"])
+        self.assertEqual(err_body["errmsg"], "wechat_api_rejected")
+        self.assertNotIn("send-request-123", r_48001.text)
 
         self.assertEqual(r_missing.status_code, 404)
         self.assertEqual(len(calls), 5)
         self.assertIn("access_token=token-2", calls[4][0])
         logged = "\n".join(captured_logs.output)
         self.assertNotIn("reader-open-id-xyz", logged)
+        self.assertIn("errcode=48001", logged)
+        self.assertNotIn("send-request-123", logged)
         self.assertNotIn("wx-app-secret", logged)
         self.assertNotIn("token-2", logged)
 
@@ -607,7 +611,7 @@ class RelayReceiverTests(unittest.TestCase):
                 )
         self.assertEqual(store._next_seq, 3)
 
-    def test_startup_periodic_and_http_purge_preserve_relay_log(self):
+    def test_startup_periodic_and_http_purge_apply_relay_retention(self):
         token = "admin-purge-token"
         db_path = Path(self.tmpdir.name) / "relay" / "support.db"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -619,8 +623,14 @@ class RelayReceiverTests(unittest.TestCase):
             "from_user": "reader-ancient",
             "content": "old private message",
         }
-        original = (json.dumps(old_record) + "\n").encode("utf-8")
-        self.log_path.write_bytes(original)
+        new_record = {
+            "seq": 2,
+            "received_at_utc": (datetime.now(timezone.utc) - timedelta(days=29, hours=23, minutes=30)).isoformat(),
+            "msg_type": "text",
+            "msg_id": "aging",
+        }
+        retained = (json.dumps(new_record) + "\n").encode("utf-8")
+        self.log_path.write_bytes((json.dumps(old_record) + "\n").encode("utf-8") + retained)
 
         async def run_checks():
             with (
@@ -633,7 +643,7 @@ class RelayReceiverTests(unittest.TestCase):
                 patch.object(relay_receiver, "_SUPPORT_MONITOR_ENABLED", False),
             ):
                 async with relay_receiver._lifespan(relay_receiver.app):
-                    self.assertEqual(self.log_path.read_bytes(), original)
+                    self.assertEqual(self.log_path.read_bytes(), retained)
 
                     pipeline = relay_receiver.app.state.support_pipeline
                     compact_relay_log = pipeline.on_purge
@@ -650,7 +660,14 @@ class RelayReceiverTests(unittest.TestCase):
                     ):
                         pipeline.notify_scheduler()
                         await asyncio.wait_for(periodic_purge_finished.wait(), timeout=5)
-                    self.assertEqual(self.log_path.read_bytes(), original)
+                    self.assertEqual(self.log_path.read_bytes(), b"")
+
+                    with patch.object(relay_receiver, "datetime", wraps=datetime) as clock:
+                        clock.now.return_value = datetime(2020, 1, 1, tzinfo=timezone.utc)
+                        await asyncio.to_thread(
+                            relay_receiver.app.state.relay_store.record_event,
+                            old_record, client_ip="127.0.0.1",
+                        )
 
                     scope = {
                         "type": "http",
@@ -680,7 +697,7 @@ class RelayReceiverTests(unittest.TestCase):
 
                     await relay_receiver.app(scope, receive, send)
                     self.assertEqual(responses[0]["status"], 200)
-                    self.assertEqual(self.log_path.read_bytes(), original)
+                    self.assertEqual(self.log_path.read_bytes(), b"")
 
                     # case_id > 2**63 - 1 and case_id = 0 must return 404, not 500 OverflowError.
                     for bad_case_id in (0, 2**63, 10**30):

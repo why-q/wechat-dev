@@ -448,6 +448,37 @@ class DashboardLogsRenderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             format_logs_export(items, fmt="xml")
 
+    def test_legacy_wechat_errors_do_not_export_provider_text(self) -> None:
+        items = [
+            {"event": "outbound.rejected", "detail": {"errcode": 45015, "errmsg": "reader-id-echo"}},
+            {"event": "send_test.rejected", "detail": {"errcode": 48001, "errmsg": "request-id-echo"}},
+            {"event": "outbound.failed", "detail": {"error_type": "RuntimeError", "error_msg": "exception-id-echo"}},
+            {
+                "event": "stdlib.relay_receiver",
+                "summary": "Relay direct echo finished: seq=1 ok=false errcode=40003 errmsg=relay-id-echo duration_ms=12",
+                "duration_ms": 12,
+            },
+            {
+                "event": "stdlib.app",
+                "summary": "WeChat delayed reply failed: mode=access_token_api errcode=45047 errmsg=app-id-echo",
+            },
+            {
+                "event": "monitor.service_down",
+                "summary": "服务监控检测到依赖不可用：wechat_api（wechat_errcode_monitor-id-echo）",
+                "detail": {
+                    "service_key": "wechat_api",
+                    "error_code": "wechat_errcode_monitor-id-echo",
+                    "summary": "invalid code monitor-id-echo",
+                },
+            },
+        ]
+        for fmt in ("jsonl", "csv", "txt"):
+            with self.subTest(fmt=fmt):
+                exported, _ = format_logs_export(items, fmt=fmt)
+                self.assertNotIn("-id-echo", exported)
+                for value in ("45015", "48001", "40003", "45047", "wechat_api_rejected", "invalid_errcode", "RuntimeError"):
+                    self.assertIn(value, exported)
+
     def test_purge_popover_renders_custom_retention_policy(self) -> None:
         default_html = render_admin_logs_page(_sample_rich_query_result())
         self.assertIn("常规 7 天 / DEBUG 3 天", default_html)

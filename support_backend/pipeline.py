@@ -47,7 +47,7 @@ from .runtime_logs import (
     log_warning,
     mask_reader_id,
 )
-from .shared import safe_errmsg as _safe_errmsg, safe_token
+from .shared import safe_token, wechat_delivery_reason
 
 SendTextFn = Callable[[str, str], dict[str, Any]]
 FetchMediaFn = Callable[[str, str], bytes]
@@ -2430,7 +2430,7 @@ class SupportPipeline:
                     case_id=resolved_case_id,
                     reply_id=reply_id,
                     detail={
-                        **format_exception_detail(exc),
+                        **format_exception_detail(exc, include_error_detail=False),
                         "status": "unknown",
                         "trigger_kind": trigger_kind,
                         "operator": operator_username or "-",
@@ -2459,7 +2459,7 @@ class SupportPipeline:
 
         ok = bool(result.get("ok"))
         errcode = result.get("errcode") if type(result.get("errcode")) is int else None
-        errmsg = _safe_errmsg(result.get("errmsg"))
+        errmsg = wechat_delivery_reason(ok=ok, errcode=errcode)
         duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
         delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
         status = "sent" if ok else "failed"
@@ -2515,7 +2515,7 @@ class SupportPipeline:
                 duration_ms=duration_ms,
                 detail={
                     "errcode": errcode,
-                    "errmsg": errmsg or "-",
+                    "reason": errmsg,
                     "trigger_kind": trigger_kind,
                     "delivery_mode": delivery_mode,
                     "operator": operator_username or "-",
@@ -2688,7 +2688,7 @@ class SupportPipeline:
                     case_id=resolved_case_id,
                     reply_id=reply_id,
                     detail={
-                        **format_exception_detail(exc),
+                        **format_exception_detail(exc, include_error_detail=False),
                         "status": status,
                         "msg_type": "image",
                         "trigger_kind": trigger_kind,
@@ -2721,10 +2721,12 @@ class SupportPipeline:
 
         ok = bool(result.get("ok"))
         errcode = result.get("errcode") if type(result.get("errcode")) is int else None
-        errmsg = _safe_errmsg(result.get("errmsg"))
+        errmsg = wechat_delivery_reason(ok=ok, errcode=errcode)
         duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
         delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
         status = "sent" if ok else "failed"
+        if not ok and errcode is None and result.get("errmsg") == "stale_reply_context":
+            errmsg = "stale_reply_context"
         media_store = self.store.media_store
 
         def _finish_image_reply(rep_id: int) -> tuple[int | None, int | None]:
@@ -2841,7 +2843,7 @@ class SupportPipeline:
                 detail={
                     "msg_type": "image",
                     "errcode": errcode,
-                    "errmsg": errmsg or "-",
+                    "reason": errmsg,
                     "trigger_kind": trigger_kind,
                     "delivery_mode": delivery_mode,
                     "operator": operator_username or "-",
@@ -3068,7 +3070,7 @@ class SupportPipeline:
                 case_id=case_id,
                 reply_id=reply_id,
                 detail={
-                    **format_exception_detail(exc),
+                    **format_exception_detail(exc, include_error_detail=False),
                     "trigger_kind": trigger_kind,
                     "operator": operator_username or "-",
                     "reply_len": len(content),
@@ -3094,7 +3096,7 @@ class SupportPipeline:
 
         ok = bool(result.get("ok"))
         errcode = result.get("errcode") if type(result.get("errcode")) is int else None
-        errmsg = _safe_errmsg(result.get("errmsg"))
+        errmsg = wechat_delivery_reason(ok=ok, errcode=errcode)
         duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
         delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
         if ok:
@@ -3112,8 +3114,6 @@ class SupportPipeline:
         else:
             rejected = errcode not in (None, 0)
             status = "shadow" if rejected else "unknown"
-            if not rejected and not errmsg:
-                errmsg = "delivery_unconfirmed"
             recorded = self.store.finish_unsent_shadow_reply(
                 reply_id, expected_epoch=epoch, rejected=rejected,
                 errcode=errcode, errmsg=errmsg, duration_ms=duration_ms,
@@ -3158,7 +3158,7 @@ class SupportPipeline:
                 duration_ms=duration_ms,
                 detail={
                     "errcode": errcode,
-                    "errmsg": errmsg or "-",
+                    "reason": errmsg,
                     "trigger_kind": trigger_kind,
                     "delivery_mode": delivery_mode,
                     "operator": operator_username or "-",
@@ -3347,7 +3347,7 @@ class SupportPipeline:
                 case_id=case_id,
                 reply_id=reply_id,
                 detail={
-                    **format_exception_detail(exc),
+                    **format_exception_detail(exc, include_error_detail=False),
                     "trigger_kind": trigger_kind,
                     "trigger_ref_id": trigger_ref_id,
                     "reply_len": len(content),
@@ -3411,7 +3411,7 @@ class SupportPipeline:
 
         ok = bool(result.get("ok"))
         errcode = result.get("errcode") if type(result.get("errcode")) is int else None
-        errmsg = _safe_errmsg(result.get("errmsg"))
+        errmsg = wechat_delivery_reason(ok=ok, errcode=errcode)
         duration_ms = result.get("duration_ms") if type(result.get("duration_ms")) is int else None
         delivery_mode = result.get("mode") if isinstance(result.get("mode"), str) else "direct_https"
         if not self.store.finish_outbound_reply(
@@ -3456,7 +3456,7 @@ class SupportPipeline:
                 duration_ms=duration_ms,
                 detail={
                     "errcode": errcode,
-                    "errmsg": errmsg or "-",
+                    "reason": errmsg,
                     "trigger_kind": trigger_kind,
                     "trigger_ref_id": trigger_ref_id,
                     "delivery_mode": delivery_mode,

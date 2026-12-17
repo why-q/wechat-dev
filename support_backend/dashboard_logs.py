@@ -28,7 +28,7 @@ from .runtime_logs import (
     VALID_LOG_LEVELS,
     normalize_log_level,
 )
-from .shared import escape_html, render_notice_html
+from .shared import escape_html, render_notice_html, wechat_delivery_reason
 
 
 UTC_PLUS_8 = timezone(timedelta(hours=8))
@@ -1033,6 +1033,30 @@ def serialize_log_item(item: Any) -> dict[str, Any]:
 
     detail_raw = raw.get("detail")
     detail: dict[str, Any] = dict(detail_raw) if isinstance(detail_raw, Mapping) else {}
+    # Logs written before WeChat errors stopped carrying provider text.
+    if event in {"outbound.rejected", "outbound.failed", "send_test.rejected"}:
+        if "errmsg" in detail:
+            old_reason = detail.pop("errmsg")
+            code = detail.get("errcode")
+            detail["reason"] = (
+                "stale_reply_context"
+                if code is None and old_reason == "stale_reply_context"
+                else wechat_delivery_reason(ok=False, errcode=code if type(code) is int else None)
+            )
+        if event == "outbound.failed":
+            detail.pop("error_msg", None)
+            detail.pop("error_code", None)
+    if event in {"stdlib.app", "stdlib.relay_receiver"} and summary.startswith((
+        "WeChat delayed reply failed: mode=",
+        "Relay direct echo finished:",
+        "Relay send-test finished:",
+    )):
+        summary = summary.partition(" errmsg=")[0]
+    if event in {"monitor.service_down", "monitor.service_degraded"} and detail.get("service_key") == "wechat_api":
+        code = str(detail.get("error_code") or "")
+        if code.startswith("wechat_errcode_") and not re.fullmatch(r"wechat_errcode_-?[0-9]+", code):
+            summary = "微信公众平台 API 返回无效错误码"
+            detail.update(error_code="invalid_errcode", summary=summary)
     detail_json = (
         json.dumps(detail, ensure_ascii=False, indent=2) if detail else ""
     )

@@ -1974,7 +1974,7 @@ class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
             self.assertEqual(res_partial["sent_count"], 1)
             assert res_partial["text_result"] is not None and res_partial["text_result"]["ok"]
             assert res_partial["image_result"] is not None and not res_partial["image_result"]["ok"]
-            self.assertIn("out of response count limit", res_partial["errmsg"])
+            self.assertIn("wechat_api_rejected", res_partial["errmsg"])
 
             q_zero = store.get_reader_reply_quota("gh_lib", "r_out")
             self.assertEqual(q_zero["sent_in_window"], 5)

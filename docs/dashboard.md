@@ -78,7 +78,7 @@
 
 恢复时，勾选资产会让各类资料回到备份时的状态，包括当时已清空的目录。旧备份若标明漏存了资产，只能取消勾选资产后恢复历史。
 
-- **一键热备份（仅管理员，`POST /dashboard/admin/history/backup`）**：通过 `sqlite3.Connection.backup` 原子打包 `support.sqlite`、`backup-manifest.json` 与 `relay-events.jsonl` 为 ZIP；支持勾选 `include_media=yes` 打包本地图片与 `include_assets=yes` 打包全部 7 类运行期资产（含 6 类 Markdown 资产与统一评测题库 `eval/cases.jsonl`）。
+- **一键热备份（仅管理员，`POST /dashboard/admin/history/backup`）**：仅导出可恢复的业务历史、配置和版本信息，不含后台账号、密码哈希及登录会话。打包 `support.sqlite`、`backup-manifest.json` 与 `relay-events.jsonl` 为 ZIP；支持勾选 `include_media=yes` 打包本地图片与 `include_assets=yes` 打包全部 7 类运行期资产（含 6 类 Markdown 资产与统一评测题库 `eval/cases.jsonl`）。
   - 此页面用于恢复读者历史。附件选项只包含读者和馆员在咨询中发送的图片。整机迁移请按[离线归档流程](observability.md#容量预警与离线归档)复制完整状态目录，包括馆员反馈附件目录 `staff-feedback-media/`。反馈附件另设目录时需一同复制。
 - **导入恢复（仅管理员，`POST /dashboard/admin/history/restore`）**：支持 `.zip` 或 `.sqlite`，上传上限 `64 MiB`。恢复会替换 13 张读者业务表的数据，备份未包含的咨询图片将不再可用。只有备份含 `relay-events.jsonl` 时才替换中继日志。原未完结合批自动归档，账号、会话、运行日志、探活与馆员反馈保留。
   - 勾选恢复配置还会覆盖自动回复白名单及退出记录、模板草稿、内置模板修改、自学习词库、公告和已读状态。7 类资产另行勾选，恢复后重新加载。
@@ -97,6 +97,7 @@
 ## 9. 馆员问题反馈与管理员协同（`/dashboard/staff-feedback`）
 
 - **全员可达与零权限落页**：所有已登录馆员均可见「问题反馈」入口，零细分权限账号登录后默认落地该页以便直接发起权限申请；管理员侧栏显示「馆员反馈」与待处理数角标。
+- **确认已读**：打开或刷新「问题反馈」会保留未读状态。点击「将本页标为已读」只确认当前页展示的回复。其他页、筛选范围外和打开页面后新增的回复仍为未读。
 - **多模态反馈与网页录屏**：支持 `BUG 反馈` / `权限申请` / `功能建议` / `其他事项`，支持 `Ctrl+V` 贴图、拖拽/选择图片（PNG/JPEG/GIF/WebP ≤ 10MB）、视频（MP4/WebM/MOV/MKV ≤ 50MB）与 PDF/UTF-8 文本日志（`.txt`/`.log`/`.md`/`.csv`/`.json` ≤ 10MB），单次最多 6 个附件（最多 2 段视频，总计 ≤ 80MB），并内置 `getDisplayMedia` + `MediaRecorder` 网页录屏（最长 3 分钟 / 48MB）与 XHR 实时上传进度条。
 - **收起与展开**：每条反馈默认一行，显示状态和标题。管理员在宽屏上还能直接看到类型、提交人和提交时间。点击展开可查看完整标题、提交信息、正文、附件与处理记录。馆员通过「提交反馈」弹窗填写，管理员通过「处理与回复」弹窗更新状态和回复。管理员不再提供「代录 / 测试提交」，历史记录保持不变。
 - 示例 Nginx 配置允许两次馆员反馈同时提交。如收到 HTTP 429，请稍后重试。

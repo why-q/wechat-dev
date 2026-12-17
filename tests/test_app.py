@@ -652,12 +652,16 @@ class CallbackDashboardTests(unittest.TestCase):
 
     def test_customer_message_requires_errcode_zero(self):
         with patch.object(wechat_app, "_get_access_token", return_value="test-access-token"):
-            with patch.object(wechat_app, "_request_json", return_value={"errcode": 40003}):
+            with patch.object(
+                wechat_app, "_request_json",
+                return_value={"errcode": 40003, "errmsg": "invalid openid synthetic-reader"},
+            ):
                 with self.assertLogs("uvicorn.error", level="INFO") as captured:
                     self.assertFalse(wechat_app._send_customer_message("synthetic-reader", "reply"))
         logged = "\n".join(captured.output)
         self.assertIn("WeChat customer message request started: mode=access_token_api", logged)
         self.assertIn("WeChat delayed reply failed: mode=access_token_api errcode=40003", logged)
+        self.assertIn("reason=wechat_api_rejected", logged)
         self.assertNotIn("synthetic-reader", logged)
 
     def test_non_text_event_returns_success_without_sending(self):
@@ -1572,7 +1576,7 @@ class CallbackDashboardTests(unittest.TestCase):
                 wechat_app._fetch_wechat_articles_page(
                     source="freepublish", offset=0, count=5, use_open_api=True
                 )
-        self.assertEqual(bool_err.exception.code, "wechat_api_rejected")
+        self.assertEqual(bool_err.exception.code, "wechat_api_invalid_response")
 
     def test_standalone_rag_skips_blank_question_or_empty_sender(self):
         class SpyResponder:

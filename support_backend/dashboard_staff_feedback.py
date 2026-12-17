@@ -72,6 +72,7 @@ STAFF_FEEDBACK_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "updated": ("反馈状态与处理回复已保存。", "info"),
     "deleted": ("该条反馈及附件已删除。", "info"),
     "withdrawn": ("已撤回该条反馈。", "info"),
+    "mark-read-stale": ("页面已更新，请查看后再将本页标为已读。", "info"),
     "invalid": ("请检查表单填写内容：需选择反馈类型，填写标题（120 字内）与详细说明（4000 字内）。", "error"),
     "too-large": ("上传附件超出大小上限（单张图片/文档 10MB、视频 50MB、单次总计 80MB）。", "error"),
     "unsupported-file": ("存在不支持的附件格式，仅支持常见图片、MP4/WebM/MOV/MKV 视频及 PDF/TXT/LOG/MD/CSV/JSON 文件。", "error"),
@@ -511,6 +512,7 @@ def render_staff_feedback_page(
     notice: str = "",
     notice_kind: str = "info",
     unread_reply_ids: frozenset[int] = frozenset(),
+    read_snapshot: str = "",
 ) -> str:
     """Render server-rendered HTML fragment for librarian-to-admin feedback."""
     clean_status = active_status if active_status in VALID_STAFF_FEEDBACK_STATUS_FILTERS else "all"
@@ -544,6 +546,7 @@ def render_staff_feedback_page(
         )
         composer_panel = f'<div class="panel--span-12 sfb-composer-panel">{composer}</div>'
 
+    mark_read_form = ""
     if not rows:
         empty_msg = (
             "当前筛选条件下暂无馆员反馈记录。"
@@ -557,6 +560,13 @@ def render_staff_feedback_page(
             f'<input type="hidden" name="filter_category" value="{escape_html(clean_cat)}">'
             f'<input type="hidden" name="filter_page" value="{page}">'
         )
+        if not is_admin and read_snapshot:
+            mark_read_form = (
+                '<form method="post" action="/dashboard/staff-feedback/mark-read">'
+                f'{filter_inputs}<input type="hidden" name="read_snapshot" value="{escape_html(read_snapshot)}">'
+                '<button class="button button--quiet button--xs" type="submit">将本页标为已读</button>'
+                '</form>'
+            )
         cards = [
             _render_feedback_card(
                 item,
@@ -590,8 +600,9 @@ def render_staff_feedback_page(
         f'<section class="panel panel--span-12 sfb-list-panel" aria-label="{list_title}"{unread_attr}>'
         '<div class="panel-head">'
         f"{list_head}"
-        f'<span class="period-chip">{escape_html(list_badge)}</span>'
-        "</div>"
+        '<div class="panel-head-actions">'
+        f'<span class="period-chip">{escape_html(list_badge)}</span>{mark_read_form}'
+        "</div></div>"
         f"{list_body}{pager}"
         "</section>"
     )

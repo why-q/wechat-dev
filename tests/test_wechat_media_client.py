@@ -456,7 +456,7 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["media_id"], "")
         self.assertEqual(res["errcode"], 45001)
-        self.assertIn("multimedia file size out of limit", res["errmsg"])
+        self.assertEqual(res["errmsg"], "wechat_api_rejected")
 
     def test_send_image_end_to_end_upload_and_custom_send(self):
         custom_calls: list[tuple[str, dict[str, object] | None]] = []
@@ -493,7 +493,7 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
 
         self.assertTrue(res["ok"])
         self.assertEqual(res["errcode"], 0)
-        self.assertEqual(res["errmsg"], "ok")
+        self.assertEqual(res["errmsg"], "")
         self.assertEqual(res["mode"], "direct_https")
         self.assertEqual(res["wechat_media_id"], "WX_IMG_MID_42")
         self.assertIsInstance(res["duration_ms"], int)
@@ -554,7 +554,7 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
             {
                 "ok": False,
                 "errcode": 40004,
-                "errmsg": "invalid media type",
+                "errmsg": "wechat_api_rejected",
                 "duration_ms": 23,
                 "mode": "direct_https",
                 "wechat_media_id": "",
@@ -584,7 +584,7 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
 
         self.assertFalse(res["ok"])
         self.assertEqual(res["errcode"], 45015)
-        self.assertIn("response out of time limit", res["errmsg"])
+        self.assertEqual(res["errmsg"], "wechat_api_rejected")
         self.assertEqual(res["mode"], "direct_https")
         self.assertEqual(res["wechat_media_id"], "WX_IMG_MID_99")
 

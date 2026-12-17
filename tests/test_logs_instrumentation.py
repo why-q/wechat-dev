@@ -542,7 +542,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                     return {
                         "ok": False,
                         "errcode": 45015,
-                        "errmsg": "response out of time limit",
+                        "errmsg": f"response out of time limit for {to_user} rid: synthetic-request-99",
                         "duration_ms": 62,
                         "mode": "direct_https",
                     }
@@ -620,6 +620,11 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                 self.assertEqual(warn_by_event["outbound.rejected"].batch_id, batch_id)
                 self.assertEqual(warn_by_event["outbound.rejected"].detail["errcode"], 45015)
                 self.assertEqual(warn_by_event["outbound.rejected"].flow_stage, "微信出站 → 接口拒收")
+                self.assertEqual(warn_by_event["outbound.rejected"].detail["reason"], "wechat_api_rejected")
+                reply = store.list_outbound_replies(limit=1)[0]
+                self.assertEqual(reply["reply_id"], warn_by_event["outbound.rejected"].reply_id)
+                self.assertEqual((reply["status"], reply["errcode"], reply["errmsg"]),
+                                 ("failed", 45015, "wechat_api_rejected"))
 
                 self.assertIn("monitor.service_degraded", warn_by_event)
                 self.assertEqual(warn_by_event["monitor.service_degraded"].detail["service_key"], "decision_api")
@@ -627,6 +632,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
 
                 dumped = _dump_all_logs_text(warnings)
                 self.assertNotIn("o_warn_reader_99", dumped)
+                self.assertNotIn("synthetic-request-99", dumped)
                 self.assertNotIn("打印机在哪里", dumped)
                 self.assertNotIn("sk-monitor-secret-1234", dumped)
             finally:
@@ -1105,7 +1111,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                     [
                         {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 19, "mode": "direct_https"},
                         {"ok": False, "errcode": 45015, "errmsg": "out of time", "duration_ms": 22, "mode": "direct_https"},
-                        RuntimeError("network_drop"),
+                        RuntimeError("network_drop rid: synthetic-transport-request"),
                         {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 17, "mode": "direct_https"},
                         {"ok": True, "errcode": 0, "errmsg": "ok", "duration_ms": 15, "mode": "direct_https"},
                     ]
@@ -1211,6 +1217,10 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                     self.assertEqual(row.seq, 42)
                     self.assertIsNone(row.case_id)
                     self.assertEqual(row.trace_id, "seq:42")
+
+                error_row = store.query_system_logs(reply_id=reply_ids["exc"])["items"][0]
+                self.assertEqual(error_row.detail["error_type"], "RuntimeError")
+                self.assertNotIn("synthetic-transport-request", _dump_all_logs_text([error_row]))
 
                 # Case-linked inbox reply correlates under both seq=42 and case_id=7 (never case_id=42).
                 linked_rows = store.query_system_logs(reply_id=reply_ids["linked"])["items"]

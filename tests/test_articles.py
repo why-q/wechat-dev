@@ -776,7 +776,7 @@ class CloudArticleSyncTests(unittest.TestCase):
             patch.object(
                 wechat_app,
                 "_request_json",
-                return_value={"errcode": 48001, "errmsg": "api unauthorized"},
+                return_value={"errcode": 48001, "errmsg": "api unauthorized rid: article-request-123"},
             ),
         ):
             res = self.cloud_client.request(
@@ -789,6 +789,7 @@ class CloudArticleSyncTests(unittest.TestCase):
         detail = json.loads(res.text)["detail"]
         self.assertEqual(detail["code"], "wechat_api_rejected")
         self.assertEqual(detail["errcode"], 48001)
+        self.assertNotIn("article-request-123", res.text)
 
     def test_sync_rejects_invalid_article_page(self):
         with (

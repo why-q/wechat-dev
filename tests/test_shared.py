@@ -28,7 +28,6 @@ from support_backend.shared import (
     normalized_url_origin,
     render_notice_html,
     resolve_and_validate_ssrf_ips,
-    safe_errmsg,
     safe_token,
     truncate_utf8,
     validate_http_base_url,
@@ -212,7 +211,6 @@ class SharedHelpersTests(unittest.TestCase):
     def test_safe_token_strips_non_ascii(self) -> None:
         self.assertEqual(safe_token("张三_openid测试-123"), "_openid-123")
         self.assertEqual(safe_token("err:400", allow_colon=True), "err:400")
-        self.assertEqual(safe_errmsg("失败 err=500\nline"), "err 500 line")
 
     def test_truncate_utf8_small_limits(self) -> None:
         self.assertEqual(truncate_utf8("abc", 2), "ab")

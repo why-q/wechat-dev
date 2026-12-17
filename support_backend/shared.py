@@ -208,14 +208,11 @@ def safe_token(value: str, *, allow_colon: bool = False) -> str:
     return "".join(ch for ch in value if ch.isascii() and (ch.isalnum() or ch in allowed))[:64]
 
 
-def safe_errmsg(value: object) -> str:
-    """Redact non-ASCII text from external API error strings before logging/storing."""
-    if not isinstance(value, str):
+def wechat_delivery_reason(*, ok: bool, errcode: int | None) -> str:
+    """Describe delivery without copying WeChat's free-form errmsg."""
+    if ok:
         return ""
-    cleaned = "".join(
-        ch if (ch.isascii() and (ch.isalnum() or ch in " .,:;-_/()")) else " " for ch in value
-    )
-    return " ".join(cleaned.split())[:96]
+    return "wechat_api_rejected" if errcode not in (None, 0) else "delivery_unconfirmed"
 
 
 
