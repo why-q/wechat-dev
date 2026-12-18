@@ -22,6 +22,7 @@ from .dashboard_inbox import (
     PAGE_SIZE,
     PAGE_SIZE_PRESETS,
     WECHAT_UNSUPPORTED_FRIENDLY_TEXT,
+    _EMERGENCY_IGNORE_CONFIRMATION,
     _department_transfer_fields,
     _format_operator_identity_label,
     _history_reply_trigger,
@@ -568,8 +569,7 @@ def _render_close_form(safe_id: str, state_inputs: str) -> str:
 
 def _render_ignore_form(safe_id: str, state_inputs: str, *, is_emergency: bool) -> str:
     confirmation = (
-        '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
-        "确认非紧急求助，无需回复</label>"
+        _EMERGENCY_IGNORE_CONFIRMATION
         if is_emergency
         else '<p class="panel-note">无需回复，移出待办且不计入结案统计。</p>'
     )

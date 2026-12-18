@@ -204,6 +204,7 @@ from .db import (
     DEFAULT_LOG_MAX_ROWS,
     DEFAULT_LOG_RETENTION_SECONDS,
     INBOX_FILTER_ALL,
+    IgnoreConfirmationRequired,
     LastActiveAdminError,
     SupportStore,
     normalize_inbox_filter,
@@ -7412,18 +7413,16 @@ def create_dashboard_router(
         if not _valid_resolution_note(reason):
             return _redirect_librarian("invalid", **redir_kw)
 
-        target = store.get_staff_case_target(case_id)
-        if target is None or target.get("status") not in ("open", "replied") or (not principal.is_admin and not store.can_access_case(case_id, principal.department or "")):
-            return _redirect_librarian("not-found", **redir_kw)
-        if str(target.get("case_kind") or "").strip().lower() == "emergency" and form.get("confirm") != "yes":
+        try:
+            ignored = store.apply_to_history(
+                epoch, store.ignore_staff_case, case_id,
+                reason=reason,
+                ignored_by=principal.username,
+                confirmed_false_alarm=form.get("confirm") == "yes",
+                expected_department=None if principal.is_admin else (principal.department or ""),
+            )
+        except IgnoreConfirmationRequired:
             return _redirect_librarian("invalid", **redir_kw)
-
-        ignored = store.apply_to_history(
-            epoch, store.ignore_staff_case, case_id,
-            reason=reason,
-            ignored_by=principal.username,
-            expected_department=None if principal.is_admin else (principal.department or ""),
-        )
         if ignored is None or ignored.status != "ignored":
             return _redirect_librarian("not-found", **redir_kw)
         log_info(
@@ -7434,7 +7433,7 @@ def create_dashboard_router(
             case_id=case_id,
             detail={
                 "operator": principal.username,
-                "case_kind": str(target.get("case_kind") or ""),
+                "case_kind": ignored.case_kind,
                 "has_reason": bool(reason),
             },
             store=store,
@@ -7507,11 +7506,15 @@ def create_dashboard_router(
         if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
             return _plain_error(404, "not found")
 
-        result = store.apply_to_history(
-            epoch, store.ignore_inbox_event, event_seq,
-            ignored_by=principal.username,
-            expected_department=None if principal.is_admin else (principal.department or ""),
-        )
+        try:
+            result = store.apply_to_history(
+                epoch, store.ignore_inbox_event, event_seq,
+                ignored_by=principal.username,
+                confirmed_false_alarm=form.get("confirm") == "yes",
+                expected_department=None if principal.is_admin else (principal.department or ""),
+            )
+        except IgnoreConfirmationRequired:
+            return _redirect_librarian("invalid", **redir_kw)
         if result is None:
             return _redirect_librarian("not-found", **redir_kw)
         log_info(
