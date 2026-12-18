@@ -287,6 +287,8 @@ from .presets import (
     write_dynamic_preset,
 )
 from .prompts import (
+    BASE_CONTEXT_FILENAME,
+    MAX_PROMPT_BODY_CHARS,
     REQUIRED_SYSTEM_PROMPT_IDS,
     PromptCatalog,
     delete_prompt_file,
@@ -4685,6 +4687,19 @@ def _eval_cases_path_from_request(request: Request) -> Path:
     return resolve_active_eval_cases_path(seed_path, eval_dir)
 
 
+class _BaseContextValidationError(ValueError):
+    pass
+
+
+def _base_context_for_edit(path: Path) -> tuple[str, str]:
+    try:
+        content = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        content = PromptCatalog.from_dir(None).base_context
+        return content, markdown_edit_revision(content, is_dynamic=False)
+    return content, markdown_edit_revision(content, is_dynamic=True)
+
+
 def _prompt_policy_dirs_from_request(
     request: Request, store: SupportStore | None
 ) -> tuple[Path, Path]:
@@ -5223,6 +5238,8 @@ def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
         return "该高风险过滤规则变更触发了评测题库回归拦截，操作已中止；请进入规则编辑页查看具体冲突用例。", "error"
     if result == "filter-regression-unavailable":
         return "评测题库不可用，无法校验高风险过滤规则，操作已中止。请修复题库后重试，或在规则编辑页确认跳过校验。", "error"
+    if result == "base-context-saved":
+        return "馆内常识（BASE.md）已保存并重新加载。", "success"
     if result == "prompt-saved":
         return "LLM 提示词已通过校验并保存。", "success"
     if result == "prompt-created":
@@ -10483,25 +10500,37 @@ def create_dashboard_router(
                 headers=_PAGE_SECURITY_HEADERS,
             )
 
-        catalog = await asyncio.to_thread(PromptCatalog.from_dir, prompts_dir)
-        doc = catalog.get(prompt_id)
-        if doc is None:
-            return _redirect_rag("not-found", tab=safe_tab)
-        main = _compact_page_head(title="编辑 LLM 提示词") + render_prompt_markdown_editor_page(
+        is_base = prompt_id == BASE_CONTEXT_FILENAME
+        if is_base:
+            doc = None
+            try:
+                content, revision = await asyncio.to_thread(_base_context_for_edit, prompts_dir / BASE_CONTEXT_FILENAME)
+            except (OSError, UnicodeError):
+                return _plain_error(500, "无法读取馆内常识（BASE.md）。")
+        else:
+            catalog = await asyncio.to_thread(PromptCatalog.from_dir, prompts_dir)
+            doc = catalog.get(prompt_id)
+            if doc is None:
+                return _redirect_rag("not-found", tab=safe_tab)
+            content = doc.raw_markdown
+            revision = markdown_edit_revision(content, is_dynamic=doc.source_path is not None)
+        page_title = "编辑馆内常识" if is_base else "编辑 LLM 提示词"
+        main = _compact_page_head(title=page_title) + render_prompt_markdown_editor_page(
             prompt=doc,
-            markdown_content=doc.raw_markdown,
+            asset_id=prompt_id,
+            markdown_content=content,
             return_tab=safe_tab,
-            revision=markdown_edit_revision(doc.raw_markdown, is_dynamic=doc.source_path is not None),
+            revision=revision,
         )
         return _response(
             _page_frame(
                 principal=principal,
                 active="rag",
                 main=main,
-                footer="编辑 LLM 提示词",
+                footer=page_title,
                 extra_css=RAG_DOCS_EXTRA_CSS,
                 theme=_theme_from_request(request),
-                current_path=f"/dashboard/admin/rag/prompts/edit?prompt_id={quote(doc.prompt_id, safe='')}&tab={safe_tab}",
+                current_path=f"/dashboard/admin/rag/prompts/edit?prompt_id={quote(prompt_id, safe='')}&tab={safe_tab}",
                 open_case_counts=_open_case_counts(store),
                 site_branding=branding,
             ),
@@ -10529,6 +10558,9 @@ def create_dashboard_router(
         store = _store_from_request(request)
         prompts_dir, _ = _prompt_policy_dirs_from_request(request, store)
         responder = _responder_from_request(request)
+        is_base = prompt_id == BASE_CONTEXT_FILENAME
+        if is_base and (action != "save" or mode != "edit"):
+            return _plain_error(400, "馆内常识只支持保存。")
 
         if action == "reset":
             clean_id = prompt_id.lower()
@@ -10575,8 +10607,26 @@ def create_dashboard_router(
         attempted_save = action in {"save", "create"}
         validation = None
         existing_doc = None
+        base_error = ""
         try:
             async with prompts_lock if attempted_save else nullcontext():
+                if is_base:
+                    path = prompts_dir / BASE_CONTEXT_FILENAME
+                    _, current_revision = await asyncio.to_thread(_base_context_for_edit, path)
+                    if revision != current_revision:
+                        raise MarkdownEditConflictError
+                    body = markdown_content.lstrip("\ufeff").strip()
+                    if not body or len(body) > MAX_PROMPT_BODY_CHARS:
+                        raise _BaseContextValidationError(f"馆内常识须为 1 至 {MAX_PROMPT_BODY_CHARS:,} 字。")
+                    await asyncio.to_thread(atomic_write_text, path, body + "\n", mode=0o600, dir_mode=0o700)
+                    if responder is not None and hasattr(responder, "reload_prompts"):
+                        await asyncio.to_thread(responder.reload_prompts)
+                    log_info(
+                        "rag", "prompt.base_context_updated", "管理员更新馆内常识（BASE.md）",
+                        flow_stage="知识与规则 → 保存馆内常识",
+                        detail={"operator": principal.username}, store=store,
+                    )
+                    return _redirect_rag("base-context-saved", tab=safe_tab)
                 catalog = await asyncio.to_thread(PromptCatalog.from_dir, prompts_dir)
                 existing_doc = None if is_create else catalog.get(prompt_id)
                 if not is_create and (
@@ -10627,10 +10677,13 @@ def create_dashboard_router(
                     )
         except MarkdownEditConflictError:
             status_code = 409
+        except _BaseContextValidationError as exc:
+            base_error = str(exc)
+            status_code = 422
         except (OSError, ValueError):
             status_code = 500
 
-        page_title = "新建自定义 LLM 提示词" if is_create else "编辑 LLM 提示词"
+        page_title = "编辑馆内常识" if is_base else ("新建自定义 LLM 提示词" if is_create else "编辑 LLM 提示词")
         main = _compact_page_head(title=page_title) + render_prompt_markdown_editor_page(
             prompt=existing_doc,
             markdown_content=markdown_content,
@@ -10642,6 +10695,7 @@ def create_dashboard_router(
             revision=revision,
             edit_conflict=status_code == 409,
             save_error=status_code == 500,
+            base_error=base_error,
         )
         return _response(
             _page_frame(

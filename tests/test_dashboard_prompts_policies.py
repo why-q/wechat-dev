@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import io
 import json
 import re
@@ -33,6 +34,8 @@ from support_backend.policies import (
 )
 from support_backend.presets import PresetCatalog
 from support_backend.prompts import (
+    BASE_CONTEXT_FILENAME,
+    MAX_PROMPT_BODY_CHARS,
     REQUIRED_SYSTEM_PROMPT_IDS,
     SYSTEM_PROMPT_MAP,
     PromptCatalog,
@@ -348,6 +351,64 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
         )
         self.assertEqual(editor.status_code, 200)
         return _editor_revision(editor.text)
+
+    def test_base_context_editor_fallback_validation_save_and_conflict(self) -> None:
+        path = "/dashboard/admin/rag/prompts/edit"
+        query = "prompt_id=BASE.md&tab=prompts"
+        runtime_base = self.prompts_dir / BASE_CONTEXT_FILENAME
+        runtime_base.unlink(missing_ok=True)
+        default = (self.seed_assets_dir / "prompts" / BASE_CONTEXT_FILENAME).read_text(encoding="utf-8-sig").strip()
+        reloads = self.responder.prompt_reloads
+
+        def editor_content(page: str) -> str:
+            textarea = re.search(r'<textarea\b[^>]*\bname="markdown_content"[^>]*>(.*?)</textarea>', page, re.DOTALL)
+            self.assertIsNotNone(textarea)
+            return html.unescape(textarea.group(1)).strip()
+
+        tab = self.client.https_request("GET", "/dashboard/admin/rag", query="tab=prompts", headers=self.admin_auth)
+        self.assertEqual(tab.status_code, 200)
+        self.assertIn(f'href="{path}?{query}"', html.unescape(tab.text))
+        denied = self.client.https_request("GET", path, query=query, headers=self.librarian_auth)
+        self.assertEqual(denied.status_code, 403)
+        editor = self.client.https_request("GET", path, query=query, headers=self.admin_auth)
+        self.assertEqual(editor.status_code, 200)
+        self.assertEqual(editor_content(editor.text), default)
+        self.assertFalse(runtime_base.exists())
+        revision = _editor_revision(editor.text)
+
+        def save(markdown: str, headers: dict[str, str]):
+            return self.client.https_request(
+                "POST", path,
+                body=urlencode({
+                    "mode": "edit", "action": "save", "prompt_id": BASE_CONTEXT_FILENAME,
+                    "tab": "prompts", "revision": revision, "markdown_content": markdown,
+                }).encode("utf-8"),
+                headers=headers,
+            )
+
+        custom = "# 自定义馆情\n\n- **总馆** & 分馆\n"
+        no_origin = {**self.admin_auth, "content-type": "application/x-www-form-urlencoded"}
+        self.assertEqual(save(custom, no_origin).status_code, 403)
+        for label, invalid in (("blank", " \n\t"), ("over limit", "a" * (MAX_PROMPT_BODY_CHARS + 1))):
+            with self.subTest(label=label):
+                self.assertEqual(save(invalid, self.admin_post_headers).status_code, 422)
+                self.assertFalse(runtime_base.exists())
+                self.assertEqual(self.responder.prompt_reloads, reloads)
+
+        saved = save(custom, self.admin_post_headers)
+        self.assertEqual(saved.status_code, 303)
+        self.assertIn("result=base-context-saved", saved.headers["location"])
+        self.assertEqual(runtime_base.read_text(encoding="utf-8"), custom)
+        self.assertEqual(self.responder.prompt_reloads, reloads + 1)
+        self.assertEqual(self.responder.prompt_catalog.base_context, custom.strip())
+
+        draft = "# 陈旧草稿\n\n- 保留 **这段** & 原文"
+        conflict = save(draft, self.admin_post_headers)
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(editor_content(conflict.text), draft)
+        self.assertEqual(runtime_base.read_text(encoding="utf-8"), custom)
+        self.assertEqual(self.responder.prompt_reloads, reloads + 1)
+        self.assertEqual(self.responder.prompt_catalog.base_context, custom.strip())
 
     def test_prompt_crud_validation_protection_reset_delete_and_reload(self) -> None:
         # Prompts tab lists all 8 system slots and never shows delete button for system slots.

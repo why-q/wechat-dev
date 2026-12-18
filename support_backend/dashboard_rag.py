@@ -91,6 +91,7 @@ from .presets import (
     write_dynamic_preset,
 )
 from .prompts import (
+    BASE_CONTEXT_FILENAME,
     MAX_PROMPT_BODY_CHARS,
     REQUIRED_SYSTEM_PROMPT_IDS,
     SYSTEM_PROMPT_MAP,
@@ -4704,6 +4705,7 @@ def render_admin_rag_page(
             '<h2 id="rag-prompts-title">LLM 提示词</h2>'
             "</div>"
             '<div class="rag-panel-actions">'
+            f'<a class="button button--secondary" href="/dashboard/admin/rag/prompts/edit?prompt_id={BASE_CONTEXT_FILENAME}&amp;tab={_esc(tab)}">馆内常识（BASE.md）</a>'
             + _render_create_action("prompts", "新建提示词", f"/dashboard/admin/rag/prompts/edit?mode=create&tab={tab}")
             + f"</div></div>{body_html}</section>"
         )
@@ -5867,15 +5869,17 @@ def render_prompt_markdown_editor_page(
     revision: str = "",
     edit_conflict: bool = False,
     save_error: bool = False,
+    base_error: str = "",
 ) -> str:
-    """Render admin editor for a system or custom LLM prompt (`prompts/*.md`)."""
+    """Render the admin editor for prompt Markdown or BASE.md."""
     is_create = create_mode or (prompt is None and not asset_id)
     safe_tab = return_tab if return_tab in VALID_RAG_TABS else "prompts"
     back_href = f"/dashboard/admin/rag?tab={_esc(safe_tab)}"
     prompt_id_val = "" if is_create else (prompt.prompt_id if prompt is not None else asset_id)
     is_system = not is_create and prompt is not None and not prompt.is_custom
+    is_base = prompt_id_val == BASE_CONTEXT_FILENAME
 
-    validation_html = ""
+    validation_html = render_notice_html(base_error, "error")
     if validation is not None:
         meta_bits = [
             f"ID：{validation.prompt_id}",
@@ -5906,6 +5910,12 @@ def render_prompt_markdown_editor_page(
         action_buttons = (
             '<button class="button button--primary" type="submit" name="action" value="validate">校验提示词</button>'
             f'<button class="button button--secondary" type="submit" name="action" value="{submit_action}">校验并保存</button>'
+            f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
+        )
+
+    if is_base:
+        action_buttons = (
+            '<button class="button button--primary" type="submit" name="action" value="save">保存并重新加载</button>'
             f'<a class="button button--ghost" href="{back_href}">取消返回</a>'
         )
 
@@ -5940,6 +5950,14 @@ def render_prompt_markdown_editor_page(
         ph = "、".join(f"<code>{{{_esc(p)}}}</code>" for p in spec.required_placeholders)
         placeholder_hint = f" 当前系统槽位必需保留占位符：{ph}。"
 
+    field_label = "LLM 提示词 Markdown 内容"
+    note = f'首行须为 YAML Frontmatter（含 <code>id</code>、<code>title</code>、<code>slot</code>、<code>enabled</code>）；正文非空（≤ {MAX_PROMPT_BODY_CHARS:,} 字）、禁止危险 HTML 标签；系统必需槽位会校验必需占位符与 <code>tier1_decision</code> 路由/工单键完整性。{placeholder_hint}'
+    if is_base:
+        heading = "编辑馆内常识：BASE.md"
+        field_label = "馆内常识 Markdown 内容"
+        role_badge = ""
+        note = f"只写可公开的稳定事实，不写读者信息。内容用于理解读者表述，不作为答复的引用来源。使用 Markdown，无需 YAML，最多 {MAX_PROMPT_BODY_CHARS:,} 字。"
+
     editor_panel = (
         '<div class="panel panel--span-12">'
         '<div class="rag-editor-head">'
@@ -5950,7 +5968,7 @@ def render_prompt_markdown_editor_page(
         + "</div>"
         '<div class="panel-head">'
         "<div>"
-        f'<p class="panel-note">首行须为 YAML Frontmatter（含 <code>id</code>、<code>title</code>、<code>slot</code>、<code>enabled</code>）；正文非空（≤ {MAX_PROMPT_BODY_CHARS:,} 字）、禁止危险 HTML 标签；系统必需槽位会校验必需占位符与 <code>tier1_decision</code> 路由/工单键完整性。{placeholder_hint}</p>'
+        f'<p class="panel-note">{note}</p>'
         "</div>"
         "</div>"
         f"{validation_html}"
@@ -5959,7 +5977,7 @@ def render_prompt_markdown_editor_page(
         f'<input type="hidden" name="prompt_id" value="{_esc(prompt_id_val)}">'
         f'<input type="hidden" name="tab" value="{_esc(safe_tab)}">'
         f'<input type="hidden" name="revision" value="{_esc(revision)}">'
-        f'<textarea id="rag-prompt-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="LLM 提示词 Markdown 内容">{_esc(markdown_content)}</textarea>'
+        f'<textarea id="rag-prompt-md-editor" class="rag-editor-textarea" name="markdown_content" rows="24" spellcheck="false" required aria-label="{field_label}">{_esc(markdown_content)}</textarea>'
         f'<div class="rag-editor-actions">{action_buttons}</div>'
         "</form>"
         "</div>"
