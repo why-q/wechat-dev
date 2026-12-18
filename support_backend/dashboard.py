@@ -83,6 +83,7 @@ from .dashboard_announcements import (
     render_librarian_announcement_trigger,
 )
 from .dashboard_charts import render_admin_overview
+from .dashboard_chat import CHAT_CSS, CHAT_DIALOG, CHAT_SCRIPT, CHAT_SCRIPT_SHA256
 from .dashboard_controls import ACTION_DIALOG_SCRIPT, action_dialog
 from .dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from .dashboard_flow import (
@@ -2195,7 +2196,10 @@ _PAGE_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA
 _ADMIN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _ADMIN_SCRIPT_SHA256)
 _USERS_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _USERS_SCRIPT_SHA256)
 _FLOW_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, FLOW_SCRIPT_SHA256)
-_LIBRARIAN_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256)
+_LIBRARIAN_SECURITY_HEADERS = _csp_headers(
+    _THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256,
+    ANNOUNCEMENT_MODAL_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256, CHAT_SCRIPT_SHA256,
+)
 _EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
 _RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
 _MONITOR_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, _MONITOR_SCRIPT_SHA256)
@@ -4154,6 +4158,7 @@ def _librarian_dashboard(
             title="待办咨询",
             subtitle=_librarian_reply_mode(pipeline),
             snapshot=snapshot,
+            extra_meta_html=CHAT_DIALOG,
         )
         + workbench
     )
@@ -4175,6 +4180,8 @@ def _librarian_dashboard(
         main=main,
         footer="馆员工作视图",
         script=_LIBRARIAN_TABS_SCRIPT,
+        extra_scripts=(CHAT_SCRIPT,),
+        extra_css=CHAT_CSS,
         theme=theme,
         current_path=current_path,
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_counts"), store),
@@ -6272,6 +6279,30 @@ def create_dashboard_router(
                 path="/dashboard/",
             )
         return resp
+
+    @router.post("/dashboard/librarian/chat")
+    async def librarian_chat(request: Request) -> Response:
+        principal, error = await _auth(request, required_permission=PERM_VIEW_WORKBENCH)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "invalid origin")
+        form = await _read_form_multidict(request, max_fields=7)
+        if not form or form.keys() - {"question", "history"} or len(form.get("question", ())) != 1:
+            return _plain_error(400, "invalid chat request")
+        question = form["question"][0].strip()
+        turns = form.get("history", [])
+        if len(turns) % 2 or any(not text.strip() or len(text) > 1000 for text in (question, *turns)):
+            return _plain_error(400, "invalid chat message")
+        responder = _responder_from_request(request)
+        if responder is None:
+            return _plain_error(503, "chat unavailable")
+        history = list(zip(turns[::2], turns[1::2]))
+        try:
+            answer = await responder.answer_staff_chat(question, history)
+        except RuntimeError:
+            return _plain_error(503, "chat unavailable")
+        return JSONResponse({"answer": answer}, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian/inbox/{event_seq}/history")
     async def librarian_inbox_history(request: Request, event_seq: int) -> Response:
