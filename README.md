@@ -72,6 +72,14 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 | 后台认证与公网源 | `SUPPORT_DASHBOARD_ADMIN_PASSWORD`、`SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD`、`SUPPORT_DASHBOARD_PUBLIC_ORIGIN` |
 | 监控与日志留存 | `RELAY_LOG_RETENTION_DAYS`（原始回调，默认 `30`）、`SUPPORT_MONITOR_INTERVAL_SECONDS`（`300`）、`SUPPORT_MONITOR_RETENTION_DAYS`（`14`）、`SUPPORT_LOG_RETENTION_DAYS`（`7`）、`SUPPORT_LOG_DEBUG_RETENTION_DAYS`（`3`） |
 
+`SUPPORT_AUTO_REPLY_SHADOW_LEVEL` 可选：
+
+- 留空：沿用现有自动回复与灰度规则。
+- `full`：自动回复只留影子草稿，不发送。无效值也按 `full` 处理。
+- `templates`：仅明确命中、不需追问的固定答案可以自动发送。RAG 仍生成草稿；追问和兜底等回复也只留草稿。
+
+`templates` 仍需开启 `SUPPORT_AUTO_REPLY_ENABLED`，并遵守现有白名单和发送额度。修改后需重启中继服务。馆员手动回复不受级别限制。
+
 ## 核心路由一览
 
 - **管理后台（`/dashboard/*`，仅 HTTPS + Session Cookie / Basic Auth + 同源 `Origin` 校验）**：

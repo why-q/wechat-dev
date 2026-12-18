@@ -6348,7 +6348,8 @@ class SupportStore:
                        WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply'""",
                     (now_utc, account_id, reader_id),
                 )
-            if plan.set_clarification_prompt and reader_id:
+            # A prompt withheld by the selected level is not an active question to the reader.
+            if plan.set_clarification_prompt and reader_id and shadow_reasons.get(plan.trigger_kind) != "shadow_level":
                 self._conn.execute(
                     """UPDATE clarification_states SET status = 'expired'
                        WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply'""",
