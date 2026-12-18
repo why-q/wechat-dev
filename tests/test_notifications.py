@@ -2839,22 +2839,24 @@ function runLevelScenario(initialStorage, responses, opts) {
         inbound_items: [{ seq: 101 }, { seq: 102, message_preview: '普通私信批次正文' }],
       },
       {
-        latest_id: 14,
+        latest_id: 15,
         items: [
-          { notification_id: 13, case_id: 93, reason_code: 'emergency', message_preview: '紧急工单批次正文' },
-          { notification_id: 14, case_id: 94, message_preview: '同批普通工单正文' },
+          { notification_id: 13, case_id: 93, reason_code: 'emergency', message_preview: '首条紧急工单正文' },
+          { notification_id: 14, case_id: 94, reason_code: 'emergency', message_preview: '第二条紧急工单正文' },
+          { notification_id: 15, case_id: 95, message_preview: '同批普通工单正文' },
         ],
-        inbound_latest_id: 104,
+        inbound_latest_id: 105,
         inbound_items: [
-          { seq: 103, reason_code: 'emergency', message_preview: '紧急私信批次正文' },
-          { seq: 104, message_preview: '同批普通私信正文' },
+          { seq: 103, reason_code: 'emergency', message_preview: '首条紧急私信正文' },
+          { seq: 104, reason_code: 'emergency', message_preview: '第二条紧急私信正文' },
+          { seq: 105, message_preview: '同批普通私信正文' },
         ],
       },
       {
-        latest_id: 15,
-        items: [{ notification_id: 15, case_id: 95, summary: '单条工单摘要' }],
-        inbound_latest_id: 105,
-        inbound_items: [{ seq: 105, reason_code: 'emergency', reason_label: '紧急私信', message_preview: '单条紧急私信正文' }],
+        latest_id: 16,
+        items: [{ notification_id: 16, case_id: 96, summary: '单条工单摘要' }],
+        inbound_latest_id: 106,
+        inbound_items: [{ seq: 106, reason_code: 'emergency', reason_label: '紧急私信', message_preview: '单条紧急私信正文' }],
       },
     ],
   );
@@ -2945,10 +2947,10 @@ function runLevelScenario(initialStorage, responses, opts) {
         cases = (
             ("2 条需人工回复私信", "普通工单批次摘要", "?view=cases&focus_case=92#case-92", False),
             ("2 条读者新消息", "普通私信批次正文", "?view=inbox#inbox-102", False),
-            ("【含紧急】收到 2 条需人工回复私信", "紧急工单批次正文", "?view=cases&focus_case=93#case-93", True),
-            ("【含紧急】收到 2 条读者新消息", "紧急私信批次正文", "?view=inbox#inbox-103", True),
-            ("待人工回复", "单条工单摘要", "?view=cases&focus_case=95#case-95", False),
-            ("紧急私信", "单条紧急私信正文", "?view=inbox#inbox-105", True),
+            ("【含紧急】收到 3 条需人工回复私信", "第二条紧急工单正文", "?view=cases&focus_case=94#case-94", True),
+            ("【含紧急】收到 3 条读者新消息", "第二条紧急私信正文", "?view=inbox#inbox-104", True),
+            ("待人工回复", "单条工单摘要", "?view=cases&focus_case=96#case-96", False),
+            ("紧急私信", "单条紧急私信正文", "?view=inbox#inbox-106", True),
         )
         self.assertEqual(len(privacy["nativeCalls"]), len(cases))
         for idx, (title, preview, target, urgent) in enumerate(cases):
