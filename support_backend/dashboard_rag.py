@@ -4705,7 +4705,7 @@ def render_admin_rag_page(
             '<h2 id="rag-prompts-title">LLM 提示词</h2>'
             "</div>"
             '<div class="rag-panel-actions">'
-            f'<a class="button button--secondary" href="/dashboard/admin/rag/prompts/edit?prompt_id={BASE_CONTEXT_FILENAME}&amp;tab={_esc(tab)}">馆内常识（BASE.md）</a>'
+            f'<a class="button button--secondary" href="/dashboard/admin/rag/prompts/edit?prompt_id={BASE_CONTEXT_FILENAME}&amp;tab={_esc(tab)}" data-rag-edit aria-haspopup="dialog">馆内常识（BASE.md）</a>'
             + _render_create_action("prompts", "新建提示词", f"/dashboard/admin/rag/prompts/edit?mode=create&tab={tab}")
             + f"</div></div>{body_html}</section>"
         )
