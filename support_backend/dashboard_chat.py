@@ -21,6 +21,12 @@ CHAT_DIALOG = action_dialog(
     '<div class="chat-actions"><span role="status"></span>'
     '<button class="button" type="submit" disabled>发送</button></div></form>',
     title="智能客服",
+    icon_svg=(
+        '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+        'stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">'
+        '<path d="M21 11.5a9 8.5 0 0 1-9 8.5 10 10 0 0 1-4-.9L3 21l1.4-5A8 8 0 0 1 3 11.5a9 8.5 0 0 1 18 0Z"/>'
+        '<path d="M8 11.5h.1m3.9 0h.1m3.9 0h.1" stroke-width="2.5"/></svg>'
+    ),
     header_controls=(
         '<button class="button button--quiet" type="button" data-chat-reset disabled>新对话</button>'
         '<button class="button button--quiet" type="button" data-action-close>关闭</button>'
@@ -28,6 +34,18 @@ CHAT_DIALOG = action_dialog(
 )
 
 CHAT_CSS = """
+button[aria-controls="staff-chat"] {
+    position: fixed; z-index: 20;
+    right: max(18px, env(safe-area-inset-right)); bottom: calc(18px + env(safe-area-inset-bottom));
+    width: 52px; height: 52px; padding: 0; border-radius: 50%; border: none;
+    background: var(--btn-primary-bg); color: white; box-shadow: var(--shadow-md);
+}
+@media (hover: hover) {
+    button[aria-controls="staff-chat"]:hover:not(:disabled) { background: var(--btn-primary-hover); color: white; }
+}
+button[aria-controls="staff-chat"]:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+.notif-toast-stack { bottom: calc(82px + env(safe-area-inset-bottom)); }
+.workspace { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
 #staff-chat[open] { display: flex; flex-direction: column; max-height: 90dvh; }
 #staff-chat .action-dialog-head { margin-bottom: 8px; }
 #staff-chat h2 { margin-right: auto; }
