@@ -4,6 +4,7 @@ from pathlib import Path
 
 from support_backend.db import SupportStore
 from support_backend.filters import FilterDecision
+from support_backend.notifications import should_notify_for_level
 
 
 class DepartmentStorageTests(unittest.TestCase):
@@ -97,6 +98,43 @@ class DepartmentStorageTests(unittest.TestCase):
         self.assertIsNone(self.store.restore_ignored_staff_case(private.case_id, expected_department="circulation"))
         self.assertIsNotNone(self.store.restore_ignored_staff_case(private.case_id, expected_department="technology"))
         self.assertFalse(self.store.can_access_case(other.case_id, "technology"))
+
+    def test_emergency_notifications_are_urgent_only_for_circulation(self):
+        def alerts_at_l3(item):
+            return should_notify_for_level(level=3, item_kind="manual_reply", reason_code=item["reason_code"])
+
+        poll = self.store.poll_department_notifications
+        cursor = poll("circulation")["latest_id"]
+        self.store.create_staff_case(account_id="library", reader_id="other", summary="普通咨询")
+        case = self.store.create_staff_case(
+            account_id="library", reader_id="reader", summary="紧急求助", case_kind="emergency"
+        )
+        self.store.append_followup_to_staff_case(case.case_id, merged_text="还在等救援")
+        ordinary, initial, followup = poll("circulation", after_id=cursor)["items"]
+        self.assertFalse(alerts_at_l3(ordinary))
+        self.assertTrue(alerts_at_l3(initial))
+        self.assertTrue(alerts_at_l3(followup))
+        self.assertIn("读者留言", followup["reason_label"])
+
+        self.store.transfer_staff_case(
+            case.case_id, expected_department="circulation", target_department="technology", actor="alice"
+        )
+        self.store.append_followup_to_staff_case(case.case_id, merged_text="补充地址")
+        transfer, message = poll("technology", after_id=followup["notification_id"])["items"]
+        self.assertEqual(transfer["reason_code"], "transferred")
+        self.assertFalse(alerts_at_l3(transfer))
+        self.assertFalse(alerts_at_l3(message))
+
+        self.store.transfer_staff_case(
+            case.case_id, expected_department="technology", target_department="circulation", actor="bob", reason="请现场处理"
+        )
+        cursor = message["notification_id"]
+        returned, = poll("circulation", after_id=cursor)["items"]
+        self.assertTrue(alerts_at_l3(returned))
+        self.assertIn("工单转入", returned["reason_label"])
+        self.store.close_staff_case(case.case_id)
+        closed, = poll("circulation", after_id=cursor)["items"]
+        self.assertFalse(alerts_at_l3(closed))
 
     def test_backup_restores_transfer_audit_and_owner(self):
         case = self.store.create_staff_case(account_id="library", reader_id="reader", summary="问题")

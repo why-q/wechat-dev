@@ -11886,7 +11886,7 @@ class SupportStore:
             if after_id is not None:
                 rows = self._conn.execute(
                     """SELECT m.item_id, m.case_id, m.event_seq, m.content, m.sender_role,
-                              m.created_at_epoch, m.created_at_utc, c.case_kind, c.summary
+                              m.created_at_epoch, m.created_at_utc, c.case_kind, c.summary, c.status
                        FROM staff_case_messages m JOIN staff_cases c ON c.case_id = m.case_id
                        WHERE m.item_id > ? AND c.department = ?
                          AND ((m.sender_role = 'reader' AND c.status = 'open')
@@ -11899,14 +11899,20 @@ class SupportStore:
             for row in rows[:limit]:
                 transferred = row["sender_role"] == "transfer"
                 case_id = int(row["case_id"])
+                case_kind = str(row["case_kind"])
+                reason_code, reason_label = ("transferred", "工单转入") if transferred else ("followup", "读者留言")
+                reason_hint = ""
+                if department == "circulation" and case_kind == "emergency" and row["status"] == "open":
+                    reason_code, label, reason_hint = classify_notification_reason(case_kind=case_kind)
+                    reason_label = f"{label} · {reason_label}"
                 items.append({
                     "notification_id": int(row["item_id"]),
                     "case_id": case_id,
                     "event_seq": int(row["event_seq"]) if row["event_seq"] is not None else None,
-                    "case_kind": str(row["case_kind"]),
-                    "reason_code": "transferred" if transferred else "followup",
-                    "reason_label": "工单转入" if transferred else "读者留言",
-                    "reason_hint": "",
+                    "case_kind": case_kind,
+                    "reason_code": reason_code,
+                    "reason_label": reason_label,
+                    "reason_hint": reason_hint,
                     "stage_path": "",
                     "summary": truncate_notification_text(str(row["summary"]), limit=80),
                     "message_preview": truncate_notification_text(str(row["summary"] if transferred else row["content"] or row["summary"]), limit=120),
