@@ -3014,9 +3014,7 @@ def _shadow_level_note(pipeline: object) -> str:
     if level == "full":
         return "全影子：自动回复只保存草稿，不发给读者。馆员仍可手动回复。"
     if level == "templates":
-        if getattr(pipeline, "auto_reply_allowlist", ()) or getattr(pipeline, "gray_enroll_keyword", ""):
-            return "仅向名单内的读者自动发送无需追问的固定答案。其他回复只保存草稿。"
-        return "仅自动发送无需追问的固定答案。其他回复只保存草稿。"
+        return "灰度名单内的读者可收到全部自动回复。名单外只自动发送无需追问的固定答案，其他回复保留为草稿。"
     return ""
 
 

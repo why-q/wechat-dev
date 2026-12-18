@@ -2153,13 +2153,14 @@ class SupportPipeline:
         return not (triage_failed or commit_failed)
 
     def _auto_reply_uses_allowlist(self, trigger_kind: str) -> bool:
-        return trigger_kind != "gray_enroll" and bool(self.auto_reply_allowlist or self.gray_enroll_keyword)
+        if trigger_kind == "gray_enroll":
+            return False
+        if self.auto_reply_shadow_level == "templates":
+            return trigger_kind not in {"preset_exact", "preset_learned", "preset_decision"}
+        return bool(self.auto_reply_allowlist or self.gray_enroll_keyword)
 
     async def auto_reply_shadow_reason(self, account_id: str, reader_id: str, trigger_kind: str) -> str | None:
-        if self.auto_reply_shadow_level == "full" or (
-            self.auto_reply_shadow_level == "templates"
-            and trigger_kind not in {"preset_exact", "preset_learned", "preset_decision"}
-        ):
+        if self.auto_reply_shadow_level == "full":
             return "shadow_level"
         if not self.auto_reply_enabled or self.send_text_fn is None:
             return "disabled"
@@ -2168,7 +2169,7 @@ class SupportPipeline:
                 self.store.is_allowlisted, account_id, reader_id, static_member=reader_id in self.auto_reply_allowlist
             )
             if not allowed:
-                return "not_in_allowlist"
+                return "shadow_level" if self.auto_reply_shadow_level == "templates" else "not_in_allowlist"
         return None
 
     async def deliver_reply(

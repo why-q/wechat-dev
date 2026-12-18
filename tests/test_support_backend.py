@@ -1232,7 +1232,7 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
         self.assertEqual(statuses_by_reader["o_regular_reader"], "shadow")
         store.close()
 
-    def test_http_support_auto_reply_allowlist_via_lifespan(self):
+    def test_http_templates_sends_fixed_answers_inside_and_outside_allowlist(self):
         token = "allowlist-http-token"
         auth = {"authorization": f"Bearer {token}"}
         sent_calls: list[tuple[str, str]] = []
@@ -1275,7 +1275,7 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                     self.assertTrue(overview["auto_reply_enabled"])
                     self.assertEqual(overview["auto_reply_shadow_level"], "templates")
                     self.assertEqual(overview["auto_reply_allowlist_count"], 2)
-                    self.assertEqual(overview["outbound_replies"], {"sent": 1, "shadow": 1})
+                    self.assertEqual(overview["outbound_replies"], {"sent": 2})
 
         async def _asgi_req_payload(mid: str, reader: str, text: str):
             body = json.dumps(
@@ -1286,8 +1286,7 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
             self.assertEqual(code, 200)
 
         asyncio.run(run_http())
-        self.assertEqual(len(sent_calls), 1)
-        self.assertEqual(sent_calls[0][0], "o_tester_vip")
+        self.assertCountEqual([reader for reader, _ in sent_calls], ["o_tester_vip", "o_public_user"])
 
     def test_gray_enroll_keyword_persists_allowlist_and_unlocks_live_replies(self):
         sent_calls: list[tuple[str, str]] = []

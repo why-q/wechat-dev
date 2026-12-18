@@ -76,9 +76,9 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 
 - 留空：沿用现有自动回复与灰度规则。
 - `full`：自动回复只留影子草稿，不发送。无效值也按 `full` 处理。
-- `templates`：仅明确命中、不需追问的固定答案可以自动发送。RAG 仍生成草稿；追问和兜底等回复也只留草稿。
+- `templates`：灰度名单内的读者可收到全部自动回复，包括 RAG 答复和追问。名单外只自动发送明确命中、无需追问的固定答案，RAG 答复、追问和兜底只留草稿。
 
-`templates` 仍需开启 `SUPPORT_AUTO_REPLY_ENABLED`，并遵守现有白名单和发送额度。修改后需重启中继服务。馆员手动回复不受级别限制。
+`templates` 仍需开启 `SUPPORT_AUTO_REPLY_ENABLED`，并遵守发送额度。修改后需重启中继服务。馆员手动回复不受级别限制。
 
 ## 核心路由一览
 
