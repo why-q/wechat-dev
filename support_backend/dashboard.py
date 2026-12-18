@@ -2181,6 +2181,8 @@ def _csp_headers(
     img_src: str = "img-src 'self' data:",
     media_src: str = "",
 ) -> dict[str, str]:
+    if _SOFT_NAV_SCRIPT_SHA256 in script_hashes:
+        script_hashes += (CHAT_SCRIPT_SHA256,)
     script_src = " ".join(f"'sha256-{h}'" for h in script_hashes) if script_hashes else "'none'"
     media_part = f"; {media_src}" if media_src else ""
     return {
@@ -2200,7 +2202,7 @@ _USERS_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SH
 _FLOW_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, ANNOUNCEMENT_MODAL_SCRIPT_SHA256, FLOW_SCRIPT_SHA256)
 _LIBRARIAN_SECURITY_HEADERS = _csp_headers(
     _THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256,
-    ANNOUNCEMENT_MODAL_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256, CHAT_SCRIPT_SHA256,
+    ANNOUNCEMENT_MODAL_SCRIPT_SHA256, _LIBRARIAN_SCRIPT_SHA256,
 )
 _EVAL_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _EVAL_SCRIPT_SHA256)
 _RAG_SECURITY_HEADERS = _csp_headers(_THEME_SCRIPT_SHA256, _SOFT_NAV_SCRIPT_SHA256, NOTICE_TOAST_SCRIPT_SHA256, NOTIFICATION_SCRIPT_SHA256, _RAG_SCRIPT_SHA256)
@@ -3382,7 +3384,8 @@ def _page_frame(
         links.append(f'<a href="{href}"{current}>{icon}<span>{label}</span>{badge_html}</a>')
     navigation = "".join(links)
     home_href = _default_home_for_principal(principal)
-    style_tag = _inline_css_tag(extra_css=extra_css)
+    can_chat = principal.has_permission(PERM_VIEW_WORKBENCH)
+    style_tag = _inline_css_tag(extra_css=extra_css + CHAT_CSS if can_chat else extra_css)
     font_preload = _font_preload_tag()
     font_preload_line = f"\n  {font_preload}" if font_preload else ""
     script_parts = [
@@ -3390,6 +3393,8 @@ def _page_frame(
         f"<script>{_SOFT_NAV_SCRIPT}</script>",
         f"<script>{NOTICE_TOAST_SCRIPT}</script>",
     ]
+    if can_chat:
+        script_parts.append(f"<script>{CHAT_SCRIPT}</script>")
     show_notifications = can_notify or active == "staff_feedback"
     if show_notifications:
         script_parts.append(f"<script>{NOTIFICATION_SCRIPT}</script>")
@@ -3509,6 +3514,7 @@ def _page_frame(
       <footer class="footer"><span>{escape_html(footer)}</span><span>{escape_html(footer_brand)}</span></footer>
     </div>
   </div>
+  {CHAT_DIALOG if can_chat else ""}
   {notif_toasts_html}
   {script_tag}
 </body>
@@ -4173,7 +4179,6 @@ def _librarian_dashboard(
             title="待办咨询",
             subtitle=_librarian_reply_mode(pipeline),
             snapshot=snapshot,
-            extra_meta_html=CHAT_DIALOG,
         )
         + workbench
     )
@@ -4195,8 +4200,6 @@ def _librarian_dashboard(
         main=main,
         footer="馆员工作视图",
         script=_LIBRARIAN_TABS_SCRIPT,
-        extra_scripts=(CHAT_SCRIPT,),
-        extra_css=CHAT_CSS,
         theme=theme,
         current_path=current_path,
         open_case_counts=_open_case_counts_from_analytics(analytics.get("open_counts"), store),

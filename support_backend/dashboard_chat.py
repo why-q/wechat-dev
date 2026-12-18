@@ -83,11 +83,6 @@ CHAT_SCRIPT = """(function () {
     const examples = log.firstElementChild;
     const history = [];
 
-    // Soft navigation replaces the page metadata, including the freshly rendered dialog.
-    window.addEventListener('dashboard:content-swapped', () => {
-        const next = document.getElementById('staff-chat');
-        if (next && next !== dialog) next.replaceWith(dialog);
-    });
     function update() {
         send.disabled = input.readOnly || !input.value.trim();
         reset.disabled = input.readOnly || (!history.length && !input.value);
