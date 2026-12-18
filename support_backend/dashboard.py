@@ -206,6 +206,7 @@ from .db import (
     INBOX_FILTER_ALL,
     IgnoreConfirmationRequired,
     LastActiveAdminError,
+    StaleIgnoreConfirmation,
     SupportStore,
     normalize_inbox_filter,
 )
@@ -3977,6 +3978,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "restored": ("工单已恢复为待跟进状态。", "info"),
     "transferred": ("工单已转派，原处理状态保持不变。", "info"),
     "inbox-ignored": ("私信已标记忽略（无需回复）。", "info"),
+    "ignore-stale": ("未忽略。工单或留言已更新，请查看最新消息后重新确认。", "error"),
     "inbox-restored": ("已撤销该条私信的忽略标记。", "info"),
     "inbox-to-feedback": ("已转入「意见反馈看板」。", "info"),
     "inbox-to-feedback-sent": ("已转入「意见反馈看板」并向读者补发反馈回执。", "info"),
@@ -7418,11 +7420,13 @@ def create_dashboard_router(
                 epoch, store.ignore_staff_case, case_id,
                 reason=reason,
                 ignored_by=principal.username,
-                confirmed_false_alarm=form.get("confirm") == "yes",
+                ignore_version=form.get("ignore_version", "") if form.get("confirm") == "yes" else None,
                 expected_department=None if principal.is_admin else (principal.department or ""),
             )
         except IgnoreConfirmationRequired:
             return _redirect_librarian("invalid", **redir_kw)
+        except StaleIgnoreConfirmation:
+            return _redirect_librarian("ignore-stale", **redir_kw)
         if ignored is None or ignored.status != "ignored":
             return _redirect_librarian("not-found", **redir_kw)
         log_info(
@@ -7510,11 +7514,13 @@ def create_dashboard_router(
             result = store.apply_to_history(
                 epoch, store.ignore_inbox_event, event_seq,
                 ignored_by=principal.username,
-                confirmed_false_alarm=form.get("confirm") == "yes",
+                ignore_version=form.get("ignore_version", "") if form.get("confirm") == "yes" else None,
                 expected_department=None if principal.is_admin else (principal.department or ""),
             )
         except IgnoreConfirmationRequired:
             return _redirect_librarian("invalid", **redir_kw)
+        except StaleIgnoreConfirmation:
+            return _redirect_librarian("ignore-stale", **redir_kw)
         if result is None:
             return _redirect_librarian("not-found", **redir_kw)
         log_info(

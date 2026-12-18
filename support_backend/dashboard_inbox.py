@@ -960,10 +960,12 @@ def _history_reply_trigger(seq: int, quota: Mapping[str, object] | None) -> str:
     )
 
 
-_EMERGENCY_IGNORE_CONFIRMATION = (
-    '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
-    "确认非紧急求助，无需回复</label>"
-)
+def _emergency_ignore_confirmation(version: str) -> str:
+    return (
+        f'<input type="hidden" name="ignore_version" value="{escape_html(version)}">'
+        '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
+        "确认非紧急求助，无需回复</label>"
+    )
 
 
 def _render_inbox_ignore_control(
@@ -994,10 +996,10 @@ def _render_inbox_ignore_control(
     ignored = bool(row.get("ignored"))
     action = "restore" if ignored else "ignore"
     label = "撤销忽略" if ignored else "忽略"
-    emergency = not ignored and row.get("ignore_requires_confirmation")
+    version = "" if ignored else str(row.get("ignore_version") or "")
     if ignored:
         note = "撤销后，这条私信会恢复为原来的处理状态。"
-    elif emergency:
+    elif version:
         note = "忽略这条私信会同时将关联的紧急工单移出待办。此操作不会发送微信消息。"
     else:
         note = "将这条私信标为无需回复。此操作不会发送微信消息。"
@@ -1005,7 +1007,7 @@ def _render_inbox_ignore_control(
         seq, action, label,
         f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/{action}">'
         f'{state_inputs}<p class="panel-note">{note}</p>'
-        f'{_EMERGENCY_IGNORE_CONFIRMATION if emergency else ""}'
+        f'{_emergency_ignore_confirmation(version) if version else ""}'
         f'<button class="button button--xs" type="submit">确认{label}</button></form>',
     )
 

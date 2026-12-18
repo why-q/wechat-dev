@@ -318,8 +318,11 @@ _INBOX_ACTIVE_CASE_SQL = _INBOX_LINKED_CASE_SQL.format(statuses="'open', 'replie
 _INBOX_IGNORED_CASE_SQL = _INBOX_LINKED_CASE_SQL.format(statuses="'ignored'")
 
 
-def _ignore_requires_confirmation(case_kind: str | None) -> bool:
-    return (case_kind or "").strip().lower() == "emergency"
+# Bind the confirmation to the case and its last message, not a coarse timestamp.
+_IGNORE_VERSION_SQL = """CASE WHEN lower(trim(linked.case_kind)) = 'emergency' THEN
+    linked.case_id || ':' || COALESCE((SELECT MAX(m.item_id) FROM staff_case_messages m
+                                      WHERE m.case_id = linked.case_id), 0)
+END AS ignore_version"""
 
 
 # A direct inbox reply may share a reader with a ticket without belonging to it.
@@ -540,6 +543,10 @@ def _validate_learned_rule_privacy(*texts: str, policy_catalog: Any = None) -> N
 
 class IgnoreConfirmationRequired(ValueError):
     """An emergency case cannot be ignored without explicit false-alarm confirmation."""
+
+
+class StaleIgnoreConfirmation(ValueError):
+    """The case or its conversation changed after the confirmation form was rendered."""
 
 
 class LastActiveAdminError(ValueError):
@@ -4004,13 +4011,20 @@ class SupportStore:
                 (float(ignored_at_epoch), ignored_by.strip(), *sorted_seqs),
             )
 
+    @staticmethod
+    def _check_ignore_version(current: str | None, submitted: str | None) -> None:
+        if current is not None and submitted is None:
+            raise IgnoreConfirmationRequired
+        if current != submitted:
+            raise StaleIgnoreConfirmation
+
     def ignore_staff_case(
         self,
         case_id: int,
         *,
         reason: str = "",
         ignored_by: str = "",
-        confirmed_false_alarm: bool = False,
+        ignore_version: str | None = None,
         expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
@@ -4018,15 +4032,14 @@ class SupportStore:
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             target = self._conn.execute(
-                """SELECT case_kind FROM staff_cases
+                f"""SELECT {_IGNORE_VERSION_SQL} FROM staff_cases AS linked
                    WHERE case_id = ? AND status IN ('open', 'replied')
                      AND (? IS NULL OR department = NULLIF(?, ''))""",
                 (int(case_id), expected_department, expected_department),
             ).fetchone()
             if target is None:
                 return None
-            if not confirmed_false_alarm and _ignore_requires_confirmation(target["case_kind"]):
-                raise IgnoreConfirmationRequired
+            self._check_ignore_version(target["ignore_version"], ignore_version)
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             clean_reason = reason.strip()[:500]
@@ -4103,7 +4116,7 @@ class SupportStore:
             params.append(now - self.retention_seconds)
         return self._conn.execute(
             f"""
-            SELECT ie.ignored_at_epoch, linked.case_id, linked.case_kind
+            SELECT ie.ignored_at_epoch, linked.case_id, {_IGNORE_VERSION_SQL}
             FROM inbound_events AS ie
             LEFT JOIN staff_cases AS linked ON linked.case_id = {linked_case_sql}
             WHERE {' AND '.join(clauses)}
@@ -4116,7 +4129,7 @@ class SupportStore:
         event_seq: int,
         *,
         ignored_by: str = "",
-        confirmed_false_alarm: bool = False,
+        ignore_version: str | None = None,
         expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
@@ -4133,8 +4146,7 @@ class SupportStore:
             row = self._inbox_ignore_target_locked(event_seq, now_val)
             if row is None:
                 return None
-            if not confirmed_false_alarm and _ignore_requires_confirmation(row["case_kind"]):
-                raise IgnoreConfirmationRequired
+            self._check_ignore_version(row["ignore_version"], ignore_version)
             already_ignored = row["ignored_at_epoch"] is not None
             linked_cid = row["case_id"]
             ignored_case_id: int | None = None
@@ -4902,7 +4914,7 @@ class SupportStore:
                        ie.ignored_at_epoch, ie.ignored_by,
                        ie.batch_id, ie.staff_case_id, ie.feedback_id,
                        ie.account_id, ie.reader_id, sc.status AS case_status, sc.department AS case_department,
-                       linked.case_kind AS active_case_kind
+                       {_IGNORE_VERSION_SQL}
                 FROM inbound_events AS ie
                 LEFT JOIN staff_cases AS sc ON sc.case_id = ie.staff_case_id
                   AND sc.account_id = ie.account_id AND sc.reader_id = ie.reader_id
@@ -5083,7 +5095,7 @@ class SupportStore:
                         "auto_replied": any(rep["status"] == "sent" for rep in auto_list),
                         "ignored": row["ignored_at_epoch"] is not None,
                         "ignored_by": str(row["ignored_by"] or ""),
-                        "ignore_requires_confirmation": _ignore_requires_confirmation(row["active_case_kind"]),
+                        "ignore_version": row["ignore_version"],
                         "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
                         "case_summary": {
                             "case_id": row["staff_case_id"],
@@ -9451,10 +9463,10 @@ class SupportStore:
                 emergency_page = min(emergency_page, max(1, (emergency_total + page_size - 1) // page_size))
                 cases_page = min(cases_page, max(1, (cases_total + page_size - 1) // page_size))
                 open_emerg_rows = self._conn.execute(
-                    """
+                    f"""
                     SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
-                           department, campus, needs_campus, transfer_version
-                    FROM staff_cases
+                           department, campus, needs_campus, transfer_version, {_IGNORE_VERSION_SQL}
+                    FROM staff_cases AS linked
                     WHERE status = 'open' AND case_kind = 'emergency' AND (? IS NULL OR department = ?)
                     ORDER BY created_at_epoch ASC, case_id ASC
                     LIMIT ? OFFSET ?
@@ -9464,7 +9476,7 @@ class SupportStore:
                 open_todo_rows = self._conn.execute(
                     """
                     SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
-                           department, campus, needs_campus, transfer_version
+                           department, campus, needs_campus, transfer_version, NULL AS ignore_version
                     FROM staff_cases
                     WHERE status = 'open' AND case_kind <> 'emergency' AND (? IS NULL OR department = ?)
                     ORDER BY created_at_epoch ASC, case_id ASC
@@ -9479,10 +9491,10 @@ class SupportStore:
                 cases_page = min(cases_page, max(1, (cases_total + page_size - 1) // page_size))
                 open_emerg_rows = []
                 open_todo_rows = self._conn.execute(
-                    """
+                    f"""
                     SELECT case_id, account_id, reader_id, case_kind, summary, latest_message, created_at_epoch,
-                           department, campus, needs_campus, transfer_version
-                    FROM staff_cases
+                           department, campus, needs_campus, transfer_version, {_IGNORE_VERSION_SQL}
+                    FROM staff_cases AS linked
                     WHERE status = 'open' AND (? IS NULL OR department = ?)
                     ORDER BY created_at_epoch ASC, case_id ASC
                     LIMIT ? OFFSET ?
@@ -9625,6 +9637,7 @@ class SupportStore:
                     "created_at_utc8": created_dt.strftime("%Y-%m-%d %H:%M"),
                     "created_hm": created_dt.strftime("%H:%M"),
                     "wait_minutes": wait_minutes,
+                    "ignore_version": row["ignore_version"],
                     "history_seq": history_by_case.get(cid),
                     "messages": messages_by_case.get(cid, []),
                     "reply_quota": _quota_for(str(row["account_id"]), str(row["reader_id"])),
