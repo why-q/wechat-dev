@@ -30,6 +30,7 @@ htmlcov/
 .nox/
 
 # Local tools and generated artifacts
+/.history/
 .cache/
 .tmp/
 .gemini/

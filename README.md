@@ -128,4 +128,5 @@ rag-poc/.venv/bin/python -m support_backend eval --layer deterministic --split a
 - [全链路分层评测与样本回流](docs/evaluation.md)：三层评测引擎、仓库 68 题只读基线及数量可变的运行期题库、`/dashboard/eval` 与只读脱敏导出
 - [服务监控与结构化运行日志](docs/observability.md)：8 项内置依赖监控与四级脱敏日志检索/导出
 - [待办与暂缓事项清单](docs/backlog.md)：语料补齐、值班出站告警、阈值校准等后续计划
-- [项目背景与演进记录](BACKGROUND.md)、[动作流水日志](PROGRESS.jsonl)、[离线 PoC 参考](rag-poc/README.md)
+- [项目背景与演进记录](BACKGROUND.md)、[离线 PoC 参考](rag-poc/README.md)
+- 本地进度和历史材料位于主工作区的 `.history/`，不随仓库克隆。当前进度记在 `.history/PROGRESS.jsonl`，旧动作流水归档为 `.history/PROGRESS.legacy.jsonl`。
