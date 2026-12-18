@@ -1250,6 +1250,7 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                 patch.object(relay_receiver, "_SUPPORT_DB_PATH_RAW", str(self.db_path)),
                 patch.object(relay_receiver, "_SUPPORT_MERGE_ENABLED", False),
                 patch.object(relay_receiver, "_SUPPORT_AUTO_REPLY_ENABLED", True),
+                patch.object(relay_receiver, "_SUPPORT_AUTO_REPLY_SHADOW_LEVEL", "templates"),
                 patch.object(relay_receiver, "_SUPPORT_AUTO_REPLY_ALLOWLIST", parsed),
                 patch.object(relay_receiver._DIRECT_CLIENT, "send_text", side_effect=fake_send),
             ):
@@ -1272,6 +1273,7 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                     self.assertNotIn("o_tester_vip", ov_text)
                     overview = json.loads(ov_text)
                     self.assertTrue(overview["auto_reply_enabled"])
+                    self.assertEqual(overview["auto_reply_shadow_level"], "templates")
                     self.assertEqual(overview["auto_reply_allowlist_count"], 2)
                     self.assertEqual(overview["outbound_replies"], {"sent": 1, "shadow": 1})
 

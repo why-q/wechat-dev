@@ -127,6 +127,7 @@ _SUPPORT_IMMEDIATE_MAX_PREEMPTS = _env_int(
     "SUPPORT_IMMEDIATE_MAX_PREEMPTS", DEFAULT_MAX_PREEMPTS
 )
 _SUPPORT_AUTO_REPLY_ENABLED = _env_bool("SUPPORT_AUTO_REPLY_ENABLED", default=False)
+_SUPPORT_AUTO_REPLY_SHADOW_LEVEL = os.environ.get("SUPPORT_AUTO_REPLY_SHADOW_LEVEL", "")
 _SUPPORT_AUTO_REPLY_ALLOWLIST = _parse_allowlist(
     os.environ.get("SUPPORT_AUTO_REPLY_ALLOWLIST", "")
 )
@@ -1586,6 +1587,8 @@ def _build_support_pipeline_kwargs(
         "log_max_rows": _SUPPORT_LOG_MAX_ROWS,
     }
     accepted, has_var_kw = _accepted_init_params(target_cls)
+    if has_var_kw or "auto_reply_shadow_level" in accepted:
+        kwargs["auto_reply_shadow_level"] = _SUPPORT_AUTO_REPLY_SHADOW_LEVEL
     if has_var_kw or "fetch_media_fn" in accepted:
         kwargs["fetch_media_fn"] = _DIRECT_CLIENT.download_media
     if has_var_kw or "send_image_fn" in accepted:
@@ -2451,6 +2454,7 @@ async def support_overview(request: Request) -> JSONResponse:
     return JSONResponse(
         {
             "auto_reply_enabled": pipeline.auto_reply_enabled,
+            "auto_reply_shadow_level": pipeline.auto_reply_shadow_level,
             "auto_reply_allowlist_count": len(active_readers),
             "gray_enroll_enabled": bool(pipeline.gray_enroll_keyword),
             "preset_count": len(responder.preset_catalog.presets) if responder is not None else 0,

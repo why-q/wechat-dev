@@ -23,16 +23,120 @@ def message(msg_id, text=QUESTION, *, reader=READER):
     return {"to_user": ACCOUNT, "from_user": reader, "msg_type": "text", "msg_id": msg_id, "content": text}
 
 
-def pending_answer(store, event, content=ANSWER):
+def pending_answer(store, event, content=ANSWER, *, trigger_kind="preset_exact"):
     batch = store.flush_batch(event.batch.batch_id).batch
     return store.record_triage_run(
         batch_id=batch.batch_id, account_id=batch.account_id, reader_id=batch.reader_id,
-        generation=batch.generation, clarified_already=False, stage_path="preset_exact",
-        reply_preview=content, outbound=("preset_exact", batch.batch_id, event.seq),
+        generation=batch.generation, clarified_already=False, stage_path=trigger_kind,
+        reply_preview=content, outbound=(trigger_kind, batch.batch_id, event.seq),
     )
 
 
 class OutboxGateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_templates_level_sends_only_fixed_answers(self):
+        for stage, trigger in (
+            ("exact_alias", "preset_exact"),
+            ("learned_exact", "preset_learned"),
+            ("decision_preset", "preset_decision"),
+        ):
+            with self.subTest(trigger=trigger):
+                plan = TriagePlan(stage, False, QUESTION, reply_text=ANSWER, trigger_kind=trigger)
+                await self.check_committed_delivery(plan, "sent")
+
+        for plan in (
+            TriagePlan("tier2_short", False, QUESTION, reply_text=ANSWER, trigger_kind="tier2_short"),
+            TriagePlan("tier2_long", False, QUESTION, reply_text=ANSWER * 40, trigger_kind="tier2_long"),
+            TriagePlan("tier2_fallback", False, QUESTION, reply_text="已转馆员处理。",
+                       trigger_kind="fallback_unsupported", create_staff_todo=True),
+        ):
+            with self.subTest(trigger=plan.trigger_kind):
+                await self.check_committed_delivery(plan, "shadow")
+
+    async def test_shadowed_clarification_does_not_wait_for_reader(self):
+        prompt = "您想问哪个校区的图书馆？"
+        plan = TriagePlan(
+            "decision_clarify", False, QUESTION, reply_text=prompt, trigger_kind="clarify",
+            set_clarification_prompt=prompt,
+        )
+        for level, status in (("", "sent"), ("templates", "shadow"), ("full", "shadow")):
+            with self.subTest(level=level):
+                await self.check_committed_delivery(plan, status, level=level)
+
+    async def test_fixed_answer_respects_allowlist_and_auto_reply_switch(self):
+        plan = TriagePlan("exact_alias", False, QUESTION, reply_text=ANSWER, trigger_kind="preset_exact")
+        for options in (
+            {"allowlist": ("other-reader",)},
+            {"level": "full"},
+            {"level": "typo"},
+            {"enabled": False},
+        ):
+            with self.subTest(**options):
+                await self.check_committed_delivery(plan, "shadow", **options)
+
+    async def check_committed_delivery(self, plan, status, *, level="templates", enabled=True, allowlist=(READER,)):
+        send = Mock(return_value={"ok": True})
+        with TemporaryDirectory() as folder, closing(
+            SupportStore(Path(folder) / "support.sqlite", merge_enabled=False)
+        ) as store:
+            responder = SupportResponder(store=store, preset_catalog=PresetCatalog([]), rag_preset_scan_enabled=False)
+            pipeline = SupportPipeline(
+                store, auto_reply_enabled=enabled, auto_reply_shadow_level=level,
+                auto_reply_allowlist=allowlist, send_text_fn=send,
+            )
+            event = pipeline.ingest_sync(message("question"))
+            outcome, _ = store.commit_batch_generation(
+                event.batch.batch_id, event.batch.generation, route_stage="ready_for_triage",
+            )
+            await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=pipeline.deliver_reply)
+
+            row, = store.list_outbound_replies()
+            self.assertEqual((row["trigger_kind"], row["status"]), (plan.trigger_kind, status))
+            self.assertTrue(row["content"].startswith(plan.reply_text))
+            if status == "sent":
+                send.assert_called_once_with(READER, plan.reply_text)
+            else:
+                send.assert_not_called()
+                self.assertEqual(row["delivery_mode"], "shadow")
+            if plan.set_clarification_prompt:
+                pending = store.get_active_clarification(ACCOUNT, READER)
+                if status == "sent":
+                    self.assertIsNotNone(pending)
+                else:
+                    self.assertIsNone(pending)
+            if plan.create_staff_todo:
+                self.assertIsNotNone(store.get_inbox_event_target(event.seq)["staff_case_id"])
+
+    async def test_restart_sends_pending_fixed_answer_and_shadows_pending_rag(self):
+        send = Mock(return_value={"ok": True})
+        rag_answer = "节假日的开放时间以公告为准。"
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "support.sqlite"
+            with closing(SupportStore(path, merge_enabled=True)) as store:
+                pipeline = SupportPipeline(store, auto_reply_enabled=True, send_text_fn=send)
+                pending_answer(store, pipeline.ingest_sync(message("template")))
+                rag_event = pipeline.ingest_sync(message("rag", "节假日几点开门？", reader="other-reader"))
+                pending_answer(store, rag_event, rag_answer, trigger_kind="tier2_short")
+                self.assertCountEqual(
+                    [(row["trigger_kind"], row["status"]) for row in store.list_outbound_replies()],
+                    [("preset_exact", "pending"), ("tier2_short", "pending")],
+                )
+
+            with closing(SupportStore(path, merge_enabled=False)) as store:
+                pipeline = SupportPipeline(
+                    store, auto_reply_enabled=True, auto_reply_shadow_level="templates",
+                    auto_reply_allowlist=(READER, "other-reader"), send_text_fn=send,
+                )
+                try:
+                    await pipeline.start(wait_for_recovery=False)
+                    await pipeline.wait_for_idle()
+                finally:
+                    await pipeline.stop()
+                self.assertCountEqual(
+                    [(row["content"], row["status"], row["delivery_mode"]) for row in store.list_outbound_replies()],
+                    [(ANSWER, "sent", "direct_https"), (rag_answer, "shadow", "shadow")],
+                )
+                send.assert_called_once_with(READER, ANSWER)
+
     async def test_restart_cancels_pending_answer_after_staff_reply_to_inbox_message(self):
         plan = TriagePlan(
             stage_path="preset_exact", clarified_already=False, combined_question=QUESTION,

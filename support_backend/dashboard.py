@@ -3009,11 +3009,24 @@ def _count(value: object) -> str:
         return "0"
 
 
+def _shadow_level_note(pipeline: object) -> str:
+    level = getattr(pipeline, "auto_reply_shadow_level", "")
+    if level == "full":
+        return "全影子：自动回复只保存草稿，不发给读者。馆员仍可手动回复。"
+    if level == "templates":
+        if getattr(pipeline, "auto_reply_allowlist", ()) or getattr(pipeline, "gray_enroll_keyword", ""):
+            return "仅向名单内的读者自动发送无需追问的固定答案。其他回复只保存草稿。"
+        return "仅自动发送无需追问的固定答案。其他回复只保存草稿。"
+    return ""
+
+
 def _reply_mode(pipeline: object) -> str:
     if not bool(getattr(pipeline, "auto_reply_enabled", False)):
         return "自动回复已关闭；自动回复只记录为影子状态，不调用发送接口（馆员工作台手工回复不受此限制）。"
     if getattr(pipeline, "send_text_fn", None) is None:
         return "自动回复开关已开启，但发送客户端不可用；回复只记录为影子状态。"
+    if note := _shadow_level_note(pipeline):
+        return note
     if getattr(pipeline, "auto_reply_allowlist", ()) or getattr(pipeline, "gray_enroll_keyword", ""):
         return "灰度发送已开启：允许名单中的读者会收到自动回复，其余为影子记录；馆员在工作台可主动直连回复。"
     return "自动回复已开启且没有白名单门控；符合处理流程的读者可能收到真实回复。"
@@ -3024,6 +3037,8 @@ def _librarian_reply_mode(pipeline: object) -> str:
         return "自动回复暂未开启，系统仅生成参考草稿，不会自动发给读者；您仍可在此直接回复读者。"
     if getattr(pipeline, "send_text_fn", None) is None:
         return "自动回复已开启，但微信发送通道暂不可用，系统暂仅保存参考草稿，请手动回复或前往公众号后台处理。"
+    if note := _shadow_level_note(pipeline):
+        return note
     if getattr(pipeline, "auto_reply_allowlist", ()) or getattr(pipeline, "gray_enroll_keyword", ""):
         return "当前为试用阶段：仅测试名单内的读者会收到自动回复，其余消息仅生成参考草稿；您可在此直接回复所有读者。"
     return "自动回复已全面开启，常见咨询将由智能客服自动回复，需人工处理的会转入下方待办。"

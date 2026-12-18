@@ -173,6 +173,7 @@ class SupportPipeline:
         fetch_media_fn: FetchMediaFn | None = None,
         send_image_fn: SendImageFn | None = None,
         auto_reply_enabled: bool = False,
+        auto_reply_shadow_level: str = "",
         auto_reply_allowlist: Iterable[str] | None = None,
         gray_enroll_keyword: str = DEFAULT_GRAY_ENROLL_KEYWORD,
         triage_fn: BatchFlushedHook | None = None,
@@ -206,6 +207,10 @@ class SupportPipeline:
         self.fetch_media_fn = fetch_media_fn
         self.send_image_fn = send_image_fn
         self.auto_reply_enabled = auto_reply_enabled
+        self.auto_reply_shadow_level = auto_reply_shadow_level.strip().lower()
+        if self.auto_reply_shadow_level not in {"", "full", "templates"}:
+            _LOGGER.warning("Invalid SUPPORT_AUTO_REPLY_SHADOW_LEVEL; using full shadow")
+            self.auto_reply_shadow_level = "full"
         self.auto_reply_allowlist: frozenset[str] = (
             frozenset(item.strip() for item in auto_reply_allowlist if isinstance(item, str) and item.strip())
             if auto_reply_allowlist is not None
@@ -2151,6 +2156,11 @@ class SupportPipeline:
         return trigger_kind != "gray_enroll" and bool(self.auto_reply_allowlist or self.gray_enroll_keyword)
 
     async def auto_reply_shadow_reason(self, account_id: str, reader_id: str, trigger_kind: str) -> str | None:
+        if self.auto_reply_shadow_level == "full" or (
+            self.auto_reply_shadow_level == "templates"
+            and trigger_kind not in {"preset_exact", "preset_learned", "preset_decision"}
+        ):
+            return "shadow_level"
         if not self.auto_reply_enabled or self.send_text_fn is None:
             return "disabled"
         if self._auto_reply_uses_allowlist(trigger_kind):
