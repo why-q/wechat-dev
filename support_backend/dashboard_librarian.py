@@ -567,10 +567,10 @@ def _render_close_form(safe_id: str, state_inputs: str) -> str:
     )
 
 
-def _render_ignore_form(safe_id: str, state_inputs: str, *, version: str | None) -> str:
+def _render_ignore_form(safe_id: str, state_inputs: str, *, emergency_case: Mapping[str, Any] | None) -> str:
     confirmation = (
-        _emergency_ignore_confirmation(version)
-        if version is not None
+        _emergency_ignore_confirmation(emergency_case)
+        if emergency_case is not None
         else '<p class="panel-note">无需回复，移出待办且不计入结案统计。</p>'
     )
     return (
@@ -764,8 +764,7 @@ def _render_case_controls(
         if can_close:
             actions.append(_inbox_operation(key, "close", "无回复直接结案", _render_close_form(safe_id, state_inputs)))
             ignore_label = "忽略误报" if is_emergency else "忽略（无需回复）"
-            version = str(case.get("ignore_version") or "") if is_emergency else None
-            ignore_form = _render_ignore_form(safe_id, state_inputs, version=version)
+            ignore_form = _render_ignore_form(safe_id, state_inputs, emergency_case=case if is_emergency else None)
             actions.append(_inbox_operation(key, "ignore", ignore_label, ignore_form))
     elif closed_status == "ignored":
         if can_close:

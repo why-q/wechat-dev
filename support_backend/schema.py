@@ -372,7 +372,8 @@ CREATE TABLE IF NOT EXISTS staff_cases (
     campus TEXT,
     needs_campus INTEGER NOT NULL DEFAULT 0,
     campus_asked_at_epoch REAL,
-    transfer_version INTEGER NOT NULL DEFAULT 0
+    transfer_version INTEGER NOT NULL DEFAULT 0,
+    ignore_revision INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS staff_case_transfers (

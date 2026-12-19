@@ -929,6 +929,89 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
             {seq: True, image.seq: True},
         )
 
+    def _get_emergency_ignore_forms(self, case_id: int, seq: int) -> dict[str, tuple[str, str]]:
+        forms = {}
+        for view, target in (("cases", case_id), ("inbox", seq)):
+            path = f"/dashboard/librarian/{view}/{target}/ignore"
+            forms[view] = (path, self._ignore_version(self._get_action_form(path, view=view)))
+        return forms
+
+    def _assert_ignore_forms_stale(self, forms: dict[str, tuple[str, str]]) -> None:
+        for view, (path, version) in forms.items():
+            self._submit_ignore(path, view, "ignore-stale", confirm="yes", ignore_version=version)
+
+    def test_old_ignore_forms_stay_stale_after_either_undo(self) -> None:
+        for undo_view, prefix in (("cases", ""), ("inbox", "inbox-")):
+            for fresh_view, result in (("cases", "ignored"), ("inbox", "inbox-ignored")):
+                with self.subTest(undo=undo_view, fresh=fresh_view):
+                    case_id, seq = self._ingest_emergency(f"r_undo_{undo_view}_{fresh_view}")
+                    old_forms = self._get_emergency_ignore_forms(case_id, seq)
+                    path, version = old_forms[undo_view]
+                    self._submit_ignore(path, undo_view, f"{prefix}ignored", confirm="yes", ignore_version=version)
+                    restored = self.client.request(
+                        "POST", path.removesuffix("/ignore") + "/restore",
+                        body=urlencode({"view": undo_view}).encode(), headers=self.lib_headers,
+                    )
+                    self.assertEqual(restored.status_code, 303)
+                    self.assertEqual(
+                        restored.headers["location"], f"/dashboard/librarian?view={undo_view}&result={prefix}restored",
+                    )
+
+                    self._assert_ignore_forms_stale(old_forms)
+                    self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "open")
+                    path, version = self._get_emergency_ignore_forms(case_id, seq)[fresh_view]
+                    self._submit_ignore(path, fresh_view, result, confirm="yes", ignore_version=version)
+                    self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
+
+    def test_old_ignore_forms_stay_stale_after_same_backup_restore(self) -> None:
+        case_id, seq = self._ingest_emergency("r_backup")
+        backup = self.root / "backup.db"
+        self.store.export_sqlite_backup(backup)
+        forms = self._get_emergency_ignore_forms(case_id, seq)
+        for view, result in (("cases", "ignored"), ("inbox", "inbox-ignored")):
+            with self.subTest(view=view):
+                self.store.restore_from_sqlite(backup)
+                self._assert_ignore_forms_stale(forms)
+                self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "open")
+                forms = self._get_emergency_ignore_forms(case_id, seq)
+                path, version = forms[view]
+                self._submit_ignore(path, view, result, confirm="yes", ignore_version=version)
+                self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
+
+    def test_ignore_dialogs_show_latest_reader_message(self) -> None:
+        reader_id = "r_preview"
+        case_id, seq = self._ingest_emergency(reader_id)
+        latest = "门牌是 305，入口朝东。"
+        reply = "请在原地等候工作人员。"
+        # A reader follow-up arrives before the earlier librarian reply finishes sending.
+        reply_id = self.store.record_outbound_reply(
+            account_id="gh_lib", reader_id=reader_id, trigger_kind="staff_case_reply",
+            trigger_ref_id=case_id, content=reply, delivery_mode="direct_https", status="sending",
+            outbox_case_id=case_id, outbox_reader_event_seq=seq,
+        )
+        self.now += 1
+        followup = self.store.ingest_event(
+            {
+                "transport": "cloud", "to_user": "gh_lib", "from_user": reader_id,
+                "msg_type": "text", "msg_id": "preview-followup", "content": latest,
+            },
+            classify_message("text", latest),
+        )
+        self.store.append_followup_to_staff_case(case_id, merged_text=latest, source_event_seq=followup.seq)
+        self.now += 1
+        self.assertTrue(self.store.finish_outbound_reply(reply_id, status="sent"))
+
+        for view, key in (("cases", f"case-{case_id}"), ("inbox", str(seq))):
+            with self.subTest(view=view):
+                page = self.client.request("GET", f"/dashboard/librarian?view={view}", headers=self.lib_headers)
+                self.assertEqual(page.status_code, 200)
+                dialog = re.search(rf'<dialog\b[^>]*id="inbox-operation-{key}-ignore"[^>]*>(.*?)</dialog>',
+                                   page.text, re.DOTALL)
+                self.assertIsNotNone(dialog, view)
+                self.assertIn(latest, dialog.group(1))
+                self.assertNotIn("我被反锁在三楼了", dialog.group(1))
+                self.assertNotIn(reply, dialog.group(1))
+
     def test_inbox_ignore_restore_and_permission_enforcement(self) -> None:
         ing = self.store.ingest_event(
             {

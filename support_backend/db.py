@@ -320,7 +320,9 @@ _INBOX_IGNORED_CASE_SQL = _INBOX_LINKED_CASE_SQL.format(statuses="'ignored'")
 
 # Bind the confirmation to the case and its last message, not a coarse timestamp.
 _IGNORE_VERSION_SQL = """CASE WHEN lower(trim(linked.case_kind)) = 'emergency' THEN
-    linked.case_id || ':' || COALESCE((SELECT MAX(m.item_id) FROM staff_case_messages m
+    COALESCE((SELECT value FROM schema_meta WHERE key = 'maintenance_epoch'), '0') || ':' ||
+    linked.case_id || ':' || linked.ignore_revision || ':' ||
+    COALESCE((SELECT MAX(m.item_id) FROM staff_case_messages m
                                       WHERE m.case_id = linked.case_id), 0)
 END AS ignore_version"""
 
@@ -794,6 +796,7 @@ class SupportStore:
                     ("needs_campus", "INTEGER NOT NULL DEFAULT 0"),
                     ("campus_asked_at_epoch", "REAL"),
                     ("transfer_version", "INTEGER NOT NULL DEFAULT 0"),
+                    ("ignore_revision", "INTEGER NOT NULL DEFAULT 0"),
                 ):
                     if column not in staff_cases_cols:
                         self._conn.execute(f"ALTER TABLE staff_cases ADD COLUMN {column} {definition}")
@@ -4047,7 +4050,8 @@ class SupportStore:
             self._conn.execute(
                 """
                 UPDATE staff_cases
-                SET status = 'ignored', closed_at_utc = ?, updated_at_epoch = ?, updated_at_utc = ?,
+                SET status = 'ignored', ignore_revision = ignore_revision + 1,
+                    closed_at_utc = ?, updated_at_epoch = ?, updated_at_utc = ?,
                     resolution_note = ?, closed_by = ?
                 WHERE case_id = ?
                 """,
@@ -4076,7 +4080,7 @@ class SupportStore:
                 cursor = self._conn.execute(
                     """
                     UPDATE staff_cases
-                    SET status = 'open',
+                    SET status = 'open', ignore_revision = ignore_revision + 1,
                         closed_at_utc = NULL,
                         closed_by = '',
                         resolution_note = '',
@@ -4164,7 +4168,7 @@ class SupportStore:
                     cur = self._conn.execute(
                         """
                         UPDATE staff_cases
-                        SET status = 'ignored',
+                        SET status = 'ignored', ignore_revision = ignore_revision + 1,
                             closed_at_utc = ?,
                             updated_at_epoch = ?,
                             updated_at_utc = ?,
@@ -4218,7 +4222,7 @@ class SupportStore:
                     cur = self._conn.execute(
                         """
                         UPDATE staff_cases
-                        SET status = 'open',
+                        SET status = 'open', ignore_revision = ignore_revision + 1,
                             closed_at_utc = NULL,
                             closed_by = '',
                             resolution_note = '',
@@ -4872,6 +4876,26 @@ class SupportStore:
                 self._inbox_counts[resolved_filter] = count
             return count
 
+    def _ignore_previews_locked(self, case_ids: set[int]) -> dict[int, dict[str, Any]]:
+        if not case_ids:
+            return {}
+        # Earlier context images can be attached after the emergency text was recorded.
+        rows = self._conn.execute(
+            f"""SELECT c.case_id, m.content, m.created_at_epoch, a.attachment_id, a.fetch_status
+                FROM staff_cases c JOIN staff_case_messages m ON m.item_id = (
+                    SELECT item_id FROM staff_case_messages
+                    WHERE case_id = c.case_id AND sender_role = 'reader'
+                    ORDER BY created_at_epoch DESC, item_id DESC LIMIT 1
+                )
+                LEFT JOIN media_attachments a ON a.attachment_id = m.attachment_id
+                WHERE c.case_id IN ({','.join('?' for _ in case_ids)})""",
+            tuple(case_ids),
+        )
+        return {r["case_id"]: {
+            "time": _epoch_to_utc8(r["created_at_epoch"]).strftime("%m-%d %H:%M"),
+            "content": r["content"], "attachment_id": r["attachment_id"], "fetch_status": r["fetch_status"],
+        } for r in rows}
+
     def list_librarian_inbox(
         self,
         *,
@@ -4914,7 +4938,7 @@ class SupportStore:
                        ie.ignored_at_epoch, ie.ignored_by,
                        ie.batch_id, ie.staff_case_id, ie.feedback_id,
                        ie.account_id, ie.reader_id, sc.status AS case_status, sc.department AS case_department,
-                       {_IGNORE_VERSION_SQL}
+                       linked.case_id AS ignore_case_id, {_IGNORE_VERSION_SQL}
                 FROM inbound_events AS ie
                 LEFT JOIN staff_cases AS sc ON sc.case_id = ie.staff_case_id
                   AND sc.account_id = ie.account_id AND sc.reader_id = ie.reader_id
@@ -5067,6 +5091,7 @@ class SupportStore:
                         if profile is not None:
                             reply.update(profile)
 
+            previews = self._ignore_previews_locked({r["ignore_case_id"] for r in rows if r["ignore_version"]})
             quota_cache: dict[tuple[str, str], dict[str, Any]] = {}
             results: list[dict[str, Any]] = []
             for row in rows:
@@ -5096,6 +5121,7 @@ class SupportStore:
                         "ignored": row["ignored_at_epoch"] is not None,
                         "ignored_by": str(row["ignored_by"] or ""),
                         "ignore_version": row["ignore_version"],
+                        "ignore_preview": previews.get(row["ignore_case_id"]),
                         "staff_case_id": int(row["staff_case_id"]) if row["staff_case_id"] is not None else None,
                         "case_summary": {
                             "case_id": row["staff_case_id"],
@@ -9243,7 +9269,7 @@ class SupportStore:
                     self._conn.execute(
                         """
                         UPDATE staff_cases
-                        SET status = 'open',
+                        SET status = 'open', ignore_revision = ignore_revision + 1,
                             closed_at_utc = NULL,
                             closed_by = '',
                             resolution_note = '',
@@ -9349,7 +9375,7 @@ class SupportStore:
                     self._conn.execute(
                         """
                         UPDATE staff_cases
-                        SET status = 'open',
+                        SET status = 'open', ignore_revision = ignore_revision + 1,
                             closed_at_utc = NULL,
                             closed_by = '',
                             resolution_note = '',
@@ -9619,6 +9645,10 @@ class SupportStore:
                     )
                 return dict(quota_cache[key])
 
+            previews = self._ignore_previews_locked({
+                r["case_id"] for queue in (open_emerg_rows, open_todo_rows) for r in queue if r["ignore_version"]
+            })
+
             def _build_open_case(row: sqlite3.Row) -> dict[str, Any]:
                 cid = int(row["case_id"])
                 created_epoch = float(row["created_at_epoch"])
@@ -9638,6 +9668,7 @@ class SupportStore:
                     "created_hm": created_dt.strftime("%H:%M"),
                     "wait_minutes": wait_minutes,
                     "ignore_version": row["ignore_version"],
+                    "ignore_preview": previews.get(cid),
                     "history_seq": history_by_case.get(cid),
                     "messages": messages_by_case.get(cid, []),
                     "reply_quota": _quota_for(str(row["account_id"]), str(row["reader_id"])),

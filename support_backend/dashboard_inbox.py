@@ -960,9 +960,23 @@ def _history_reply_trigger(seq: int, quota: Mapping[str, object] | None) -> str:
     )
 
 
-def _emergency_ignore_confirmation(version: str) -> str:
+def _emergency_ignore_confirmation(row: Mapping[str, Any]) -> str:
+    version = str(row.get("ignore_version") or "")
+    preview = row.get("ignore_preview")
+    detail = ""
+    if preview:
+        text = preview["content"]
+        summary = text if len(text) <= 120 else text[:120] + "…"
+        detail = f'<p class="panel-note">最新读者留言 · {escape_html(preview["time"])}<br>{escape_html(summary)}</p>'
+        if preview["fetch_status"] == "ready":
+            detail += (
+                f'<a href="/dashboard/media/{int(preview["attachment_id"])}" target="_blank" '
+                'rel="noopener noreferrer">查看图片（新窗口）</a>'
+            )
+        elif preview["attachment_id"] is not None:
+            detail += '<p class="panel-note">图片暂不可查看，请稍后核实。</p>'
     return (
-        f'<input type="hidden" name="ignore_version" value="{escape_html(version)}">'
+        f'{detail}<input type="hidden" name="ignore_version" value="{escape_html(version)}">'
         '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
         "确认非紧急求助，无需回复</label>"
     )
@@ -1007,7 +1021,7 @@ def _render_inbox_ignore_control(
         seq, action, label,
         f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/{action}">'
         f'{state_inputs}<p class="panel-note">{note}</p>'
-        f'{_emergency_ignore_confirmation(version) if version else ""}'
+        f'{_emergency_ignore_confirmation(row) if version else ""}'
         f'<button class="button button--xs" type="submit">确认{label}</button></form>',
     )
 
