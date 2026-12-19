@@ -23,7 +23,7 @@ from support_backend.dashboard_inbox import format_inbox_history_payload, render
 from support_backend.dashboard_librarian import render_librarian_workbench
 from support_backend.eval_export import export_eval_candidates
 from support_backend.filters import classify_message
-from support_backend.schema import SCHEMA_VERSION
+from support_backend.schema import SCHEMA_VERSION, IngestResult
 
 
 class _ASGIClient:
@@ -1006,6 +1006,12 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                     for view, (_, version) in self._get_emergency_ignore_forms(case_id, seq).items():
                         self.assertTrue(version, view)
 
+    def test_same_time_followup_without_source_event_keeps_full_text(self) -> None:
+        case_id, seq = self._ingest_emergency("legacy_preview")
+        latest = "现场情况" * 40 + "最后一行"
+        self.store.append_followup_to_staff_case(case_id, merged_text=latest)
+        form = self._get_action_form(f"/dashboard/librarian/inbox/{seq}/ignore")
+        self.assertIn(latest, form)
     def test_ignore_dialogs_show_latest_reader_message(self) -> None:
         reader_id = "r_preview"
         case_id, seq = self._ingest_emergency(reader_id)
@@ -1039,6 +1045,122 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 self.assertIn(latest, dialog.group(1))
                 self.assertNotIn("我被反锁在三楼了", dialog.group(1))
                 self.assertNotIn(reply, dialog.group(1))
+
+    def _ingest_preview_text(
+        self, reader_id: str, msg_id: str, text: str, *, account_id: str = "gh_lib",
+    ) -> IngestResult:
+        return self.store.ingest_event(
+            {
+                "transport": "cloud", "to_user": account_id, "from_user": reader_id,
+                "msg_type": "text", "msg_id": msg_id, "content": text,
+            },
+            classify_message("text", text),
+        )
+
+    def test_ignore_previews_use_image_received_during_triage(self) -> None:
+        reader_id = "r_triage_image"
+        text = "借阅系统报错，发图给老师看。"
+        source = self._ingest_preview_text(reader_id, "triage-text", text)
+        assert source.batch is not None
+        self.assertIsNotNone(self.store.flush_batch(source.batch.batch_id))
+        self.now += 1
+        image = self.store.ingest_event(
+            {
+                "transport": "cloud", "to_user": "gh_lib", "from_user": reader_id,
+                "msg_type": "image", "msg_id": "triage-image", "content": "",
+                "raw_body": '{"MediaId":"triage_image"}',
+            },
+            classify_message("image", ""),
+        )
+        assert image.pending_media_attachment_id is not None
+        self.now += 1
+        case = self.store.create_staff_case(
+            account_id="gh_lib", reader_id=reader_id, summary=text, case_kind="emergency",
+            source_batch_id=source.batch.batch_id, source_event_seq=source.seq,
+        )
+        for status, label, other_label in (
+            ("pending", "图片加载中", "图片加载失败"),
+            ("failed", "图片加载失败", "图片加载中"),
+        ):
+            if status == "failed":
+                self.assertTrue(self.store.update_media_attachment_fetched(
+                    image.pending_media_attachment_id, status=status, error="test fetch failure",
+                ))
+            for view, target in (("cases", case.case_id), ("inbox", source.seq)):
+                with self.subTest(status=status, view=view):
+                    form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
+                    self.assertIn("[图片消息]", form)
+                    self.assertIn(label, form)
+                    self.assertNotIn(other_label, form)
+                    self.assertNotIn(text, form)
+
+    def test_ignore_previews_expand_original_source_text_not_merged_text(self) -> None:
+        reader_id = "r_merged_preview"
+        earlier = "借阅系统没有显示借阅记录。"
+        original = "切换到另一个页面后仍然无法看到记录。" * 8 + "请帮忙核实。"
+        first = self._ingest_preview_text(reader_id, "merge-first", earlier)
+        self.now += 1
+        source = self._ingest_preview_text(reader_id, "merge-source", original)
+        assert first.batch is not None
+        outcome = self.store.flush_batch(first.batch.batch_id)
+        assert outcome is not None
+        merged = outcome.batch.merged_text or ""
+        self.assertIn(earlier, merged)
+        self.assertIn(original, merged)
+        case = self.store.create_staff_case(
+            account_id="gh_lib", reader_id=reader_id, summary=earlier, latest_message=merged,
+            source_batch_id=first.batch.batch_id, source_event_seq=source.seq, case_kind="emergency",
+        )
+        for view, target in (("cases", case.case_id), ("inbox", source.seq)):
+            with self.subTest(view=view):
+                form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
+                self.assertIn(f"{original[:120]}…", form)
+                self.assertRegex(form, rf"(?s)<details\b[^>]*>.*?{re.escape(original)}.*?</details>")
+                self.assertNotIn(earlier, form)
+
+    def test_mismatched_direct_inbox_links_do_not_preview_or_sync(self) -> None:
+        for mismatch in ("reader", "account"):
+            with self.subTest(mismatch=mismatch):
+                reader_id = f"r_mismatch_{mismatch}"
+                case_id, source_seq = self._ingest_emergency(reader_id)
+                foreign = self._ingest_preview_text(
+                    "r_other" if mismatch == "reader" else reader_id, f"foreign-{mismatch}",
+                    "请问周末什么时候开馆？", account_id="gh_other" if mismatch == "account" else "gh_lib",
+                )
+                with self.store._conn:
+                    self.store._conn.execute(
+                        "UPDATE inbound_events SET staff_case_id = ? WHERE seq = ?", (case_id, foreign.seq),
+                    )
+
+                def assert_state(status: str, *, source_ignored: bool = False, foreign_ignored: bool = False) -> None:
+                    self.assertEqual(self.store.get_staff_case_target(case_id)["status"], status)
+                    self.assertEqual(
+                        {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()
+                         if row["seq"] in (source_seq, foreign.seq)},
+                        {source_seq: source_ignored, foreign.seq: foreign_ignored},
+                    )
+
+                form = self._get_action_form(f"/dashboard/librarian/inbox/{foreign.seq}/ignore")
+                self.assertNotIn("我被反锁在三楼了", form)
+                self.assertNotIn('name="confirm"', form)
+                version = self._ignore_version(self._get_action_form(
+                    f"/dashboard/librarian/cases/{case_id}/ignore", view="cases",
+                ))
+
+                self.store.ignore_inbox_event(foreign.seq)
+                assert_state("open", foreign_ignored=True)
+                self.store.restore_ignored_inbox_event(foreign.seq)
+                self.store.ignore_staff_case(case_id, ignore_version=version)
+                assert_state("ignored", source_ignored=True)
+
+                self.store.ignore_inbox_event(foreign.seq)
+                assert_state("ignored", source_ignored=True, foreign_ignored=True)
+                self.store.restore_ignored_inbox_event(foreign.seq)
+                assert_state("ignored", source_ignored=True)
+
+                self.store.ignore_inbox_event(foreign.seq)
+                self.store.restore_ignored_staff_case(case_id)
+                assert_state("open", foreign_ignored=True)
 
     def test_inbox_ignore_restore_and_permission_enforcement(self) -> None:
         ing = self.store.ingest_event(

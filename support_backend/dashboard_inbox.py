@@ -968,13 +968,17 @@ def _emergency_ignore_confirmation(row: Mapping[str, Any]) -> str:
         text = preview["content"]
         summary = text if len(text) <= 120 else text[:120] + "…"
         detail = f'<p class="panel-note">最新读者留言 · {escape_html(preview["time"])}<br>{escape_html(summary)}</p>'
+        if len(text) > 120:
+            detail += f'<details><summary>查看完整留言</summary><p class="panel-note">{escape_html(text)}</p></details>'
         if preview["fetch_status"] == "ready":
             detail += (
                 f'<a href="/dashboard/media/{int(preview["attachment_id"])}" target="_blank" '
                 'rel="noopener noreferrer">查看图片（新窗口）</a>'
             )
+        elif preview["fetch_status"] == "pending":
+            detail += '<p class="panel-note">图片加载中，请关闭弹窗，稍后刷新页面再打开核实。</p>'
         elif preview["attachment_id"] is not None:
-            detail += '<p class="panel-note">图片暂不可查看，请稍后核实。</p>'
+            detail += '<p class="panel-note">图片加载失败，请通过其他方式核实。</p>'
     return (
         f'{detail}<input type="hidden" name="ignore_version" value="{escape_html(version)}">'
         '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '

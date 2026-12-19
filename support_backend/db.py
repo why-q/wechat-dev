@@ -311,7 +311,8 @@ def _canonical_case_kind(value: str) -> str:
 
 # The inbox prompt and the write must target the same case, including older indirect links.
 _INBOX_LINKED_CASE_SQL = """COALESCE(
-    (SELECT case_id FROM staff_cases WHERE case_id = ie.staff_case_id AND status IN ({statuses})),
+    (SELECT case_id FROM staff_cases WHERE case_id = ie.staff_case_id
+     AND account_id = ie.account_id AND reader_id = ie.reader_id AND status IN ({statuses})),
     (SELECT case_id FROM staff_cases
      WHERE account_id = ie.account_id AND reader_id = ie.reader_id AND status IN ({statuses})
        AND (source_event_seq = ie.seq OR case_id IN (
@@ -3990,47 +3991,18 @@ class SupportStore:
         ignored_by: str,
     ) -> None:
         """Sync ignored state onto inbound_events linked to `case_id`."""
-        seqs: set[int] = set()
-        src_row = self._conn.execute(
-            "SELECT source_event_seq FROM staff_cases WHERE case_id = ?",
-            (int(case_id),),
-        ).fetchone()
-        if src_row is not None and src_row["source_event_seq"] is not None:
-            seqs.add(int(src_row["source_event_seq"]))
-        for erow in self._conn.execute(
+        self._conn.execute(
             """
-            SELECT seq FROM inbound_events WHERE staff_case_id = ?
-            UNION
-            SELECT event_seq AS seq FROM staff_case_messages
-            WHERE case_id = ? AND event_seq IS NOT NULL
+            UPDATE inbound_events
+            SET ignored_by = CASE WHEN ? IS NULL THEN '' WHEN ignored_at_epoch IS NULL THEN ? ELSE ignored_by END,
+                ignored_at_epoch = CASE WHEN ? IS NULL THEN NULL ELSE COALESCE(ignored_at_epoch, ?) END
+            WHERE (account_id, reader_id) = (SELECT account_id, reader_id FROM staff_cases WHERE case_id = ?)
+              AND (staff_case_id = ? OR seq = (SELECT source_event_seq FROM staff_cases WHERE case_id = ?)
+                   OR seq IN (SELECT event_seq FROM staff_case_messages WHERE case_id = ?))
             """,
-            (int(case_id), int(case_id)),
-        ).fetchall():
-            if erow["seq"] is not None:
-                seqs.add(int(erow["seq"]))
-        if not seqs:
-            return
-        placeholders = ",".join("?" for _ in seqs)
-        sorted_seqs = sorted(seqs)
-        if ignored_at_epoch is None:
-            self._conn.execute(
-                f"""
-                UPDATE inbound_events
-                SET ignored_at_epoch = NULL, ignored_by = ''
-                WHERE seq IN ({placeholders})
-                """,
-                sorted_seqs,
-            )
-        else:
-            self._conn.execute(
-                f"""
-                UPDATE inbound_events
-                SET ignored_at_epoch = COALESCE(ignored_at_epoch, ?),
-                    ignored_by = CASE WHEN ignored_at_epoch IS NULL THEN ? ELSE ignored_by END
-                WHERE seq IN ({placeholders})
-                """,
-                (float(ignored_at_epoch), ignored_by.strip(), *sorted_seqs),
-            )
+            (ignored_at_epoch, ignored_by.strip(), ignored_at_epoch, ignored_at_epoch,
+             case_id, case_id, case_id, case_id),
+        )
 
     @staticmethod
     def _check_ignore_version(current: str | None, submitted: str | None) -> None:
@@ -4897,16 +4869,28 @@ class SupportStore:
     def _ignore_previews_locked(self, case_ids: set[int]) -> dict[int, dict[str, Any]]:
         if not case_ids:
             return {}
-        # Earlier context images can be attached after the emergency text was recorded.
+        # Triage writes merged text later than images received during the same batch.
         rows = self._conn.execute(
-            f"""SELECT c.case_id, m.content, m.created_at_epoch, a.attachment_id, a.fetch_status
-                FROM staff_cases c JOIN staff_case_messages m ON m.item_id = (
-                    SELECT item_id FROM staff_case_messages
-                    WHERE case_id = c.case_id AND sender_role = 'reader'
-                    ORDER BY created_at_epoch DESC, item_id DESC LIMIT 1
+            f"""WITH ranked AS (
+                    SELECT m.case_id, m.item_id, ie.seq,
+                           COALESCE(ie.received_at_epoch, m.created_at_epoch) AS received,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY m.case_id
+                               ORDER BY COALESCE(ie.received_at_epoch, m.created_at_epoch) DESC,
+                                        (ie.seq IS NULL) DESC, ie.seq DESC, m.item_id DESC
+                           ) AS position
+                    FROM staff_case_messages m JOIN staff_cases c ON c.case_id = m.case_id
+                    LEFT JOIN inbound_events ie ON ie.seq = m.event_seq
+                    WHERE m.case_id IN ({','.join('?' for _ in case_ids)}) AND m.sender_role = 'reader'
+                      AND (ie.seq IS NULL OR (ie.account_id = c.account_id AND ie.reader_id = c.reader_id
+                                             AND ie.filter_category <> 'gray_enroll'))
                 )
-                LEFT JOIN media_attachments a ON a.attachment_id = m.attachment_id
-                WHERE c.case_id IN ({','.join('?' for _ in case_ids)})""",
+                SELECT r.case_id, r.received AS created_at_epoch, a.attachment_id, a.fetch_status,
+                       CASE WHEN lower(ie.msg_type) = 'text' THEN ie.content ELSE m.content END AS content
+                FROM ranked r JOIN staff_case_messages m ON m.item_id = r.item_id
+                LEFT JOIN inbound_events ie ON ie.seq = r.seq
+                LEFT JOIN media_attachments a ON a.attachment_id = m.attachment_id AND a.case_id = r.case_id
+                WHERE r.position = 1""",
             tuple(case_ids),
         )
         return {r["case_id"]: {
