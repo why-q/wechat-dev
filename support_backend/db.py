@@ -304,6 +304,11 @@ def normalize_inbox_filter(
     return INBOX_FILTER_HIDE_AUTO if hide_auto_replied else INBOX_FILTER_ALL
 
 
+def _canonical_case_kind(value: str) -> str:
+    normalized = value.strip().lower()
+    return normalized if normalized in ("emergency", "staff_todo") else value
+
+
 # The inbox prompt and the write must target the same case, including older indirect links.
 _INBOX_LINKED_CASE_SQL = """COALESCE(
     (SELECT case_id FROM staff_cases WHERE case_id = ie.staff_case_id AND status IN ({statuses})),
@@ -922,6 +927,10 @@ class SupportStore:
                             END
                             """
                         )
+                if self._conn.execute(
+                    "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('case_kinds_normalized', '1')"
+                ).rowcount:
+                    self._normalize_stored_case_kinds()
                 backfill_row = self._conn.execute(
                     "SELECT value FROM schema_meta WHERE key = 'daily_inbound_stats_backfilled'"
                 ).fetchone()
@@ -930,6 +939,15 @@ class SupportStore:
                     self._conn.execute(
                         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('daily_inbound_stats_backfilled', '1')"
                     )
+
+    def _normalize_stored_case_kinds(self) -> None:
+        variants = self._conn.execute(
+            "SELECT DISTINCT case_kind FROM staff_cases WHERE case_kind NOT IN ('emergency', 'staff_todo')"
+        ).fetchall()
+        for (kind,) in variants:
+            canonical = _canonical_case_kind(kind)
+            if canonical != kind:
+                self._conn.execute("UPDATE staff_cases SET case_kind = ? WHERE case_kind = ?", (canonical, kind))
 
     def _backfill_daily_inbound_stats(self) -> None:
         # Older backups can lack daily totals or retain higher counts after a purge.
@@ -3162,7 +3180,7 @@ class SupportStore:
                 reader_id,
                 source_batch_id,
                 source_event_seq,
-                case_kind,
+                _canonical_case_kind(case_kind),
                 summary,
                 body,
                 now_val,
@@ -7337,6 +7355,7 @@ class SupportStore:
                             tbl_count += len(batch)
                         restored_counts[tbl] = tbl_count
 
+                    self._normalize_stored_case_kinds()
                     self._apply_history_retention()
                     self._backfill_daily_inbound_stats()
                     restored_counts["daily_inbound_stats"] = self._conn.execute(

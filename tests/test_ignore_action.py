@@ -978,6 +978,34 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 self._submit_ignore(path, view, result, confirm="yes", ignore_version=version)
                 self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
 
+    def test_restore_normalizes_case_kinds(self) -> None:
+        kinds = (
+            ("Emergency", "emergency"),
+            (" emergency ", "emergency"),
+            ("emergency\t", "emergency"),
+            ("STAFF_TODO", "staff_todo"),
+            (" Unknown_Kind\t", " Unknown_Kind\t"),
+        )
+        cases = [self._ingest_emergency(f"r_backup_kind_{index}") for index in range(len(kinds))]
+        backup = self.root / "legacy-kinds.db"
+        self.store.export_sqlite_backup(backup)
+        with sqlite3.connect(backup) as conn:
+            conn.executemany(
+                "UPDATE staff_cases SET case_kind = ? WHERE case_id = ?",
+                [(raw, case_id) for (case_id, _), (raw, _) in zip(cases, kinds)],
+            )
+        conn.close()
+
+        self.store.restore_from_sqlite(backup)
+
+        self.assertEqual(self.store.get_open_case_counts()["emergency_count"], 3)
+        for (case_id, seq), (raw, expected) in zip(cases, kinds):
+            with self.subTest(case_kind=raw):
+                self.assertEqual(self.store.get_staff_case_target(case_id)["case_kind"], expected)
+                if expected == "emergency":
+                    for view, (_, version) in self._get_emergency_ignore_forms(case_id, seq).items():
+                        self.assertTrue(version, view)
+
     def test_ignore_dialogs_show_latest_reader_message(self) -> None:
         reader_id = "r_preview"
         case_id, seq = self._ingest_emergency(reader_id)

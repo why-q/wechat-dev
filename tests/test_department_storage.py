@@ -16,6 +16,21 @@ class DepartmentStorageTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def test_emergency_kind_on_create_and_upgrade(self):
+        case = self.store.create_staff_case(
+            account_id="library", reader_id="reader", summary="求助", case_kind="\tEmergency　"
+        )
+        self.assertEqual(case.case_kind, "emergency")
+        with self.store._conn as conn:
+            conn.execute("DELETE FROM schema_meta WHERE key = 'case_kinds_normalized'")
+            conn.execute("UPDATE staff_cases SET case_kind = ?", (" EMERGENCY\n",))
+        path = self.store.db_path
+        self.store.close()
+        self.store = SupportStore(path)
+        queue = self.store.dashboard_librarian_analytics()
+        self.assertEqual([row["case_id"] for row in queue["open_emergency"]], [case.case_id])
+        self.assertTrue(queue["open_emergency"][0]["ignore_version"])
+
     def test_explicit_department_and_account_session(self):
         user = self.store.create_dashboard_user(username="test_librarian", password="password123")
         self.assertIsNone(user["department"])
