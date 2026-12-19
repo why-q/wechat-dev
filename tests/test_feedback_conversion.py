@@ -72,6 +72,25 @@ class FeedbackConversionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 303)
         self.assertIn("result=inbox-ignored", response.headers["location"])
 
+    async def test_inbox_group_actions_keep_scope_and_send_one_receipt(self):
+        with closing(self._store(merge_enabled=True)) as store:
+            first, last = self._mixed_batch(store)
+            pipeline = SupportPipeline(store, send_text_fn=self._send)
+            path = f"/dashboard/librarian/inbox/{last.seq}/"
+            group = {"batch_seqs": f"{first.seq},{last.seq}", "view": "inbox"}
+            async with self._client(store, pipeline) as client:
+                for invalid in ("", "1", "2,1", "1,1", "1,999", "1,9223372036854775808"):
+                    await client.post(path + "ignore", data={"batch_seqs": invalid})
+                    self.assertFalse(any(row["ignored"] for row in store.list_librarian_inbox()))
+                await client.post(path + "ignore", data=group)
+                self.assertEqual([r["ignored"] for r in store.list_librarian_inbox()], [True, True])
+                await client.post(path + "restore", data=group)
+                self.assertEqual([r["ignored"] for r in store.list_librarian_inbox()], [False, False])
+                for _ in range(2):
+                    await client.post(path + "to-feedback", data={**group, "send_receipt": "yes"})
+                self.assertEqual([f["content"] for f in store.list_feedbacks()], [_FEEDBACK + "\n" + _QUESTION])
+                self.assertEqual(self.sent, [("reader", FEEDBACK_RECEIVED_REPLY)])
+
     async def _recover(self, pipeline):
         try:
             await pipeline.start()

@@ -796,7 +796,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "loadLists({pageSize:sz,explicitSize:false,onlyQueue:true,queuePages:u.searchParams});"
     "}catch(err){location.assign(a.href);}"
     "}"
-    "var histDlg=null,histMeta=null,histBody=null,histReply=null,histFootNote=null,histTrigger=null,histReqId=0,histCtrl=null,histSeq=0,histReplying=false;"
+    "var histDlg=null,histMeta=null,histBody=null,histReply=null,histFootNote=null,histTrigger=null,histReqId=0,histCtrl=null,histSeq=0,histReplying=false,histBatchSeqs='';"
     "function mkEl(tag,cls,txt){"
     "var el=document.createElement(tag);"
     "if(cls)el.className=cls;"
@@ -1143,6 +1143,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "setReplyStatus(statusEl,'','');"
     "if(window.__dashboardFeedback)window.__dashboardFeedback.showLoading('正在发送微信回复','正在通过微信客服接口向读者发送回复内容（含图片上传），请稍候…');"
     "var pairs=collectReplyStateParams();"
+    "var batchField=fm.querySelector('input[name=\"batch_seqs\"]');"
+    "if(batchField&&batchField.value)pairs.push(['batch_seqs',batchField.value]);"
     "var actionUrl=(fm&&fm.getAttribute('action'))||('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/reply');"
     "var fetchHeaders={'Accept':'application/json','X-Requested-With':'fetch'};"
     "var reqBody;"
@@ -1247,6 +1249,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "fm.setAttribute('enctype','multipart/form-data');"
     "fm.setAttribute('data-remaining-quota',String(remainingQuota));"
     "collectReplyStateParams().forEach(function(kv){appendHiddenField(fm,kv[0],kv[1]);});"
+    "if(histBatchSeqs&&!opts.caseId)appendHiddenField(fm,'batch_seqs',histBatchSeqs);"
     "var composer=mkEl('div','reply-composer');"
     "var ta=mkEl('textarea','form-control reply-textarea inbox-history-reply-textarea');"
     "ta.name='reply_text';ta.maxLength=600;ta.required=false;"
@@ -1354,6 +1357,36 @@ _LIBRARIAN_TABS_SCRIPT = (
     "histReply.appendChild(mkEl('p','panel-note inbox-history-reply-blocked',rep.blocked_note||'已超过微信 48 小时回复时限或已达 5 条回复上限，请前往微信公众号后台回复。'));"
     "}"
     "}"
+    "function renderHistoryActions(it,reply){"
+    "var meta=it.inbox_action;"
+    "if(it.role!=='reader'||!it.seq||!meta)return null;"
+    "var wrap=mkEl('div','inbox-remediation-actions inbox-history-actions');"
+    "function addAction(action,label,note){"
+    "var details=mkEl('details','inbox-action-details');"
+    "details.appendChild(mkEl('summary','button button--quiet button--xs',label));"
+    "var fm=mkEl('form','inbox-operation-form');"
+    "fm.method='post';fm.setAttribute('method','post');"
+    "fm.setAttribute('action','/dashboard/librarian/inbox/'+encodeURIComponent(String(it.seq))+'/'+action);"
+    "collectReplyStateParams().forEach(function(kv){appendHiddenField(fm,kv[0],kv[1]);});"
+    "if(action!=='to-feedback')appendHiddenField(fm,'history_single','yes');"
+    "fm.appendChild(mkEl('p','panel-note',note));"
+    "if(action==='to-feedback'&&reply&&reply.can_reply){"
+    "var receipt=mkEl('label','inbox-receipt-check');"
+    "var cb=mkEl('input');cb.type='checkbox';cb.name='send_receipt';cb.value='yes';"
+    "cb.setAttribute('type','checkbox');cb.setAttribute('name','send_receipt');cb.setAttribute('value','yes');"
+    "receipt.appendChild(cb);receipt.appendChild(document.createTextNode(' 同时补发反馈回执'));fm.appendChild(receipt);"
+    "}"
+    "var submit=mkEl('button','button button--xs','确认'+label);"
+    "submit.type='submit';submit.setAttribute('type','submit');fm.appendChild(submit);"
+    "details.appendChild(fm);wrap.appendChild(details);"
+    "}"
+    "if(meta.can_ignore){"
+    "if(meta.ignored)addAction('restore','撤销忽略','仅恢复此条私信的处理状态。');"
+    "else addAction('ignore','忽略此条','仅将此条私信标为无需回复，不会发送微信消息。');"
+    "}"
+    "if(meta.can_feedback)addAction('to-feedback','转入反馈','仅将此条私信收录到「意见反馈」。');"
+    "return wrap;"
+    "}"
     "function renderHistoryData(data,opts){"
     "opts=opts||{};"
     "clearNode(histMeta);clearNode(histBody);"
@@ -1431,6 +1464,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "li.appendChild(mWrap);"
     "}"
+    "var operations=renderHistoryActions(it,data.reply);"
+    "if(operations)li.appendChild(operations);"
     "ol.appendChild(li);"
     "});"
     "histBody.appendChild(ol);"
@@ -1560,6 +1595,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "histSeq=seqNum;"
     "histCaseId=opts.caseId||'';"
     "if(!opts.keepOpen){"
+    "var groupRow=!histCaseId&&triggerEl&&triggerEl.closest?triggerEl.closest('li.case-row--compact[data-inbox-seq]'):null;"
+    "histBatchSeqs=groupRow?groupRow.getAttribute('data-batch-seqs')||'':'';"
     "histReplying=false;"
     "histTrigger=triggerEl||null;"
     "clearNode(histMeta);clearNode(histBody);clearNode(histReply);"
@@ -1692,9 +1729,9 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}else{"
     "if(isFilter&&!prevBefore&&!prevPage){"
     "if(targetFilter==='unreplied'){"
-    "ib.querySelectorAll('li[data-auto-replied=\"1\"],li[data-ignored=\"1\"]').forEach(function(li){li.hidden=true;});"
+    "ib.querySelectorAll('li[data-auto-replied=\"1\"],li[data-ignored=\"1\"],li[data-auto-handled=\"1\"]').forEach(function(li){li.hidden=true;});"
     "}else if(targetFilter==='hide_replied'){"
-    "ib.querySelectorAll('li[data-auto-replied=\"1\"],li[data-staff-replied=\"1\"],li[data-ignored=\"1\"]').forEach(function(li){li.hidden=true;});"
+    "ib.querySelectorAll('li[data-auto-replied=\"1\"],li[data-staff-replied=\"1\"],li[data-ignored=\"1\"],li[data-handled=\"1\"]').forEach(function(li){li.hidden=true;});"
     "}"
     "}"
     "ib.classList.add('is-loading');"
@@ -2238,6 +2275,21 @@ _MAX_UPLOAD_REQUEST_BYTES = 4 * 1024 * 1024
 _MAX_IDENTIFIER_LENGTH = 255
 _MAX_NOTE_LENGTH = 500
 _MAX_SQLITE_INTEGER = 2**63 - 1
+
+
+def _inbox_batch_seqs(form: Mapping[str, str]) -> tuple[int, ...] | None:
+    """Missing means single message. Never downgrade an invalid group to a single action."""
+    raw = form.get("batch_seqs")
+    if raw is None:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,18}(?:,[1-9][0-9]{0,18})+", raw):
+        return ()
+    seqs = tuple(map(int, raw.split(",")))
+    if seqs[-1] > _MAX_SQLITE_INTEGER or any(a >= b for a, b in zip(seqs, seqs[1:])):
+        return ()
+    return seqs
+
+
 _VALID_LIBRARIAN_VIEWS = frozenset({"all", "cases", "inbox", "feedback"})
 _LIBRARIAN_QUEUE_PAGE_KEYS = ("cases_page", "emergency_page", "closed_page")
 _VALID_PRESET_TABS = frozenset({"draft", "published", "rejected", "active"})
@@ -4135,6 +4187,7 @@ def _librarian_dashboard(
     if before is None and inbox_through_seq is None and view in ("all", "inbox"):
         inbox_through_seq = store.max_librarian_inbox_seq()
     inbox_total = store.count_librarian_inbox(
+        group_batches=True,
         inbox_filter=resolved_filter, through_seq=inbox_through_seq if before is None else None,
     )
     analytics["inbox_count"] = inbox_total
@@ -6358,9 +6411,11 @@ def create_dashboard_router(
                 status_code=400,
                 headers=_SECURITY_HEADERS,
             )
+        can_ignore = principal.has_permission(PERM_CLOSE_CASE)
         raw_history = await asyncio.to_thread(
             store.get_inbox_message_history, event_seq,
             department=None if principal.is_admin else (principal.department or ""),
+            include_actions=can_ignore,
         )
         if raw_history is None:
             return JSONResponse(
@@ -6373,6 +6428,7 @@ def create_dashboard_router(
                 raw_history,
                 can_reply=principal.has_permission(PERM_REPLY_READER),
                 can_draft_preset=principal.has_permission(PERM_DRAFT_PRESET),
+                can_ignore=can_ignore,
             ),
             headers=_SECURITY_HEADERS,
         )
@@ -7085,7 +7141,8 @@ def create_dashboard_router(
 
         if parse_status == 413:
             return _reply_result("image-too-large")
-        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
+        batch_seqs = _inbox_batch_seqs(fields)
+        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER or batch_seqs == ():
             return _reply_result("invalid")
 
         reply_text = (fields.get("reply_text") or "").strip()
@@ -7112,7 +7169,7 @@ def create_dashboard_router(
 
         if epoch is None:
             return _reply_result("not-found")
-        target = store.get_inbox_event_target(event_seq)
+        target = store.get_inbox_event_target(event_seq, batch_seqs=batch_seqs)
         if target is None:
             return _reply_result("not-found")
 
@@ -7120,7 +7177,7 @@ def create_dashboard_router(
         async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted_epoch:
             if admitted_epoch is None:
                 return _reply_result("not-found")
-            target = store.get_inbox_event_target(event_seq)
+            target = store.get_inbox_event_target(event_seq, batch_seqs=batch_seqs)
             if target is None:
                 return _reply_result("not-found")
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
@@ -7146,8 +7203,11 @@ def create_dashboard_router(
                 operator_username=principal.username, trigger_kind="staff_dashboard_reply",
                 seq=event_seq, case_id=linked_case_id,
                 expected_department=None if principal.is_admin else (principal.department or ""),
+                batch_seqs=batch_seqs,
             )
             if not delivery.get("ok"):
+                if batch_seqs is not None and delivery.get("errmsg") == "stale_reply_context" and not delivery.get("sent_count"):
+                    return _reply_result("not-found")
                 return _librarian_delivery_error(delivery, _reply_result)
             success_code = _librarian_reply_success_code(store, linked_case_id)
 
@@ -7217,18 +7277,20 @@ def create_dashboard_router(
             return _plain_error(503, "dashboard data unavailable")
 
         redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        batch_seqs = _inbox_batch_seqs(form)
         if (
             event_seq < 1
             or event_seq > _MAX_SQLITE_INTEGER
             or reply_id < 1
             or reply_id > _MAX_SQLITE_INTEGER
+            or batch_seqs == ()
             or form.get("confirm", "").strip() != "yes"
         ):
             return _redirect_librarian("invalid", **redir_kw)
 
         if epoch is None:
             return _redirect_librarian("not-found", **redir_kw)
-        target = store.get_inbox_shadow_reply_target(event_seq, reply_id)
+        target = store.get_inbox_shadow_reply_target(event_seq, reply_id, batch_seqs=batch_seqs)
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
 
@@ -7236,7 +7298,7 @@ def create_dashboard_router(
         async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted_epoch:
             if admitted_epoch is None:
                 return _redirect_librarian("not-found", **redir_kw)
-            fresh = store.get_inbox_shadow_reply_target(event_seq, reply_id)
+            fresh = store.get_inbox_shadow_reply_target(event_seq, reply_id, batch_seqs=batch_seqs)
             if fresh is None:
                 return _redirect_librarian("not-found", **redir_kw)
             if fresh["status"] == "sent":
@@ -7267,13 +7329,17 @@ def create_dashboard_router(
                 batch_id=fresh["batch_id"],
                 case_id=case_id,
                 expected_department=expected_department,
+                batch_seqs=batch_seqs,
             )
             if not delivery.get("ok"):
                 if delivery.get("status") == "permission_denied":
                     return _plain_error(403, "permission denied")
+                if batch_seqs is not None and delivery.get("status") == "missing":
+                    return _redirect_librarian("not-found", **redir_kw)
                 code = "send-unknown" if delivery.get("status") == "unknown" else "send-failed"
                 return _redirect_librarian(code, **redir_kw)
-            store.clear_inbox_event_ignored(event_seq)
+            if batch_seqs is None:
+                store.clear_inbox_event_ignored(event_seq)
 
         return _redirect_librarian("shadow-sent", **redir_kw)
 
@@ -7292,6 +7358,7 @@ def create_dashboard_router(
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
         redir_kw = _librarian_redirect_kwargs(form, request.query_params)
+        batch_seqs = _inbox_batch_seqs(form) if inbox else None
         destination = form.get("target_department", "").strip()
         reason = form.get("reason", "").strip()
         source = form.get("expected_department", "").strip()
@@ -7301,17 +7368,17 @@ def create_dashboard_router(
             return _redirect_librarian("invalid", **redir_kw)
         if (identifier < 1 or identifier > _MAX_SQLITE_INTEGER or destination not in DEPARTMENT_LABELS
             or source not in DEPARTMENT_LABELS or not 0 <= expected_version <= _MAX_SQLITE_INTEGER
-            or not _valid_resolution_note(reason)):
+            or not _valid_resolution_note(reason) or batch_seqs == ()):
             return _redirect_librarian("invalid", **redir_kw)
         if epoch is None:
             return _redirect_librarian("not-found", **redir_kw)
-        target = store.get_inbox_event_target(identifier) if inbox else store.get_staff_case_target(identifier)
+        target = store.get_inbox_event_target(identifier, batch_seqs=batch_seqs) if inbox else store.get_staff_case_target(identifier)
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
         async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted:
             if admitted is None:
                 return _redirect_librarian("not-found", **redir_kw)
-            target = store.get_inbox_event_target(identifier) if inbox else store.get_staff_case_target(identifier)
+            target = store.get_inbox_event_target(identifier, batch_seqs=batch_seqs) if inbox else store.get_staff_case_target(identifier)
             if target is None:
                 return _redirect_librarian("not-found", **redir_kw)
             if not inbox and target.get("department") != source:
@@ -7331,6 +7398,7 @@ def create_dashboard_router(
                 identifier, expected_department=source, target_department=destination,
                 expected_version=expected_version,
                 actor=principal.username, reason=reason, is_admin=principal.is_admin,
+                **({"batch_seqs": batch_seqs} if inbox else {}),
             )
         return _redirect_librarian("transferred" if moved else "not-found", **redir_kw)
 
@@ -7530,6 +7598,8 @@ def create_dashboard_router(
         try:
             result = store.apply_to_history(
                 epoch, store.ignore_inbox_event, event_seq,
+                require_unlinked=form.get("history_single") == "yes",
+                batch_seqs=_inbox_batch_seqs(form),
                 ignored_by=principal.username,
                 ignore_version=form.get("ignore_version", "") if form.get("confirm") == "yes" else None,
                 expected_department=None if principal.is_admin else (principal.department or ""),
@@ -7584,6 +7654,8 @@ def create_dashboard_router(
         try:
             result = store.apply_to_history(
                 epoch, store.restore_ignored_inbox_event, event_seq,
+                require_unlinked=form.get("history_single") == "yes",
+                batch_seqs=_inbox_batch_seqs(form),
                 ignore_version=form.get("ignore_version"),
                 expected_department=None if principal.is_admin else (principal.department or ""),
             )
@@ -7657,6 +7729,7 @@ def create_dashboard_router(
             converted = await asyncio.to_thread(
                 store.convert_inbound_event_to_feedback,
                 event_seq,
+                batch_seqs=_inbox_batch_seqs(form),
                 operator_username=principal.username,
                 receipt_text=receipt_text or None,
                 expected_maintenance_epoch=admitted_epoch if send_receipt else epoch,
@@ -7713,12 +7786,13 @@ def create_dashboard_router(
             return _plain_error(503, "dashboard data unavailable")
 
         redir_kw = _librarian_redirect_kwargs(form, request.query_params)
-        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
+        batch_seqs = _inbox_batch_seqs(form)
+        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER or batch_seqs == ():
             return _redirect_librarian("invalid", **redir_kw)
 
         if epoch is None:
             return _redirect_librarian("not-found", **redir_kw)
-        target = store.get_inbox_event_target(event_seq)
+        target = store.get_inbox_event_target(event_seq, batch_seqs=batch_seqs)
         if target is None:
             return _redirect_librarian("not-found", **redir_kw)
         async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted:
@@ -7731,6 +7805,7 @@ def create_dashboard_router(
                 event_seq,
                 operator_username=principal.username,
                 expected_department=None if principal.is_admin else (principal.department or ""),
+                batch_seqs=batch_seqs,
             )
         if escalated is None:
             return _redirect_librarian("not-found", **redir_kw)

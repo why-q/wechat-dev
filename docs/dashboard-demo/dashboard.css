@@ -2438,6 +2438,16 @@ textarea.form-control {
   flex: 1;
 }
 
+.inbox-row-message--group {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.inbox-message-count {
+  align-self: flex-start;
+}
+
 .case-row--compact > .inbox-state-group {
   grid-column: 1;
   grid-row: 2;
@@ -3035,6 +3045,19 @@ textarea.form-control {
   line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.inbox-history-actions {
+  margin-top: 8px;
+}
+
+.inbox-history-actions details[open] {
+  flex-basis: 100%;
+}
+
+.inbox-history-actions .inbox-operation-form {
+  margin-top: 8px;
+  gap: 8px;
 }
 
 .inbox-history-empty-hint {

@@ -332,6 +332,7 @@ def format_inbox_history_payload(
     *,
     can_reply: bool = False,
     can_draft_preset: bool = False,
+    can_ignore: bool = False,
 ) -> dict[str, Any]:
     """Enrich ``SupportStore.get_inbox_message_history`` output with UI labels, reply state, and local timestamps."""
     seq = _safe_int(raw.get("seq"), 0)
@@ -466,6 +467,22 @@ def format_inbox_history_payload(
                 "attachment": attachment,
             }
         )
+        inbox_action = entry.get("inbox_action")
+        if (
+            can_ignore and role == "reader" and isinstance(inbox_action, Mapping)
+            and not inbox_action.get("staff_case_id") and not inbox_action.get("ignore_version")
+        ):
+            may_ignore = bool(inbox_action.get("can_manage"))
+            may_feedback = (
+                bool(inbox_action.get("can_feedback")) and not inbox_action.get("feedback_id")
+                and _is_inbox_text_eligible(entry)
+            )
+            if may_ignore or may_feedback:
+                items_out[-1]["inbox_action"] = {
+                    "can_ignore": may_ignore,
+                    "ignored": bool(inbox_action.get("ignored")),
+                    "can_feedback": may_feedback,
+                }
 
     total_items = len(items_out)
     if is_new_topic:
@@ -668,6 +685,8 @@ def _row_auto_reply_info(row: Mapping[str, object]) -> tuple[bool, list[str]]:
         for rep in auto_replies
         if isinstance(rep, Mapping) and str(rep.get("status") or "").strip().lower() == "sent"
     ]
+    if row.get("messages"):
+        return bool(row.get("auto_replied")), sent_kinds
     return bool(row.get("auto_replied")) or bool(sent_kinds), sent_kinds
 
 
@@ -685,6 +704,13 @@ def _render_inbox_state(row: Mapping[str, object]) -> str:
         return '<span class="badge good case-state">智能客服已回复</span>'
     if _row_has_staff_reply(row):
         return '<span class="badge good case-state">馆员已回复</span>'
+    members = row.get("messages")
+    if members:
+        handled = [member.get("ignored") or member.get("auto_replied") or member.get("staff_replied") for member in members]
+        if all(handled):
+            return '<span class="badge good case-state">已处理</span>'
+        if any(handled):
+            return '<span class="badge ochre case-state">部分已处理</span>'
     return '<span class="badge teal case-state">未回复</span>'
 
 
@@ -699,6 +725,7 @@ def _inbox_form_state_inputs(
     cases_page: int = 1,
     emergency_page: int = 1,
     closed_page: int = 1,
+    batch_seqs: str = "",
 ) -> str:
     show_val = "all" if show_closed else "open"
     filter_val = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
@@ -713,6 +740,8 @@ def _inbox_form_state_inputs(
         extra_hidden += f'<input type="hidden" name="emergency_page" value="{int(emergency_page)}">'
     if closed_page > 1:
         extra_hidden += f'<input type="hidden" name="closed_page" value="{int(closed_page)}">'
+    if batch_seqs:
+        extra_hidden += f'<input type="hidden" name="batch_seqs" value="{escape_html(batch_seqs)}">'
     return (
         f'<input type="hidden" name="view" value="{escape_html(active_view)}">'
         f'<input type="hidden" name="show" value="{show_val}">'
@@ -724,6 +753,8 @@ def _inbox_form_state_inputs(
 def _row_has_staff_reply(row: Mapping[str, object]) -> bool:
     if bool(row.get("staff_replied")):
         return True
+    if row.get("messages"):
+        return False
     raw_staff = row.get("staff_replies")
     if isinstance(raw_staff, Sequence) and not isinstance(raw_staff, (str, bytes)):
         return any(
@@ -748,6 +779,7 @@ def _render_auto_replies(
     cases_page: int = 1,
     emergency_page: int = 1,
     closed_page: int = 1,
+    batch_seqs: str = "",
 ) -> tuple[str, bool]:
     raw_replies = row.get("auto_replies")
     if not isinstance(raw_replies, Sequence) or isinstance(raw_replies, (str, bytes)):
@@ -767,6 +799,7 @@ def _render_auto_replies(
             cases_page=cases_page,
             emergency_page=emergency_page,
             closed_page=closed_page,
+            batch_seqs=batch_seqs,
         )
         if (can_reply and quota_can_reply)
         else ""
@@ -799,6 +832,9 @@ def _render_auto_replies(
                     isinstance(case, Mapping)
                     and (department is None or bool(department) and case.get("department") == department)
                 )
+                if kind == "campus_clarify" and batch_seqs:
+                    anchor = next((member for member in row["messages"] if member["seq"] == rep.get("event_seq")), None)
+                    can_send = bool(anchor and anchor.get("resolved_case_id") and anchor.get("can_manage"))
                 actions_html = '<div class="inbox-auto-reply-actions">'
                 if can_send:
                     actions_html += (
@@ -845,7 +881,8 @@ def _render_auto_replies(
     if not visible_parts:
         return "", False
     toggle_key_attr = f' data-inbox-toggle-key="auto-{seq}"' if seq > 0 else ""
-    if "sent" in visible_statuses:
+    has_sent_reply = "sent" in visible_statuses and (not row.get("messages") or bool(row.get("auto_replied")))
+    if has_sent_reply:
         handoff = sent_kind in _HANDOFF_TRIGGER_KINDS
         label = "智能客服已回复·转人工" if handoff else "智能客服已回复"
         badge_class = "ochre" if handoff else "good"
@@ -864,7 +901,7 @@ def _render_auto_replies(
         f'<summary class="badge {badge_class} case-state inbox-reply-toggle">{label}</summary>'
         f'<div class="inbox-auto-reply-list">{"".join(visible_parts)}</div>'
         "</details></div>",
-        "sent" in visible_statuses,
+        has_sent_reply,
     )
 
 
@@ -1001,6 +1038,7 @@ def _render_inbox_ignore_control(
     cases_page: int = 1,
     emergency_page: int = 1,
     closed_page: int = 1,
+    batch_seqs: str = "",
 ) -> tuple[str, str]:
     seq = _safe_int(row.get("seq"), 0)
     state_inputs = _inbox_form_state_inputs(
@@ -1013,19 +1051,21 @@ def _render_inbox_ignore_control(
         cases_page=cases_page,
         emergency_page=emergency_page,
         closed_page=closed_page,
+        batch_seqs=batch_seqs,
     )
     ignored = bool(row.get("ignored"))
+    subject = "这组私信" if batch_seqs else "这条私信"
     action = "restore" if ignored else "ignore"
     label = "撤销忽略" if ignored else "忽略"
     version = str(row.get("ignore_version") or "")
     if ignored:
         if version:
             state_inputs += f'<input type="hidden" name="ignore_version" value="{escape_html(version)}">'
-        note = "撤销后，关联的紧急工单将恢复为待办。" if version else "撤销后，这条私信会恢复为原来的处理状态。"
+        note = "撤销后，关联的紧急工单将恢复为待办。" if version else f"撤销后，{subject}会恢复为原来的处理状态。"
     elif version:
-        note = "忽略这条私信会同时将关联的紧急工单移出待办。此操作不会发送微信消息。"
+        note = f"忽略{subject}会同时将关联的紧急工单移出待办。此操作不会发送微信消息。"
     else:
-        note = "将这条私信标为无需回复。此操作不会发送微信消息。"
+        note = f"将{subject}标为无需回复。此操作不会发送微信消息。"
     return _inbox_operation(
         seq, action, label,
         f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/{action}">'
@@ -1051,9 +1091,10 @@ def _render_inbox_remediation_controls(
     cases_page: int = 1,
     emergency_page: int = 1,
     closed_page: int = 1,
+    batch_seqs: str = "",
 ) -> list[tuple[str, str]]:
     seq = _safe_int(row.get("seq"), 0)
-    if seq <= 0 or not is_text_eligible or not can_manage:
+    if seq <= 0 or not can_manage:
         return []
     raw_fb_id = row.get("feedback_id")
     fb_id = _safe_int(raw_fb_id, 0) if raw_fb_id is not None else 0
@@ -1069,9 +1110,11 @@ def _render_inbox_remediation_controls(
         cases_page=cases_page,
         emergency_page=emergency_page,
         closed_page=closed_page,
+        batch_seqs=batch_seqs,
     )
     parts: list[tuple[str, str]] = []
-    if fb_id <= 0 and case_id <= 0:
+    subject = "这组私信" if batch_seqs else "这条私信"
+    if is_text_eligible and fb_id <= 0 and case_id <= 0:
         raw_quota = row.get("reply_quota")
         quota = raw_quota if isinstance(raw_quota, Mapping) else {}
         receipt_html = (
@@ -1084,14 +1127,15 @@ def _render_inbox_remediation_controls(
         parts.append(_inbox_operation(
             seq, "to-feedback", "转入反馈",
             f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-feedback">'
-            f'{state_inputs}<p class="panel-note">将这条私信收录到「意见反馈」。</p>{receipt_html}'
+            f'{state_inputs}<p class="panel-note">将{subject}收录到「意见反馈」。</p>{receipt_html}'
             '<button class="button button--xs" type="submit">确认转入</button></form>',
         ))
     if can_escalate and case_id <= 0:
+        note = "将这组私信合并为一条人工工单，供馆员跟进。" if batch_seqs else "创建一条人工工单，供馆员跟进。"
         parts.append(_inbox_operation(
             seq, "to-staff", "转人工工单",
             f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-staff">'
-            f'{state_inputs}<p class="panel-note">创建一条人工工单，供馆员跟进。</p>'
+            f'{state_inputs}<p class="panel-note">{note}</p>'
             '<button class="button button--xs" type="submit">确认转人工工单</button></form>',
         ))
     return parts
@@ -1125,6 +1169,118 @@ def _department_transfer_fields(
     )
 
 
+def _is_inbox_text_eligible(row: Mapping[str, Any]) -> bool:
+    content = str(row.get("content") or "").strip()
+    return (
+        str(row.get("msg_type") or "").strip().lower() in ("", "text")
+        and str(row.get("filter_category") or "").strip().lower() != "gray_enroll"
+        and bool(content)
+        and str(row.get("filter_reason") or "").strip().lower() != "wechat_unsupported_placeholder"
+        and not is_wechat_unsupported_placeholder(content)
+    )
+
+
+def _render_inbox_message(row: Mapping[str, Any], seq: int) -> str:
+    raw_content = str(row["content"] or "").strip()
+    content = raw_content
+    msg_type = str(row["msg_type"] or "").strip().lower()
+    category = str(row["filter_category"] or "").strip().lower()
+    filter_reason = str(row.get("filter_reason") or "").strip().lower()
+    link_meta = _normalize_link_meta(row.get("link_meta"))
+    attachment = _normalize_attachment(row.get("attachment"))
+    is_sticker_placeholder = (
+        category != "gray_enroll"
+        and (filter_reason == "wechat_unsupported_placeholder" or is_wechat_unsupported_placeholder(raw_content))
+    )
+    badge_html = ""
+    if category == "gray_enroll":
+        badge_html = '<span class="badge special">测试名单口令消息</span>'
+        content = "测试名单信息内容不展示"
+        link_meta = None
+        attachment = None
+    elif is_sticker_placeholder:
+        badge_html = '<span class="badge special">表情包或暂不支持</span>'
+        content = WECHAT_UNSUPPORTED_FRIENDLY_TEXT
+        link_meta = None
+        attachment = None
+    elif category == "emergency":
+        badge_html = '<span class="badge urgent">紧急消息</span>'
+        if not content:
+            content = "[紧急消息]"
+    elif msg_type and msg_type != "text":
+        type_label = _NON_TEXT_TYPES.get(msg_type, "其他消息")
+        badge_html = f'<span class="badge special">{escape_html(type_label)}</span>'
+        if not content:
+            content = f"[{type_label}]"
+    elif not content:
+        content = "[空消息]"
+
+    title = content
+    inner_html = f"{badge_html}{escape_html(content)}"
+    if is_sticker_placeholder or category == "gray_enroll":
+        inner_html = f'{badge_html}<span class="inbox-placeholder-note">{escape_html(content)}</span>'
+    elif attachment is not None:
+        img_badge = badge_html or '<span class="badge special">图片消息</span>'
+        extra_text = raw_content if raw_content and raw_content not in _IMAGE_PLACEHOLDER_TEXTS else ""
+        f_status = attachment["fetch_status"]
+        if f_status == "pending":
+            hint_label = "图片加载中，点击查看"
+        elif f_status != "ready":
+            hint_label = "图片暂不可查看"
+        elif attachment["is_gif"]:
+            hint_label = "点击查看动图"
+        else:
+            hint_label = "点击查看图片"
+        title = f"{extra_text} · {hint_label}" if extra_text else hint_label
+        inner_html = f'{img_badge}<span class="inbox-image-hint">{_IMAGE_PICK_ICON_SVG}{escape_html(title)}</span>'
+
+    if link_meta is not None and attachment is None:
+        card_html = render_link_card_html(link_meta)
+        link_badge = badge_html if category == "emergency" else ""
+        redundant_texts = {"", "[链接消息]", link_meta["url"], link_meta["title"]}
+        extra_text = "" if raw_content in redundant_texts else raw_content
+        head_html = ""
+        if link_badge or extra_text:
+            if seq > 0:
+                trigger_title = extra_text or link_meta["title"] or link_meta["url"]
+                head_html = (
+                    f'<button type="button" class="inbox-text--trigger inbox-rich-trigger" '
+                    f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
+                    f'title="{escape_html(trigger_title)}">{link_badge}{escape_html(extra_text)}</button>'
+                )
+            else:
+                head_html = f"{link_badge}{escape_html(extra_text)}"
+        text_html = f'<div class="inbox-text inbox-text--rich">{head_html}{card_html}</div>'
+    elif seq > 0:
+        text_html = (
+            f'<button type="button" class="inbox-text inbox-text--trigger" '
+            f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
+            f'title="{escape_html(title)}">{inner_html}</button>'
+        )
+    else:
+        text_html = f'<p class="inbox-text" title="{escape_html(title)}">{inner_html}</p>'
+
+    raw_received = str(row.get("received_at_utc") or "").strip()
+    try:
+        stamp = datetime.fromisoformat(raw_received.replace("Z", "+00:00"))
+    except ValueError:
+        short_time = raw_received or "--:--"
+        full_time = raw_received
+        iso_time = ""
+    else:
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        local = stamp.astimezone(_SHANGHAI)
+        short_time = local.strftime("%m-%d %H:%M")
+        full_time = local.strftime("%Y-%m-%d %H:%M")
+        iso_time = local.isoformat(timespec="minutes")
+    return (
+        f'<div class="inbox-row-message">{text_html}'
+        f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">'
+        f'{escape_html(short_time)}</time></div>'
+    )
+
+
 def render_inbox(
     store: SupportStore,
     *,
@@ -1144,7 +1300,7 @@ def render_inbox(
     department: str | None = None,
     total_count: int | None = None,
 ) -> str:
-    """Render retained reader DMs compactly on one line, with pagination and optional 48h direct reply controls."""
+    """Render retained reader DMs by merge batch, with pagination and optional 48h reply controls."""
     view = active_view if active_view in _VALID_VIEWS else "all"
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_size = normalize_page_size(page_size)
@@ -1156,7 +1312,7 @@ def render_inbox(
     resolved_total = (
         max(0, int(total_count))
         if total_count is not None
-        else store.count_librarian_inbox(inbox_filter=resolved_filter, through_seq=through_seq)
+        else store.count_librarian_inbox(inbox_filter=resolved_filter, through_seq=through_seq, group_batches=True)
     )
     total_pages = max(1, (resolved_total + safe_size - 1) // safe_size)
 
@@ -1166,6 +1322,7 @@ def render_inbox(
             before=before,
             limit=safe_size + 1,
             inbox_filter=resolved_filter,
+            group_batches=True,
         )
         has_older = len(rows) > safe_size
         page_rows = rows[:safe_size]
@@ -1178,6 +1335,7 @@ def render_inbox(
             limit=safe_size,
             offset=(current_page - 1) * safe_size,
             inbox_filter=resolved_filter,
+            group_batches=True,
         )
 
     latest_href = _inbox_paging_href(
@@ -1224,59 +1382,15 @@ def render_inbox(
 
     items: list[str] = []
     for row in page_rows:
-        row_can_manage = can_ignore and store.can_access_inbox_event(int(row["seq"]), department, write=True)
-        raw_content = str(row["content"] or "").strip()
-        content = raw_content
-        msg_type = str(row["msg_type"] or "").strip().lower()
-        category = str(row["filter_category"] or "").strip().lower()
-        filter_reason = str(row.get("filter_reason") or "").strip().lower()
-        link_meta = _normalize_link_meta(row.get("link_meta"))
-        attachment = _normalize_attachment(row.get("attachment"))
-        is_sticker_placeholder = (
-            category != "gray_enroll"
-            and (
-                filter_reason == "wechat_unsupported_placeholder"
-                or is_wechat_unsupported_placeholder(raw_content)
-            )
-        )
-        badge_html = ""
-        if category == "gray_enroll":
-            badge_html = '<span class="badge special">测试名单口令消息</span>'
-            content = "测试名单信息内容不展示"
-            link_meta = None
-            attachment = None
-        elif is_sticker_placeholder:
-            badge_html = '<span class="badge special">表情包或暂不支持</span>'
-            content = WECHAT_UNSUPPORTED_FRIENDLY_TEXT
-            link_meta = None
-            attachment = None
-        elif category == "emergency":
-            badge_html = '<span class="badge urgent">紧急消息</span>'
-            if not content:
-                content = "[紧急消息]"
-        elif msg_type and msg_type != "text":
-            type_label = _NON_TEXT_TYPES.get(msg_type, "其他消息")
-            badge_html = f'<span class="badge special">{escape_html(type_label)}</span>'
-            if not content:
-                content = f"[{type_label}]"
-        elif not content:
-            content = "[空消息]"
-
-        raw_received = str(row.get("received_at_utc") or "").strip()
-        try:
-            stamp = datetime.fromisoformat(raw_received.replace("Z", "+00:00"))
-        except ValueError:
-            short_time = raw_received or "--:--"
-            full_time = raw_received
-            iso_time = ""
-        else:
-            if stamp.tzinfo is None:
-                stamp = stamp.replace(tzinfo=timezone.utc)
-            local = stamp.astimezone(_SHANGHAI)
-            short_time = local.strftime("%m-%d %H:%M")
-            full_time = local.strftime("%Y-%m-%d %H:%M")
-            iso_time = local.isoformat(timespec="minutes")
-
+        seq = _safe_int(row.get("seq"), 0)
+        members = row.get("messages") or (row,)
+        batch_seqs = ",".join(str(member["seq"]) for member in members) if len(members) > 1 else ""
+        row_can_manage = can_ignore and bool(row["can_manage"])
+        case_ids = {_safe_int(member["resolved_case_id"], 0) for member in members}
+        versions = {member["ignore_version"] for member in members if member.get("ignore_version")}
+        non_gray = all(str(member["filter_category"] or "").strip().lower() != "gray_enroll" for member in members)
+        text_eligible = [_is_inbox_text_eligible(member) for member in members]
+        is_text_eligible = all(text_eligible)
         is_auto_replied, _ = _row_auto_reply_info(row)
         state_html = _render_inbox_state(row)
         auto_replies_html, has_sent_reply = _render_auto_replies(
@@ -1291,6 +1405,7 @@ def render_inbox(
             cases_page=cases_page,
             emergency_page=emergency_page,
             closed_page=closed_page,
+            batch_seqs=batch_seqs,
         )
         if has_sent_reply and not row.get("ignored") and not row.get("case_summary"):
             state_html = ""
@@ -1300,31 +1415,27 @@ def render_inbox(
         action_state = dict(
             active_view=view, show_closed=show_closed, inbox_filter=resolved_filter,
             page_size=safe_size, inbox_page=current_page, cases_page=cases_page,
-            emergency_page=emergency_page, closed_page=closed_page,
+            emergency_page=emergency_page, closed_page=closed_page, batch_seqs=batch_seqs,
         )
-        if row_can_manage:
+        if row_can_manage and len(case_ids - {0}) <= 1 and len(versions) <= 1:
             actions.append(_render_inbox_ignore_control(row, **action_state))
-        is_text_eligible = (
-            (not msg_type or msg_type == "text")
-            and category != "gray_enroll"
-            and bool(raw_content)
-            and not is_sticker_placeholder
-        )
+        feedback_ids = {_safe_int(member.get("feedback_id"), 0) for member in members}
         feedback_id = _safe_int(row.get("feedback_id"), 0)
-        if is_text_eligible and feedback_id > 0:
+        if is_text_eligible and feedback_id > 0 and len(feedback_ids) == 1:
             state_html += f'<span class="badge good">已入反馈 #{feedback_id}</span>'
         actions.extend(_render_inbox_remediation_controls(
-            row, can_manage=can_ignore, can_escalate=row_can_manage, can_reply=can_reply,
-            is_text_eligible=is_text_eligible, **action_state,
+            row, can_manage=can_ignore, can_reply=can_reply,
+            can_escalate=row_can_manage and non_gray and any(text_eligible) and case_ids == {0},
+            is_text_eligible=is_text_eligible and case_ids == {0} and feedback_ids == {0},
+            **action_state,
         ))
 
-        seq = _safe_int(row.get("seq"), 0)
         reply_trigger = ""
         if can_reply and seq > 0:
             raw_quota = row.get("reply_quota")
             reply_trigger = _history_reply_trigger(seq, raw_quota if isinstance(raw_quota, Mapping) else None)
-        if row_can_manage and category != "gray_enroll":
-            linked_id = _safe_int(row.get("staff_case_id"), 0)
+        if row_can_manage and non_gray and len(case_ids) == 1:
+            linked_id = next(iter(case_ids))
             linked_case = store.get_staff_case_target(linked_id) if linked_id else None
             transfer = _department_transfer_fields(
                 owner=str(linked_case.get("department") or "") if linked_case else "circulation",
@@ -1345,74 +1456,26 @@ def render_inbox(
         auto_attr = "1" if is_auto_replied else "0"
         staff_attr = "1" if is_staff_replied else "0"
         ignored_attr = "1" if is_ignored else "0"
+        handled_attrs = ""
+        if batch_seqs:
+            auto_handled = all(member.get("ignored") or member.get("auto_replied") for member in members)
+            handled = all(member.get("ignored") or member.get("auto_replied") or member.get("staff_replied") for member in members)
+            handled_attrs = f' data-auto-handled="{int(auto_handled)}" data-handled="{int(handled)}"'
         row_cls = "case-row case-row--compact case-row--ignored" if is_ignored else "case-row case-row--compact"
         id_attr = f' id="inbox-{seq}"' if seq > 0 else ""
         seq_attr = f' data-inbox-seq="{seq}"' if seq > 0 else ""
-        if is_sticker_placeholder or category == "gray_enroll":
-            inner_html = f'{badge_html}<span class="inbox-placeholder-note">{escape_html(content)}</span>'
-            if seq > 0:
-                text_html = (
-                    f'<button type="button" class="inbox-text inbox-text--trigger" '
-                    f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
-                    f'title="{escape_html(content)}">{inner_html}</button>'
-                )
-            else:
-                text_html = f'<p class="inbox-text" title="{escape_html(content)}">{inner_html}</p>'
-        elif attachment is not None:
-            img_badge = badge_html or '<span class="badge special">图片消息</span>'
-            extra_text = raw_content if (raw_content and raw_content not in _IMAGE_PLACEHOLDER_TEXTS) else ""
-            f_status = attachment["fetch_status"]
-            is_gif = bool(attachment["is_gif"])
-            if f_status == "pending":
-                hint_label = "图片加载中，点击查看"
-            elif f_status != "ready":
-                hint_label = "图片暂不可查看"
-            elif is_gif:
-                hint_label = "点击查看动图"
-            else:
-                hint_label = "点击查看图片"
-            summary_text = f"{extra_text} · {hint_label}" if extra_text else hint_label
-            inner_html = (
-                f"{img_badge}"
-                f'<span class="inbox-image-hint">{_IMAGE_PICK_ICON_SVG}{escape_html(summary_text)}</span>'
-            )
-            if seq > 0:
-                text_html = (
-                    f'<button type="button" class="inbox-text inbox-text--trigger" '
-                    f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
-                    f'title="{escape_html(summary_text)}">{inner_html}</button>'
-                )
-            else:
-                text_html = f'<p class="inbox-text" title="{escape_html(summary_text)}">{inner_html}</p>'
-        elif link_meta is not None:
-            card_html = render_link_card_html(link_meta)
-            link_badge = badge_html if category == "emergency" else ""
-            redundant_texts = {"", "[链接消息]", link_meta["url"], link_meta["title"]}
-            extra_text = "" if raw_content in redundant_texts else raw_content
-            head_html = ""
-            if link_badge or extra_text:
-                if seq > 0:
-                    trigger_title = extra_text or link_meta["title"] or link_meta["url"]
-                    head_html = (
-                        f'<button type="button" class="inbox-text--trigger inbox-rich-trigger" '
-                        f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
-                        f'title="{escape_html(trigger_title)}">{link_badge}{escape_html(extra_text)}</button>'
-                    )
-                else:
-                    head_html = f"{link_badge}{escape_html(extra_text)}"
-            text_html = f'<div class="inbox-text inbox-text--rich">{head_html}{card_html}</div>'
-        elif seq > 0:
-            text_html = (
-                f'<button type="button" class="inbox-text inbox-text--trigger" '
-                f'data-inbox-history-seq="{seq}" aria-haspopup="dialog" '
-                f'title="{escape_html(content)}">{badge_html}{escape_html(content)}</button>'
+        batch_attr = f' data-batch-seqs="{escape_html(batch_seqs)}"' if batch_seqs else ""
+        if batch_seqs:
+            message_html = (
+                '<div class="inbox-row-message inbox-row-message--group">'
+                f'<span class="badge muted inbox-message-count">{len(members)} 条消息</span>'
+                f'{"".join(_render_inbox_message(member, seq) for member in members)}</div>'
             )
         else:
-            text_html = f'<p class="inbox-text" title="{escape_html(content)}">{badge_html}{escape_html(content)}</p>'
+            message_html = _render_inbox_message(row, seq)
         items.append(
-            f'<li class="{row_cls}"{id_attr} data-auto-replied="{auto_attr}" data-staff-replied="{staff_attr}" data-ignored="{ignored_attr}"{seq_attr}>'
-            f'<div class="inbox-row-message">{text_html}'
-            f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">{escape_html(short_time)}</time></div>'
+            f'<li class="{row_cls}"{id_attr} data-auto-replied="{auto_attr}" data-staff-replied="{staff_attr}" data-ignored="{ignored_attr}"{seq_attr}{batch_attr}{handled_attrs}>'
+            f'{message_html}'
             f'<div class="inbox-state-group">{state_html}</div>'
             f"{reply_logs_html}"
             f"{row_actions}"

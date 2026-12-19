@@ -133,7 +133,7 @@ class InboxProjectionTests(unittest.TestCase):
     def test_projects_reader_messages_and_pages_by_sequence(self):
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:
-            store = SupportStore(Path(temp) / "inbox.db", clock=lambda: now[0])
+            store = SupportStore(Path(temp) / "inbox.db", merge_enabled=True, clock=lambda: now[0])
             try:
                 seqs = []
                 private_id = "o_private_<unique>&"
@@ -146,6 +146,7 @@ class InboxProjectionTests(unittest.TestCase):
                     }
                     result = store.ingest_event(payload, classify_message(msg_type="text", content=content), client_ip="")
                     seqs.append(result.seq)
+                    store.flush_batch(result.batch.batch_id)
                 callback = {"transport": "cloud", "msg_type": "event", "event": "subscribe", "from_user": "reader", "to_user": "library", "content": "", "create_time": "1800000000"}
                 store.ingest_event(callback, classify_message(msg_type="event", content="", event="subscribe"), client_ip="")
                 no_sender = {"transport": "cloud", "msg_type": "text", "event": "", "from_user": "", "to_user": "library", "content": "synthetic", "create_time": "1800000000"}
@@ -1620,8 +1621,11 @@ class InboxProjectionTests(unittest.TestCase):
                     now_epoch=now[0] + 3,
                 )
                 html_batch = render_inbox(store, can_reply=True, active_view="inbox")
-                self.assertNotIn('inbox-auto-reply--shadow', _row_li(html_batch, ev_b1.seq))
-                self.assertIn(f'data-inbox-toggle-key="auto-{ev_b2.seq}"', _row_li(html_batch, ev_b2.seq))
+                self.assertNotIn(f'id="inbox-{ev_b1.seq}"', html_batch)
+                grouped = _row_li(html_batch, ev_b2.seq)
+                self.assertIn("请问", grouped)
+                self.assertIn("论文查重怎么预约？", grouped)
+                self.assertEqual(grouped.count(f'data-inbox-toggle-key="auto-{ev_b2.seq}"'), 1)
 
                 # 4) Earlier and newer turns both retain their drafts behind one disclosure.
                 now[0] += 30

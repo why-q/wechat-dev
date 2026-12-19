@@ -2334,6 +2334,7 @@ class SupportPipeline:
         expected_maintenance_epoch: int | None = None,
         reader_event_snapshot: int | None = None,
         pending_reply_id: int | None = None,
+        batch_seqs: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         """Send an explicit librarian reply directly via custom/send, bypassing auto-reply allowlist gating."""
         resolved_case_id = (
@@ -2376,6 +2377,7 @@ class SupportPipeline:
                 outbox_expected_department=expected_department,
                 outbox_clear_ignored_seq=resolved_seq,
                 outbox_reader_event_seq=reader_event_snapshot,
+                batch_seqs=batch_seqs,
             )
         else:
             claimed = self.store.claim_feedback_receipt(pending_reply_id, epoch)
@@ -2485,6 +2487,7 @@ class SupportPipeline:
             errmsg=errmsg,
             duration_ms=duration_ms,
             expected_epoch=epoch,
+            batch_seqs=batch_seqs,
         )
         delivery = {
             "ok": ok,
@@ -2566,6 +2569,7 @@ class SupportPipeline:
         expected_department: str | None = None,
         expected_maintenance_epoch: int | None = None,
         reader_event_snapshot: int | None = None,
+        batch_seqs: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         """Validate, deliver via WeChat custom/send image API, and locally persist a staff image reply."""
         resolved_case_id = (
@@ -2626,6 +2630,7 @@ class SupportPipeline:
                 outbox_expected_department=expected_department,
                 outbox_clear_ignored_seq=resolved_seq,
                 outbox_reader_event_seq=reader_event_snapshot,
+                batch_seqs=batch_seqs,
             )
 
         sender = self.send_image_fn
@@ -2787,6 +2792,7 @@ class SupportPipeline:
                     duration_ms=duration_ms,
                     expected_epoch=epoch,
                     outbound_image=image_attachment,
+                    batch_seqs=batch_seqs,
                 )
                 att_id: int | None = None
                 if storage_names:
@@ -2895,6 +2901,7 @@ class SupportPipeline:
         seq: int | None = None,
         case_id: int | None = None,
         expected_department: str | None = None,
+        batch_seqs: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         """Deliver an optional staff text message followed by zero or more staff image messages."""
         clean_text = (text or "").strip()
@@ -2947,8 +2954,12 @@ class SupportPipeline:
                             expected_department=expected_department,
                             expected_maintenance_epoch=epoch,
                             reader_event_snapshot=reader_event_snapshot,
+                            batch_seqs=batch_seqs,
                         )
+                    last_result = text_result
                     for img_fname, img_data in image_items:
+                        if batch_seqs is not None and last_result and last_result.get("errmsg") == "stale_reply_context":
+                            break
                         img_res = await self.deliver_staff_image_reply(
                             account_id=account_id,
                             reader_id=reader_id,
@@ -2962,8 +2973,10 @@ class SupportPipeline:
                             expected_department=expected_department,
                             expected_maintenance_epoch=epoch,
                             reader_event_snapshot=reader_event_snapshot,
+                            batch_seqs=batch_seqs,
                         )
                         image_results.append(img_res)
+                        last_result = img_res
 
                     sent_count = (
                         (1 if (text_result is not None and text_result.get("ok")) else 0)
@@ -3021,6 +3034,7 @@ class SupportPipeline:
         case_id: int | None = None,
         expected_department: str | None = None,
         expected_maintenance_epoch: int | None = None,
+        batch_seqs: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         """Claim a stored shadow reply before sending it through custom/send."""
         epoch = self.store.maintenance_epoch if expected_maintenance_epoch is None else expected_maintenance_epoch
@@ -3054,6 +3068,7 @@ class SupportPipeline:
             }
         claimed, status, campus_case_id = self.store.claim_shadow_reply(
             reply_id, expected_epoch=epoch, expected_department=expected_department,
+            event_seq=seq, batch_seqs=batch_seqs,
         )
         if not claimed:
             errmsg = "shadow_not_claimed"
@@ -3124,6 +3139,7 @@ class SupportPipeline:
                 operator_username=operator_username,
                 expected_epoch=epoch,
                 campus_case_id=campus_case_id,
+                batch_seqs=batch_seqs,
             )
         else:
             rejected = errcode not in (None, 0)

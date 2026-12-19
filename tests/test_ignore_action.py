@@ -1187,13 +1187,17 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 self.assertTrue(self.store.update_media_attachment_fetched(
                     image.pending_media_attachment_id, status=status, error="test fetch failure",
                 ))
-            for view, target in (("cases", case.case_id), ("inbox", source.seq)):
+            for view, target in (("cases", case.case_id), ("inbox", image.seq)):
                 with self.subTest(status=status, view=view):
                     form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
                     self.assertIn("[图片消息]", form)
                     self.assertIn(label, form)
                     self.assertNotIn(other_label, form)
                     self.assertNotIn(text, form)
+                    if view == "inbox":
+                        self.assertIn(f'name="batch_seqs" value="{source.seq},{image.seq}"', form)
+                        self.assertIn('<input type="checkbox" name="confirm" value="yes" required>', form)
+                        self._ignore_version(form)
 
     def test_ignore_previews_expand_original_source_text_not_merged_text(self) -> None:
         reader_id = "r_merged_preview"
@@ -1340,11 +1344,15 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
         )
         assert case is not None
 
-        for view, target in (("cases", case.case_id), ("inbox", text.seq)):
+        for view, target in (("cases", case.case_id), ("inbox", link.seq)):
             with self.subTest(view=view):
                 form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
                 self.assertIn(title, form)
                 self.assertNotIn(earlier, form)
+                if view == "inbox":
+                    self.assertIn(f'name="batch_seqs" value="{text.seq},{link.seq}"', form)
+                    self.assertIn('<input type="checkbox" name="confirm" value="yes" required>', form)
+                    self._ignore_version(form)
 
     def test_case_preview_without_staff_case_messages_prefers_original_inbox(self) -> None:
         case_id, seq = self._ingest_emergency("r_backup_original")
