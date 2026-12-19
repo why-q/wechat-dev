@@ -2406,7 +2406,7 @@ textarea.form-control {
 
 .case-row--compact {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 4px 10px;
   padding: 9px 0;
@@ -2448,6 +2448,64 @@ textarea.form-control {
   align-self: flex-start;
 }
 
+.inbox-session-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.inbox-session-meta > .inbox-time {
+  margin-inline-start: auto;
+}
+
+.inbox-batch-label {
+  align-self: center;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.inbox-session-cases,
+.inbox-previous-batches {
+  grid-column: 1 / -1;
+  min-width: 0;
+  cursor: default;
+}
+
+.inbox-session-case {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 3px 0;
+  font-size: 12.5px;
+}
+
+.inbox-session-case-label {
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+button.inbox-session-case-label {
+  color: var(--green);
+}
+
+.inbox-previous-batches[open] > summary,
+.inbox-session-cases[open] > summary {
+  margin-bottom: 4px;
+}
+
+.inbox-session-batch {
+  border-top: 1px solid var(--rule);
+  padding-inline: 6px;
+  min-width: 0;
+}
+
 .case-row--compact > .inbox-state-group {
   grid-column: 1;
   grid-row: 2;
@@ -2456,7 +2514,7 @@ textarea.form-control {
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 4px 8px;
-  min-width: min-content;
+  min-width: 0;
 }
 
 .case-row--compact > .inbox-remediation-actions {
