@@ -4059,35 +4059,30 @@ class SupportStore:
         self,
         case_id: int,
         *,
+        ignore_version: str | None = None,
         expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
         """Restore an ignored staff case back to open and clear ignored flags on its events."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            target = self._conn.execute(
+                f"""SELECT {_IGNORE_VERSION_SQL} FROM staff_cases AS linked
+                    WHERE case_id = ? AND status = 'ignored'
+                      AND (? IS NULL OR department = NULLIF(?, ''))""",
+                (case_id, expected_department, expected_department),
+            ).fetchone()
+            if target is None:
+                return None
+            self._check_ignore_version(target["ignore_version"], ignore_version)
             now_val = float(self._clock() if now_epoch is None else now_epoch)
-            now_utc = _utc_iso(now_val)
-            with self._conn:
-                cursor = self._conn.execute(
-                    """
-                    UPDATE staff_cases
-                    SET status = 'open', ignore_revision = ignore_revision + 1,
-                        closed_at_utc = NULL,
-                        closed_by = '',
-                        resolution_note = '',
-                        updated_at_epoch = ?,
-                        updated_at_utc = ?
-                    WHERE case_id = ? AND status = 'ignored' AND (? IS NULL OR department = ?)
-                    """,
-                    (now_val, now_utc, int(case_id), expected_department, expected_department),
-                )
-                if cursor.rowcount > 0:
-                    self._set_case_events_ignored_locked(
-                        int(case_id),
-                        ignored_at_epoch=None,
-                        ignored_by="",
-                    )
-                if cursor.rowcount == 0 and expected_department is not None:
-                    return None
+            self._conn.execute(
+                """UPDATE staff_cases SET status = 'open', ignore_revision = ignore_revision + 1,
+                       closed_at_utc = NULL, closed_by = '', resolution_note = '',
+                       updated_at_epoch = ?, updated_at_utc = ? WHERE case_id = ?""",
+                (now_val, _utc_iso(now_val), case_id),
+            )
+            self._set_case_events_ignored_locked(case_id, ignored_at_epoch=None, ignored_by="")
             row = self._conn.execute(
                 "SELECT * FROM staff_cases WHERE case_id = ?", (int(case_id),)
             ).fetchone()
@@ -4130,9 +4125,7 @@ class SupportStore:
         """Mark a retained reader inbox event as ignored and also ignore its linked active case if any."""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            if expected_department is not None and not self.can_access_inbox_event(
-                event_seq, expected_department, write=True
-            ):
+            if not self.can_access_inbox_event(event_seq, expected_department, write=True):
                 return None
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
@@ -4184,21 +4177,21 @@ class SupportStore:
         self,
         event_seq: int,
         *,
+        ignore_version: str | None = None,
         expected_department: str | None = None,
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Undo ignore on a retained inbox event and reopen its linked ignored case if any."""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            if expected_department is not None and not self.can_access_inbox_event(
-                event_seq, expected_department, write=True
-            ):
+            if not self.can_access_inbox_event(event_seq, expected_department, write=True):
                 return None
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             row = self._inbox_ignore_target_locked(event_seq, now_val, restore=True)
             if row is None:
                 return None
+            self._check_ignore_version(row["ignore_version"], ignore_version)
             was_ignored = row["ignored_at_epoch"] is not None
             linked_cid = row["case_id"]
             restored_case_id: int | None = None
@@ -4869,9 +4862,14 @@ class SupportStore:
     def _ignore_previews_locked(self, case_ids: set[int]) -> dict[int, dict[str, Any]]:
         if not case_ids:
             return {}
+        now = float(self._clock())
         # Triage writes merged text later than images received during the same batch.
         rows = self._conn.execute(
-            f"""WITH ranked AS (
+            f"""WITH cases AS (
+                    SELECT case_id, account_id, reader_id, source_event_seq,
+                           latest_message, summary, created_at_epoch
+                    FROM staff_cases WHERE case_id IN ({','.join('?' for _ in case_ids)})
+                ), ranked AS (
                     SELECT m.case_id, m.item_id, ie.seq,
                            COALESCE(ie.received_at_epoch, m.created_at_epoch) AS received,
                            ROW_NUMBER() OVER (
@@ -4879,24 +4877,70 @@ class SupportStore:
                                ORDER BY COALESCE(ie.received_at_epoch, m.created_at_epoch) DESC,
                                         (ie.seq IS NULL) DESC, ie.seq DESC, m.item_id DESC
                            ) AS position
-                    FROM staff_case_messages m JOIN staff_cases c ON c.case_id = m.case_id
+                    FROM cases c JOIN staff_case_messages m ON m.case_id = c.case_id
                     LEFT JOIN inbound_events ie ON ie.seq = m.event_seq
-                    WHERE m.case_id IN ({','.join('?' for _ in case_ids)}) AND m.sender_role = 'reader'
-                      AND (ie.seq IS NULL OR (ie.account_id = c.account_id AND ie.reader_id = c.reader_id
-                                             AND ie.filter_category <> 'gray_enroll'))
+                    WHERE m.sender_role = 'reader'
+                      AND (m.event_seq IS NULL OR (
+                           ie.account_id = c.account_id AND ie.reader_id = c.reader_id
+                           AND (ie.staff_case_id IS NULL OR ie.staff_case_id = c.case_id)
+                           AND ie.reader_id <> '' AND lower(ie.msg_type) <> 'event' AND ie.event = ''
+                           AND ie.filter_category <> 'gray_enroll'
+                      ))
+                      AND (lower(ie.msg_type) IN ('link', 'image') OR trim(
+                           CASE WHEN lower(ie.msg_type) = 'text' THEN ie.content ELSE m.content END,
+                           ' ' || char(9, 10, 11, 12, 13)
+                      ) <> '')
+                ), fallback AS (
+                    SELECT c.case_id, ie.seq, ROW_NUMBER() OVER (
+                        PARTITION BY c.case_id ORDER BY ie.received_at_epoch DESC, ie.seq DESC
+                    ) AS position
+                    FROM cases c
+                    LEFT JOIN ranked r ON r.case_id = c.case_id AND r.position = 1
+                    JOIN inbound_events ie ON ie.account_id = c.account_id AND ie.reader_id = c.reader_id
+                        AND (ie.staff_case_id = c.case_id OR (ie.staff_case_id IS NULL AND ie.seq = c.source_event_seq))
+                    WHERE r.case_id IS NULL AND ie.reader_id <> '' AND lower(ie.msg_type) <> 'event' AND ie.event = ''
+                      AND ie.filter_category <> 'gray_enroll'
+                      AND (ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)
+                      AND (? <= 0 OR ie.received_at_epoch >= ?)
+                      AND (lower(ie.msg_type) IN ('link', 'image') OR trim(ie.content, ' ' || char(9, 10, 11, 12, 13)) <> '')
                 )
-                SELECT r.case_id, r.received AS created_at_epoch, a.attachment_id, a.fetch_status,
-                       CASE WHEN lower(ie.msg_type) = 'text' THEN ie.content ELSE m.content END AS content
-                FROM ranked r JOIN staff_case_messages m ON m.item_id = r.item_id
-                LEFT JOIN inbound_events ie ON ie.seq = r.seq
-                LEFT JOIN media_attachments a ON a.attachment_id = m.attachment_id AND a.case_id = r.case_id
-                WHERE r.position = 1""",
-            tuple(case_ids),
+                SELECT c.case_id, COALESCE(r.received, ie.received_at_epoch, c.created_at_epoch) AS created_at_epoch,
+                       a.attachment_id, a.fetch_status, lower(ie.msg_type) AS msg_type, ie.link_meta_json,
+                       r.item_id IS NULL AND f.seq IS NULL AS historical,
+                       CASE WHEN r.item_id IS NULL AND f.seq IS NULL THEN
+                                 CASE WHEN trim(c.latest_message, ' ' || char(9, 10, 11, 12, 13)) <> ''
+                                      THEN c.latest_message ELSE c.summary END
+                            WHEN r.item_id IS NULL OR lower(ie.msg_type) = 'text' THEN ie.content
+                            ELSE m.content END AS content
+                FROM cases c
+                LEFT JOIN ranked r ON r.case_id = c.case_id AND r.position = 1
+                LEFT JOIN fallback f ON f.case_id = c.case_id AND f.position = 1
+                LEFT JOIN staff_case_messages m ON m.item_id = r.item_id
+                LEFT JOIN inbound_events ie ON ie.seq = COALESCE(r.seq, f.seq)
+                LEFT JOIN media_attachments a ON a.attachment_id = COALESCE(m.attachment_id, (
+                    SELECT MAX(attachment_id) FROM media_attachments
+                    WHERE event_seq = f.seq AND direction = 'inbound'
+                      AND account_id = c.account_id AND reader_id = c.reader_id
+                      AND (case_id IS NULL OR case_id = c.case_id)
+                )) AND a.account_id = c.account_id AND a.reader_id = c.reader_id
+                   AND (a.case_id = c.case_id OR (f.seq IS NOT NULL AND a.case_id IS NULL))""",
+            (*case_ids, now, self.retention_seconds, now - self.retention_seconds),
         )
-        return {r["case_id"]: {
-            "time": _epoch_to_utc8(r["created_at_epoch"]).strftime("%m-%d %H:%M"),
-            "content": r["content"], "attachment_id": r["attachment_id"], "fetch_status": r["fetch_status"],
-        } for r in rows}
+        previews: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            content = r["content"]
+            if r["msg_type"] == "link":
+                content = format_link_context_text(parse_link_metadata_json(r["link_meta_json"])) or "[链接消息]"
+            elif r["msg_type"] == "image" and not content.strip():
+                content = "[图片消息]"
+            preview = {
+                "time": _epoch_to_utc8(r["created_at_epoch"]).strftime("%m-%d %H:%M"),
+                "content": content, "attachment_id": r["attachment_id"], "fetch_status": r["fetch_status"],
+            }
+            if r["historical"]:
+                preview["historical"] = True
+            previews[r["case_id"]] = preview
+        return previews
 
     def list_librarian_inbox(
         self,
@@ -4944,7 +4988,8 @@ class SupportStore:
                 FROM inbound_events AS ie
                 LEFT JOIN staff_cases AS sc ON sc.case_id = ie.staff_case_id
                   AND sc.account_id = ie.account_id AND sc.reader_id = ie.reader_id
-                LEFT JOIN staff_cases AS linked ON linked.case_id = {_INBOX_ACTIVE_CASE_SQL}
+                LEFT JOIN staff_cases AS linked ON linked.case_id = CASE WHEN ie.ignored_at_epoch IS NULL
+                    THEN {_INBOX_ACTIVE_CASE_SQL} ELSE {_INBOX_IGNORED_CASE_SQL} END
                 WHERE {' AND '.join(clauses)}
                 ORDER BY ie.seq DESC
                 LIMIT ? OFFSET ?
@@ -5093,7 +5138,9 @@ class SupportStore:
                         if profile is not None:
                             reply.update(profile)
 
-            previews = self._ignore_previews_locked({r["ignore_case_id"] for r in rows if r["ignore_version"]})
+            previews = self._ignore_previews_locked({
+                r["ignore_case_id"] for r in rows if r["ignore_version"] and r["ignored_at_epoch"] is None
+            })
             quota_cache: dict[tuple[str, str], dict[str, Any]] = {}
             results: list[dict[str, Any]] = []
             for row in rows:
@@ -9031,7 +9078,8 @@ class SupportStore:
                 ).fetchone()
                 if row is None:
                     return None
-                if row["feedback_id"] is None and self._event_case_ids_locked(int(seq)):
+                case_ids = self._event_case_ids_locked(int(seq))
+                if case_ids is None or (case_ids and row["feedback_id"] is None):
                     return None
                 content = str(row["content"] or "").strip()
                 if str(row["filter_category"] or "").strip().lower() == "gray_enroll" or not content:
@@ -9240,13 +9288,9 @@ class SupportStore:
         """Create (or restore) an open `staff_todo` case for an inbound text event."""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            if expected_department is not None and not self.can_access_inbox_event(
-                seq, expected_department, write=True
-            ):
-                return None
             row = self._conn.execute(
                 """
-                SELECT seq, account_id, reader_id, msg_type, content, filter_category, batch_id, staff_case_id
+                SELECT seq, account_id, reader_id, msg_type, content, filter_category, batch_id
                 FROM inbound_events
                 WHERE seq = ?
                   AND reader_id <> ''
@@ -9261,12 +9305,17 @@ class SupportStore:
             content = str(row["content"] or "").strip()
             if filter_category == "gray_enroll" or not content:
                 return None
-            now_val = float(self._clock() if now_epoch is None else now_epoch)
-            now_utc = _utc_iso(now_val)
             case_ids = self._event_case_ids_locked(int(seq))
-            if len(case_ids) > 1:
+            if case_ids is None or len(case_ids) > 1:
                 return None
             existing_case_id = case_ids[0] if case_ids else None
+            if expected_department is not None:
+                if existing_case_id is None and expected_department != "circulation":
+                    return None
+                if existing_case_id is not None and not self.can_access_case(existing_case_id, expected_department):
+                    return None
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            now_utc = _utc_iso(now_val)
             with self._conn:
                 if existing_case_id is not None:
                     self._conn.execute(
@@ -9546,10 +9595,10 @@ class SupportStore:
                     f"""
                     SELECT case_id, account_id, reader_id, case_kind, status, summary, latest_message,
                            created_at_epoch, updated_at_epoch, closed_at_utc, resolution_note, closed_by,
-                           department, campus, needs_campus, transfer_version,
+                           department, campus, needs_campus, transfer_version, {_IGNORE_VERSION_SQL},
                            EXISTS (SELECT 1 FROM ({self._CONFIRMED_STAFF_TEXT_SQL}) AS reply
-                                   WHERE reply.case_id = staff_cases.case_id) AS has_confirmed_reply
-                    FROM staff_cases
+                                   WHERE reply.case_id = linked.case_id) AS has_confirmed_reply
+                    FROM staff_cases AS linked
                     WHERE status IN ('replied', 'closed', 'ignored') AND (? IS NULL OR department = ?)
                     ORDER BY updated_at_epoch DESC, case_id DESC
                     LIMIT ? OFFSET ?
@@ -9851,6 +9900,7 @@ class SupportStore:
                         "transfers": transfers_by_case.get(cid, []),
                         "status": row_status,
                         "has_confirmed_reply": bool(row["has_confirmed_reply"]),
+                        "ignore_version": row["ignore_version"],
                         "summary": str(row["summary"]),
                         "latest_message": str(row["latest_message"]),
                         "created_at_utc8": created_dt.strftime("%Y-%m-%d %H:%M"),
@@ -10578,17 +10628,34 @@ class SupportStore:
             ).fetchone()
             return row is not None and (department is None or bool(department) and row["department"] == department)
 
-    def _event_case_ids_locked(self, event_seq: int) -> list[int]:
+    def _event_case_ids_locked(self, event_seq: int) -> list[int] | None:
+        """Return linked case IDs, or None if any link has invalid ownership."""
         rows = self._conn.execute(
-            """SELECT staff_case_id AS case_id FROM inbound_events WHERE seq = ? AND staff_case_id IS NOT NULL
-               UNION SELECT case_id FROM staff_cases WHERE source_event_seq = ?
-               UNION SELECT case_id FROM staff_case_messages WHERE event_seq = ?
-               UNION SELECT mb.staff_case_id FROM inbound_events ie
-                     JOIN merge_batches mb ON mb.batch_id = ie.batch_id
-                     WHERE ie.seq = ? AND mb.staff_case_id IS NOT NULL""",
-            (event_seq, event_seq, event_seq, event_seq),
-        ).fetchall()
-        return [int(row["case_id"]) for row in rows]
+            """WITH target_event AS (
+                   SELECT account_id, reader_id, batch_id, staff_case_id FROM inbound_events WHERE seq = :seq
+               ), event_batch AS (
+                   SELECT mb.staff_case_id,
+                          (mb.account_id, mb.reader_id) IS (ie.account_id, ie.reader_id) AS same_owner
+                   FROM target_event AS ie LEFT JOIN merge_batches AS mb ON mb.batch_id = ie.batch_id
+                   WHERE ie.batch_id IS NOT NULL
+               ), case_links(case_id) AS (
+                   SELECT staff_case_id FROM target_event WHERE staff_case_id IS NOT NULL
+                   UNION SELECT case_id FROM staff_cases WHERE source_event_seq = :seq
+                   UNION SELECT case_id FROM staff_case_messages WHERE event_seq = :seq
+                   UNION SELECT staff_case_id FROM event_batch WHERE staff_case_id IS NOT NULL
+               )
+               SELECT links.case_id, (sc.account_id, sc.reader_id) IS (ie.account_id, ie.reader_id) AS same_owner
+               FROM case_links AS links CROSS JOIN target_event AS ie
+               LEFT JOIN staff_cases AS sc ON sc.case_id = links.case_id
+               UNION ALL SELECT NULL, 0 FROM event_batch WHERE NOT same_owner""",
+            {"seq": event_seq},
+        )
+        ids = []
+        for row in rows:
+            if not row["same_owner"]:
+                return None
+            ids.append(int(row["case_id"]))
+        return ids
 
     def can_access_inbox_event(self, event_seq: int, department: str | None, *, write: bool = False) -> bool:
         with self._lock:
@@ -10598,9 +10665,13 @@ class SupportStore:
             ).fetchone()
             if event is None:
                 return False
-            if not write or department is None:
+            if not write:
                 return True
             ids = self._event_case_ids_locked(event_seq)
+            if ids is None:
+                return False
+            if department is None:
+                return True
             if not ids:
                 return department == "circulation"
             return all(self.can_access_case(case_id, department) for case_id in ids)
@@ -10638,7 +10709,10 @@ class SupportStore:
             if row["case_id"] is not None:
                 case_ids.add(int(row["case_id"]))
             if row["event_seq"] is not None:
-                case_ids.update(self._event_case_ids_locked(int(row["event_seq"])))
+                event_case_ids = self._event_case_ids_locked(int(row["event_seq"]))
+                if event_case_ids is None:
+                    return False
+                case_ids.update(event_case_ids)
             if case_ids:
                 return all(self.can_access_case(case_id, department) for case_id in case_ids)
             return department == "circulation" and row["event_seq"] is not None
@@ -10714,7 +10788,7 @@ class SupportStore:
                 or self.retention_seconds > 0 and event["received_at_epoch"] < now_val - self.retention_seconds):
                 return None
             case_ids = self._event_case_ids_locked(event_seq)
-            if len(case_ids) > 1:
+            if case_ids is None or len(case_ids) > 1:
                 return None
             if case_ids:
                 case_id = case_ids[0]
@@ -10797,7 +10871,7 @@ class SupportStore:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT seq, account_id, reader_id, content, filter_category, received_at_epoch, staff_case_id
+                SELECT seq, account_id, reader_id, content, filter_category, received_at_epoch
                 FROM inbound_events
                 WHERE seq = ?
                   AND reader_id <> ''
@@ -10810,7 +10884,7 @@ class SupportStore:
                 return None
             filter_category = str(row["filter_category"] or "").strip().lower()
             case_ids = self._event_case_ids_locked(event_seq)
-            if len(case_ids) > 1:
+            if case_ids is None or len(case_ids) > 1:
                 return None
             linked = self.get_staff_case_target(case_ids[0]) if case_ids else None
             return {

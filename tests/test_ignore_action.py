@@ -852,10 +852,12 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                         self._submit_ignore(f"{path}/ignore", "inbox", result, **fields)
                         assert_state(status, ignored=status == "ignored")
 
-                self.assertNotIn('name="confirm"', self._get_action_form(f"{path}/restore"))
+                undo_form = self._get_action_form(f"{path}/restore")
+                self.assertNotIn('name="confirm"', undo_form)
                 restored = self.client.request(
                     "POST", f"{path}/restore",
-                    body=urlencode({"view": "inbox"}).encode(), headers=self.lib_headers,
+                    body=urlencode({"view": "inbox", "ignore_version": self._ignore_version(undo_form)}).encode(),
+                    headers=self.lib_headers,
                 )
                 self.assertEqual(restored.status_code, 303)
                 self.assertEqual(restored.headers["location"], "/dashboard/librarian?view=inbox&result=inbox-restored")
@@ -948,9 +950,12 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                     old_forms = self._get_emergency_ignore_forms(case_id, seq)
                     path, version = old_forms[undo_view]
                     self._submit_ignore(path, undo_view, f"{prefix}ignored", confirm="yes", ignore_version=version)
+                    undo = path.removesuffix("/ignore") + "/restore"
+                    undo_form = self._get_action_form(undo, view=undo_view + "&show=all")
                     restored = self.client.request(
-                        "POST", path.removesuffix("/ignore") + "/restore",
-                        body=urlencode({"view": undo_view}).encode(), headers=self.lib_headers,
+                        "POST", undo,
+                        body=urlencode({"view": undo_view, "ignore_version": self._ignore_version(undo_form)}).encode(),
+                        headers=self.lib_headers,
                     )
                     self.assertEqual(restored.status_code, 303)
                     self.assertEqual(
@@ -962,6 +967,23 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                     path, version = self._get_emergency_ignore_forms(case_id, seq)[fresh_view]
                     self._submit_ignore(path, fresh_view, result, confirm="yes", ignore_version=version)
                     self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
+                    self._submit_ignore(undo, undo_view, "restore-stale", ignore_version=self._ignore_version(undo_form))
+                    self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
+
+    def test_restore_forms_expire_after_backup_restore(self) -> None:
+        case_id, seq = self._ingest_emergency("undo_backup")
+        path, version = self._get_emergency_ignore_forms(case_id, seq)["cases"]
+        self._submit_ignore(path, "cases", "ignored", confirm="yes", ignore_version=version)
+        backup = self.root / "ignored.db"
+        self.store.export_sqlite_backup(backup)
+        for view, target in (("cases", case_id), ("inbox", seq)):
+            undo = f"/dashboard/librarian/{view}/{target}/restore"
+            old = self._ignore_version(self._get_action_form(undo, view=view + "&show=all"))
+            self.store.restore_from_sqlite(backup)
+            self._submit_ignore(undo, view, "restore-stale")
+            self._submit_ignore(undo, view, "restore-stale", ignore_version=old)
+            self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
+            self.assertTrue(self.store.list_librarian_inbox()[0]["ignored"])
 
     def test_old_ignore_forms_stay_stale_after_same_backup_restore(self) -> None:
         case_id, seq = self._ingest_emergency("r_backup")
@@ -1140,26 +1162,21 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                         {source_seq: source_ignored, foreign.seq: foreign_ignored},
                     )
 
-                form = self._get_action_form(f"/dashboard/librarian/inbox/{foreign.seq}/ignore")
-                self.assertNotIn("我被反锁在三楼了", form)
-                self.assertNotIn('name="confirm"', form)
-                version = self._ignore_version(self._get_action_form(
-                    f"/dashboard/librarian/cases/{case_id}/ignore", view="cases",
-                ))
-
-                self.store.ignore_inbox_event(foreign.seq)
-                assert_state("open", foreign_ignored=True)
-                self.store.restore_ignored_inbox_event(foreign.seq)
-                self.store.ignore_staff_case(case_id, ignore_version=version)
+                page = self.client.request("GET", "/dashboard/librarian?view=inbox", headers=self.lib_headers)
+                self.assertEqual(page.status_code, 200)
+                self.assertNotIn(f'action="/dashboard/librarian/inbox/{foreign.seq}/ignore"', page.text)
+                self.assertIsNone(self.store.list_librarian_inbox()[0]["ignore_preview"])
+                self.assertIsNone(self.store.ignore_inbox_event(foreign.seq))
+                assert_state("open")
+                path, version = self._get_emergency_ignore_forms(case_id, source_seq)["cases"]
+                self._submit_ignore(path, "cases", "ignored", confirm="yes", ignore_version=version)
+                self.assertIsNone(self.store.restore_ignored_inbox_event(foreign.seq))
                 assert_state("ignored", source_ignored=True)
-
-                self.store.ignore_inbox_event(foreign.seq)
-                assert_state("ignored", source_ignored=True, foreign_ignored=True)
-                self.store.restore_ignored_inbox_event(foreign.seq)
-                assert_state("ignored", source_ignored=True)
-
-                self.store.ignore_inbox_event(foreign.seq)
-                self.store.restore_ignored_staff_case(case_id)
+                with self.store._conn:
+                    self.store._conn.execute("UPDATE inbound_events SET ignored_at_epoch = ? WHERE seq = ?",
+                                             (self.now, foreign.seq))
+                undo = self._get_action_form(f"/dashboard/librarian/cases/{case_id}/restore", view="cases&show=all")
+                self.store.restore_ignored_staff_case(case_id, ignore_version=self._ignore_version(undo))
                 assert_state("open", foreign_ignored=True)
 
     def test_inbox_ignore_restore_and_permission_enforcement(self) -> None:
@@ -1214,6 +1231,101 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
         self.assertEqual(restored.status_code, 303)
         self.assertEqual(restored.headers["location"], "/dashboard/librarian?view=inbox&result=inbox-restored")
         self.assertFalse(self.store.list_librarian_inbox()[0]["ignored"])
+
+    def test_urgent_case_preview_excludes_text_merged_into_native_link(self) -> None:
+        reader_id = "r_link_preview"
+        earlier = "这个页面打不开"
+        title = "图书馆座位预约指南"
+        text = self._ingest_preview_text(reader_id, "link-preview-text", earlier)
+        assert text.batch is not None
+        self.now += 1
+        link = self.store.ingest_event(
+            {
+                "transport": "cloud", "to_user": "gh_lib", "from_user": reader_id,
+                "msg_type": "link", "msg_id": "link-preview-card", "content": "",
+                "raw_body": (
+                    f"<xml><MsgType>link</MsgType><Title>{title}</Title>"
+                    "<Url>https://example.com/seat-guide</Url></xml>"
+                ),
+            },
+            classify_message("link", ""),
+        )
+        outcome = self.store.flush_batch(text.batch.batch_id)
+        assert outcome is not None
+        self.assertEqual(outcome.event_seqs[-1], link.seq)
+        merged = outcome.batch.merged_text or ""
+        self.assertIn(earlier, merged)
+        case = self.store.create_staff_case(
+            account_id="gh_lib", reader_id=reader_id, summary=earlier, latest_message=merged,
+            source_batch_id=text.batch.batch_id, source_event_seq=link.seq, case_kind="emergency",
+        )
+        assert case is not None
+
+        for view, target in (("cases", case.case_id), ("inbox", text.seq)):
+            with self.subTest(view=view):
+                form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
+                self.assertIn(title, form)
+                self.assertNotIn(earlier, form)
+
+    def test_case_preview_without_staff_case_messages_prefers_original_inbox(self) -> None:
+        case_id, seq = self._ingest_emergency("r_backup_original")
+        summary = "门锁故障，等待维修。"
+        backup = self.root / "without-case-messages.db"
+        self.store.export_sqlite_backup(backup)
+        with sqlite3.connect(backup) as conn:
+            conn.execute("DROP TABLE staff_case_messages")
+            conn.execute(
+                "UPDATE staff_cases SET summary = ?, latest_message = ? WHERE case_id = ?",
+                (summary, summary, case_id),
+            )
+        conn.close()
+        self.store.restore_from_sqlite(backup)
+
+        for view, target in (("cases", case_id), ("inbox", seq)):
+            with self.subTest(view=view):
+                form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
+                self.assertIn("我被反锁在三楼了", form)
+                self.assertNotIn(summary, form)
+                self.assertNotIn("历史工单摘要", form)
+
+    def test_case_preview_without_original_inbox_shows_historical_summary(self) -> None:
+        case_id, seq = self._ingest_emergency("r_backup_summary")
+        backup = self.root / "summary-only.db"
+        self.store.export_sqlite_backup(backup)
+        with sqlite3.connect(backup) as conn:
+            conn.execute("DROP TABLE staff_case_messages")
+            conn.execute("DELETE FROM inbound_events WHERE seq = ?", (seq,))
+        conn.close()
+        self.store.restore_from_sqlite(backup)
+
+        form = self._get_action_form(f"/dashboard/librarian/cases/{case_id}/ignore", view="cases")
+        self.assertIn("历史工单摘要", form)
+        self.assertIn("我被反锁在三楼了", form)
+        self.assertNotIn("最新读者留言", form)
+
+    def test_case_preview_shows_expired_image_notice(self) -> None:
+        reader_id = "r_expired_preview"
+        case_id, seq = self._ingest_emergency(reader_id)
+        self.now += 1
+        image = self.store.ingest_event(
+            {
+                "transport": "cloud", "to_user": "gh_lib", "from_user": reader_id,
+                "msg_type": "image", "msg_id": "expired-preview-image", "content": "",
+                "raw_body": '{"MediaId":"expired_preview_image"}',
+            },
+            classify_message("image", ""),
+        )
+        assert image.pending_media_attachment_id is not None
+        self.assertTrue(self.store.update_media_attachment_fetched(
+            image.pending_media_attachment_id, status="expired",
+        ))
+
+        for view, target in (("cases", case_id), ("inbox", seq)):
+            with self.subTest(view=view):
+                form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
+                self.assertIn("[图片消息]", form)
+                self.assertIn("图片已过期或未随备份恢复", form)
+                self.assertNotIn("图片加载失败", form)
 
 
 if __name__ == "__main__":

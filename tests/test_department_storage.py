@@ -94,6 +94,83 @@ class DepartmentStorageTests(unittest.TestCase):
         self.assertEqual(batch.route_stage, "staff_case_appended")
         self.assertNotEqual(batch.generation, original_generation)
 
+    def test_inbox_case_links_reject_account_or_reader_mismatch(self):
+        links = {
+            "direct": "UPDATE inbound_events SET staff_case_id = :case WHERE seq = :event",
+            "source": "UPDATE staff_cases SET source_event_seq = :event WHERE case_id = :case",
+            "message": "UPDATE staff_case_messages SET event_seq = :event WHERE case_id = :case",
+            "batch": "UPDATE merge_batches SET staff_case_id = :case WHERE batch_id = :batch",
+        }
+        for link, sql in links.items():
+            for mismatch in ("account_id", "reader_id"):
+                with self.subTest(link=link, mismatch=mismatch):
+                    reader = f"{link}-{mismatch}"
+                    event = self.store.ingest_event(
+                        {"to_user": "library", "from_user": reader, "msg_type": "text",
+                         "msg_id": reader, "content": "需要帮助"},
+                        FilterDecision(category="question", reason="question", normalized_text="需要帮助"),
+                    )
+                    case = self.store.create_staff_case(account_id="library", reader_id=reader, summary="问题")
+                    self.assertIsNotNone(self.store.transfer_staff_case(
+                        case.case_id, expected_department="circulation", target_department="technology", actor="alice",
+                    ))
+                    with self.store._conn as conn:
+                        conn.execute(sql, {"case": case.case_id, "event": event.seq, "batch": event.batch.batch_id})
+                    self.assertTrue(self.store.can_access_inbox_event(event.seq, "technology", write=True))
+                    self.assertTrue(self.store.can_access_inbox_event(event.seq, None, write=True))
+                    self.assertFalse(self.store.can_access_inbox_event(event.seq, "circulation", write=True))
+                    self.assertEqual(self.store.get_inbox_event_target(event.seq)["staff_case_id"], case.case_id)
+                    self.assertIsNotNone(self.store.ignore_staff_case(case.case_id, expected_department="technology"))
+                    with self.store._conn as conn:
+                        conn.execute(f"UPDATE staff_cases SET {mismatch} = 'foreign' WHERE case_id = ?", (case.case_id,))
+                    before = self.store.get_staff_case_target(case.case_id)
+                    self.assertTrue(self.store.can_access_inbox_event(event.seq, "circulation"))
+                    self.assertIsNone(self.store.get_inbox_event_target(event.seq))
+                    for department in ("circulation", "technology", None):
+                        self.assertFalse(self.store.can_access_inbox_event(event.seq, department, write=True))
+                        self.assertIsNone(self.store.escalate_inbound_event_to_staff_case(
+                            event.seq, expected_department=department,
+                        ))
+                    for department in ("technology", None):
+                        self.assertIsNone(self.store.transfer_inbox_event(
+                            event.seq, expected_department=department, target_department="circulation",
+                            actor="alice", reason="退回", is_admin=department is None,
+                        ))
+                    self.assertEqual(self.store.get_staff_case_target(case.case_id), before)
+                    self.assertEqual(self.store.list_staff_cases(status="open"), [])
+
+    def test_inbox_foreign_batch_rejects_writes_even_with_valid_direct_case_link(self):
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                reader = f"reader-{linked}"
+                event = self.store.ingest_event(
+                    {"to_user": "library", "from_user": reader, "msg_type": "text",
+                     "msg_id": reader, "content": "需要帮助"},
+                    FilterDecision(category="question", reason="question", normalized_text="需要帮助"),
+                )
+                case_id = None
+                if linked:
+                    case_id = self.store.create_staff_case(
+                        account_id="library", reader_id=reader, summary="问题", source_event_seq=event.seq,
+                    ).case_id
+                with self.store._conn as conn:
+                    conn.execute(
+                        "UPDATE merge_batches SET reader_id = ?, staff_case_id = ? WHERE batch_id = ?",
+                        (f"foreign-{linked}", case_id, event.batch.batch_id),
+                    )
+                self.assertFalse(self.store.can_access_inbox_event(event.seq, None, write=True))
+                self.assertIsNone(self.store.get_inbox_event_target(event.seq))
+                self.assertIsNone(self.store.convert_inbound_event_to_feedback(event.seq))
+                self.assertIsNone(self.store.escalate_inbound_event_to_staff_case(event.seq))
+                self.assertIsNone(self.store.transfer_inbox_event(
+                    event.seq, expected_department=None, target_department="technology", actor="alice", is_admin=True,
+                ))
+                self.assertEqual(self.store.list_feedbacks(), [])
+                self.assertEqual([case["case_id"] for case in self.store.list_staff_cases()],
+                                 [case_id] if linked else [])
+                if linked:
+                    self.assertEqual(self.store.get_staff_case_target(case_id)["department"], "circulation")
+
     def test_scoped_queue_notifications_and_stale_mutations(self):
         private = self.store.create_staff_case(account_id="library", reader_id="reader1", summary="仅技术部可见")
         other = self.store.create_staff_case(account_id="library", reader_id="reader2", summary="仅流通部可见")

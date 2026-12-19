@@ -768,6 +768,8 @@ def _render_case_controls(
             actions.append(_inbox_operation(key, "ignore", ignore_label, ignore_form))
     elif closed_status == "ignored":
         if can_close:
+            if case.get("ignore_version"):
+                state_inputs += f'<input type="hidden" name="ignore_version" value="{escape_html(case["ignore_version"])}">'
             actions.append(_inbox_operation(key, "restore", "恢复待办", _render_restore_case_form(safe_id, state_inputs)))
     elif can_draft_preset and case.get("has_confirmed_reply"):
         actions.append(_inbox_operation(key, "draft-preset", "生成模板草稿", _render_draft_preset_form(safe_id, state_inputs)))

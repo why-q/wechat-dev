@@ -967,7 +967,8 @@ def _emergency_ignore_confirmation(row: Mapping[str, Any]) -> str:
     if preview:
         text = preview["content"]
         summary = text if len(text) <= 120 else text[:120] + "…"
-        detail = f'<p class="panel-note">最新读者留言 · {escape_html(preview["time"])}<br>{escape_html(summary)}</p>'
+        label = "历史工单摘要" if preview.get("historical") else f'最新读者留言 · {escape_html(preview["time"])}'
+        detail = f'<p class="panel-note">{label}<br>{escape_html(summary)}</p>'
         if len(text) > 120:
             detail += f'<details><summary>查看完整留言</summary><p class="panel-note">{escape_html(text)}</p></details>'
         if preview["fetch_status"] == "ready":
@@ -977,6 +978,8 @@ def _emergency_ignore_confirmation(row: Mapping[str, Any]) -> str:
             )
         elif preview["fetch_status"] == "pending":
             detail += '<p class="panel-note">图片加载中，请关闭弹窗，稍后刷新页面再打开核实。</p>'
+        elif preview["fetch_status"] == "expired":
+            detail += '<p class="panel-note">图片已过期或未随备份恢复，请通过其他方式核实。</p>'
         elif preview["attachment_id"] is not None:
             detail += '<p class="panel-note">图片加载失败，请通过其他方式核实。</p>'
     return (
@@ -1014,9 +1017,11 @@ def _render_inbox_ignore_control(
     ignored = bool(row.get("ignored"))
     action = "restore" if ignored else "ignore"
     label = "撤销忽略" if ignored else "忽略"
-    version = "" if ignored else str(row.get("ignore_version") or "")
+    version = str(row.get("ignore_version") or "")
     if ignored:
-        note = "撤销后，这条私信会恢复为原来的处理状态。"
+        if version:
+            state_inputs += f'<input type="hidden" name="ignore_version" value="{escape_html(version)}">'
+        note = "撤销后，关联的紧急工单将恢复为待办。" if version else "撤销后，这条私信会恢复为原来的处理状态。"
     elif version:
         note = "忽略这条私信会同时将关联的紧急工单移出待办。此操作不会发送微信消息。"
     else:
@@ -1025,7 +1030,7 @@ def _render_inbox_ignore_control(
         seq, action, label,
         f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/{action}">'
         f'{state_inputs}<p class="panel-note">{note}</p>'
-        f'{_emergency_ignore_confirmation(row) if version else ""}'
+        f'{_emergency_ignore_confirmation(row) if version and not ignored else ""}'
         f'<button class="button button--xs" type="submit">确认{label}</button></form>',
     )
 

@@ -3979,6 +3979,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "transferred": ("工单已转派，原处理状态保持不变。", "info"),
     "inbox-ignored": ("私信已标记忽略（无需回复）。", "info"),
     "ignore-stale": ("未忽略。工单或留言已更新，请查看最新消息后重新确认。", "error"),
+    "restore-stale": ("未撤销忽略。请核对最新工单状态后再操作。", "error"),
     "inbox-restored": ("已撤销该条私信的忽略标记。", "info"),
     "inbox-to-feedback": ("已转入「意见反馈看板」。", "info"),
     "inbox-to-feedback-sent": ("已转入「意见反馈看板」并向读者补发反馈回执。", "info"),
@@ -7469,10 +7470,14 @@ def create_dashboard_router(
         target = store.get_staff_case_target(case_id)
         if target is None or target.get("status") != "ignored" or (not principal.is_admin and not store.can_access_case(case_id, principal.department or "")):
             return _redirect_librarian("not-found", **redir_kw)
-        restored = store.apply_to_history(
-            epoch, store.restore_ignored_staff_case, case_id,
-            expected_department=None if principal.is_admin else (principal.department or ""),
-        )
+        try:
+            restored = store.apply_to_history(
+                epoch, store.restore_ignored_staff_case, case_id,
+                ignore_version=form.get("ignore_version"),
+                expected_department=None if principal.is_admin else (principal.department or ""),
+            )
+        except (IgnoreConfirmationRequired, StaleIgnoreConfirmation):
+            return _redirect_librarian("restore-stale", **redir_kw)
         if restored is None or restored.status != "open":
             return _redirect_librarian("not-found", **redir_kw)
         log_info(
@@ -7563,10 +7568,14 @@ def create_dashboard_router(
         if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
             return _plain_error(404, "not found")
 
-        result = store.apply_to_history(
-            epoch, store.restore_ignored_inbox_event, event_seq,
-            expected_department=None if principal.is_admin else (principal.department or ""),
-        )
+        try:
+            result = store.apply_to_history(
+                epoch, store.restore_ignored_inbox_event, event_seq,
+                ignore_version=form.get("ignore_version"),
+                expected_department=None if principal.is_admin else (principal.department or ""),
+            )
+        except (IgnoreConfirmationRequired, StaleIgnoreConfirmation):
+            return _redirect_librarian("restore-stale", **redir_kw)
         if result is None:
             return _redirect_librarian("not-found", **redir_kw)
         log_info(
