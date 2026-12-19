@@ -343,17 +343,28 @@ _STAFF_REPLY_VISIBLE_SQL = f"""(
 )"""
 
 
+# Legacy greetings lack a run ID. As in the flow view, the first matching reply
+# belongs to the direct greeting, not to a later batch with the same numeric ID.
+_INBOX_DIRECT_GREETING_SQL = """(o.outbox_run_id IS NULL AND NOT EXISTS (
+    SELECT 1 FROM outbound_replies prior
+    WHERE prior.trigger_kind = 'greeting' AND prior.trigger_ref_id = o.trigger_ref_id
+      AND prior.account_id = o.account_id AND prior.reader_id = o.reader_id
+      AND prior.outbox_run_id IS NULL AND prior.reply_id < o.reply_id
+))"""
 _INBOX_AUTO_REPLY_MATCH_SQL = (
     "o.account_id = ie.account_id "
     "AND o.reader_id = ie.reader_id "
     "AND o.trigger_kind NOT IN ('staff_dashboard_reply', 'staff_case_reply', 'staff_feedback_receipt') "
     "AND ("
-    f"(ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id) "
+    f"(ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id "
+    f"AND (o.trigger_kind <> 'greeting' OR NOT {_INBOX_DIRECT_GREETING_SQL} OR NOT EXISTS ("
+    "SELECT 1 FROM inbound_events g WHERE g.seq = o.trigger_ref_id AND g.account_id = o.account_id "
+    "AND g.reader_id = o.reader_id AND g.batch_id IS NULL AND g.filter_category = 'greeting'))) "
     f"OR (ie.staff_case_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.staff_case_id AND o.created_at_epoch >= ie.received_at_epoch) "
     f"OR (ie.staff_case_id IS NULL AND ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id AND o.created_at_epoch >= ie.received_at_epoch AND NOT EXISTS (SELECT 1 FROM staff_cases sc WHERE sc.case_id = o.trigger_ref_id AND sc.account_id = o.account_id AND sc.reader_id = o.reader_id AND sc.created_at_epoch <= o.created_at_epoch AND sc.updated_at_epoch >= ie.received_at_epoch)) "
     "OR (ie.feedback_id IS NOT NULL AND o.trigger_kind = 'feedback' AND o.trigger_ref_id = ie.feedback_id) "
     "OR (o.trigger_kind = 'gray_enroll' AND o.trigger_ref_id = ie.seq)"
-    "OR (o.trigger_kind = 'greeting' AND ie.batch_id IS NULL AND o.trigger_ref_id = ie.seq)"
+    f"OR (o.trigger_kind = 'greeting' AND ie.batch_id IS NULL AND o.trigger_ref_id = ie.seq AND {_INBOX_DIRECT_GREETING_SQL})"
     ")"
 )
 # A case or batch can span multiple messages. Anchor each draft at generation time,
@@ -417,7 +428,7 @@ _INBOX_GROUP_STAFF_REPLY_MATCH_SQL = _inbox_staff_reply_match_sql(grouped=True)
 
 
 def _inbox_sent_reply_sql(match_sql: str) -> str:
-    return f"EXISTS (SELECT 1 FROM outbound_replies AS o WHERE o.status = 'sent' AND {match_sql})"
+    return f"EXISTS (SELECT 1 FROM outbound_replies AS o INDEXED BY idx_outbound_reader_time WHERE o.status = 'sent' AND {match_sql})"
 
 
 def _append_inbox_filter_clauses(clauses: list[str], inbox_filter: str, *, grouped: bool = False) -> None:
@@ -450,6 +461,67 @@ def _inbox_group_ctes(clauses: list[str], inbox_filter: str) -> str:
         GROUP BY valid_batch_id, unbatched_seq
         {"HAVING MAX(visible)" if visible else ""}
     )"""
+
+
+_INBOX_SESSION_SECONDS = 24 * 3600
+
+
+def _inbox_session_ctes(clauses: list[str], inbox_filter: str) -> str:
+    """Group retained reader turns for display only; never change their operation scope."""
+    visible: list[str] = []
+    _append_inbox_filter_clauses(visible, inbox_filter, grouped=True)
+    visibility = " AND ".join(visible) or "1"
+    # Replies belong to the message they answer. A delayed reply on an older thread
+    # must not extend a newer one. Only check for bridging replies after a 24h gap.
+    return f"""WITH RECURSIVE turns AS (
+        SELECT ie.seq, ie.account_id, ie.reader_id, ie.received_at_epoch,
+               COALESCE(mb.batch_id, -ie.seq) AS batch_key, ({visibility}) AS visible,
+               LEAD(ie.seq) OVER reader AS next_seq,
+               LAG(ie.received_at_epoch) OVER reader AS previous_time
+        FROM inbound_events ie LEFT JOIN merge_batches mb ON mb.batch_id = ie.batch_id
+          AND mb.account_id = ie.account_id AND mb.reader_id = ie.reader_id
+        WHERE {' AND '.join(clauses)}
+        WINDOW reader AS (PARTITION BY ie.account_id, ie.reader_id ORDER BY ie.seq)
+    ), session_reply_anchors AS (
+        SELECT o.reply_id, MAX(ie.seq) AS seq
+        FROM turns t JOIN inbound_events ie ON ie.seq = t.seq
+        JOIN outbound_replies o ON o.account_id = ie.account_id AND o.reader_id = ie.reader_id
+          AND {_INBOX_REPLY_SNAPSHOT_SQL} AND (
+            o.outbox_event_seq = ie.seq OR (o.outbox_event_seq IS NULL AND (
+                (o.trigger_kind IN ('staff_dashboard_reply', 'staff_feedback_receipt') AND o.trigger_ref_id = ie.seq)
+                OR (o.trigger_kind = 'staff_case_reply' AND o.trigger_ref_id IN ({_EVENT_CASE_LINKS_SQL}))
+                OR ({_INBOX_VALID_BATCH_SQL} AND {_INBOX_AUTO_REPLY_MATCH_SQL})
+            ))
+          )
+        GROUP BY o.reply_id
+    ), sent AS MATERIALIZED (
+        SELECT a.seq, o.created_at_epoch, o.account_id, o.reader_id
+        FROM session_reply_anchors a JOIN outbound_replies o USING(reply_id) WHERE o.status = 'sent'
+    ), activity AS (
+        SELECT seq, MAX(ts) AS last_exchange FROM (
+            SELECT seq, received_at_epoch AS ts FROM turns
+            UNION ALL SELECT seq, created_at_epoch FROM sent
+        ) GROUP BY seq
+    ), chain(seq, next_seq, start_seq) AS (
+        SELECT seq, next_seq, seq FROM turns WHERE previous_time IS NULL
+        UNION ALL
+        SELECT t.seq, t.next_seq, CASE WHEN t.received_at_epoch <= t.previous_time + {_INBOX_SESSION_SECONDS}
+            OR EXISTS (SELECT 1 FROM sent s WHERE s.account_id = t.account_id AND s.reader_id = t.reader_id
+                       AND s.seq BETWEEN chain.start_seq AND chain.seq
+                       AND s.created_at_epoch BETWEEN t.received_at_epoch - {_INBOX_SESSION_SECONDS} AND t.received_at_epoch)
+            THEN chain.start_seq ELSE t.seq END
+        FROM chain JOIN turns t ON t.seq = chain.next_seq
+    ), session_members AS (
+        SELECT t.seq, t.visible, MAX(t.seq) OVER session AS session_seq,
+               MAX(t.seq) OVER (PARTITION BY c.start_seq, t.batch_key) AS batch_seq,
+               MAX(a.last_exchange) OVER session AS activity
+        FROM chain c JOIN turns t ON t.seq = c.seq JOIN activity a ON a.seq = t.seq
+        WINDOW session AS (PARTITION BY c.start_seq)
+    ), inbox_sessions AS (
+        SELECT session_seq, activity FROM session_members GROUP BY session_seq HAVING MAX(visible)
+    )"""
+
+
 _BATCH_HAS_COMPLETION_RECORD_SQL = (
     "("
     "EXISTS (SELECT 1 FROM triage_runs AS tr WHERE tr.batch_id = mb.batch_id) "
@@ -648,7 +720,7 @@ class SupportStore:
         self._lock = threading.RLock()
         self._wal_perms_checked = False
         self._inbox_count_revision: str | None = None
-        self._inbox_counts: dict[tuple[bool, str], int] = {}
+        self._inbox_counts: dict[tuple[bool, bool, str], int] = {}
         self._conn = self._open_connection()
         try:
             self._init_schema()
@@ -938,7 +1010,10 @@ class SupportStore:
                     "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('inbox_count_revision', '0')"
                 )
                 # Keep the revision in the same transaction as writes from any connection.
-                for table in ("inbound_events", "outbound_replies", "staff_cases", "merge_batches", "feedback_records"):
+                for table in (
+                    "inbound_events", "outbound_replies", "staff_cases", "staff_case_messages",
+                    "merge_batches", "feedback_records",
+                ):
                     for operation in ("INSERT", "UPDATE", "DELETE"):
                         self._conn.execute(
                             f"""
@@ -4933,10 +5008,11 @@ class SupportStore:
         hide_auto_replied: bool = False,
         inbox_filter: str | None = None,
         group_batches: bool = False,
+        group_sessions: bool = False,
     ) -> int:
-        """Return total count of retained reader messages or batches matching the inbox filter."""
+        """Count messages, batches or conversations after applying the inbox filter."""
         resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
-        cache_key = (group_batches, resolved_filter)
+        cache_key = (group_sessions, group_batches, resolved_filter)
         with self._lock:
             revision = None
             if self.retention_seconds <= 0 and not self._conn.in_transaction:
@@ -4970,7 +5046,9 @@ class SupportStore:
             if through_seq is not None:
                 clauses.append("ie.seq <= ?")
                 params.append(through_seq)
-            if group_batches:
+            if group_sessions:
+                sql = f"{_inbox_session_ctes(clauses, resolved_filter)} SELECT COUNT(*) FROM inbox_sessions"
+            elif group_batches:
                 sql = f"{_inbox_group_ctes(clauses, resolved_filter)} SELECT COUNT(*) FROM inbox_groups"
             else:
                 _append_inbox_filter_clauses(clauses, resolved_filter)
@@ -5078,8 +5156,10 @@ class SupportStore:
         inbox_filter: str | None = None,
         department: str | None = None,
         group_batches: bool = False,
+        group_sessions: bool = False,
     ) -> list[dict[str, Any]]:
-        """Return retained inbox messages or batches without exposing reader_id."""
+        """Return retained inbox messages, batches or conversations without exposing reader_id."""
+        group_batches = group_batches or group_sessions
         bounded = max(1, min(limit, 200))
         safe_offset = max(0, int(offset))
         resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
@@ -5102,7 +5182,22 @@ class SupportStore:
                 clauses.append("ie.seq <= ?")
                 params.append(through_seq)
             prefix = group_fields = ""
-            if group_batches:
+            if group_sessions:
+                cursor = ""
+                if before is not None:
+                    cursor = """WHERE (activity, session_seq) < (COALESCE((
+                        SELECT MAX(activity) FROM session_members WHERE session_seq = ?
+                    ), 1e99), ?)"""
+                    params.extend((before, before))
+                prefix = f"""{_inbox_session_ctes(clauses, resolved_filter)}, page AS (
+                    SELECT * FROM inbox_sessions {cursor}
+                    ORDER BY activity DESC, session_seq DESC LIMIT ? OFFSET ?
+                )"""
+                source = """page JOIN session_members AS member ON member.session_seq = page.session_seq
+                    JOIN inbound_events AS ie ON ie.seq = member.seq"""
+                group_fields = ", page.session_seq, page.activity, member.batch_seq AS group_seq"
+                tail = "ORDER BY page.activity DESC, page.session_seq DESC, member.batch_seq, ie.seq"
+            elif group_batches:
                 prefix = f"""{_inbox_group_ctes(clauses, resolved_filter)}, page AS (
                     SELECT * FROM inbox_groups
                     {"WHERE group_seq < ?" if before is not None else ""}
@@ -5113,14 +5208,16 @@ class SupportStore:
                 source = """page JOIN inbox_members AS member
                     ON member.valid_batch_id IS page.valid_batch_id AND member.unbatched_seq IS page.unbatched_seq
                     JOIN inbound_events AS ie ON ie.seq = member.seq"""
-                group_fields = f""", page.group_seq,
-                    {_inbox_sent_reply_sql(_INBOX_GROUP_AUTO_REPLY_MATCH_SQL)} AS group_auto_replied,
-                    {_inbox_sent_reply_sql(_INBOX_GROUP_STAFF_REPLY_MATCH_SQL)} AS group_staff_replied"""
+                group_fields = ", page.group_seq"
                 tail = "ORDER BY page.group_seq DESC, ie.seq ASC"
             else:
                 _append_inbox_filter_clauses(clauses, resolved_filter)
                 source = "inbound_events AS ie"
                 tail = f"WHERE {' AND '.join(clauses)} ORDER BY ie.seq DESC LIMIT ? OFFSET ?"
+            if group_batches:
+                group_fields += f""",
+                    {_inbox_sent_reply_sql(_INBOX_GROUP_AUTO_REPLY_MATCH_SQL)} AS group_auto_replied,
+                    {_inbox_sent_reply_sql(_INBOX_GROUP_STAFF_REPLY_MATCH_SQL)} AS group_staff_replied"""
             params.extend((bounded, safe_offset))
             rows = self._conn.execute(
                 f"""
@@ -5227,7 +5324,9 @@ class SupportStore:
                 if int(row["seq"]) not in staff_replied_seqs
                 and (row["batch_id"] is not None or row["staff_case_id"] is not None)
             ]
-            if related_reply_check_seqs:
+            if group_batches:
+                staff_replied_seqs = {int(r["seq"]) for r in rows if r["group_staff_replied"]}
+            elif related_reply_check_seqs:
                 rel_ph = ",".join("?" for _ in related_reply_check_seqs)
                 rel_rows = self._conn.execute(
                     f"""
@@ -5244,16 +5343,6 @@ class SupportStore:
                     related_reply_check_seqs,
                 ).fetchall()
                 staff_replied_seqs.update(int(r["seq"]) for r in rel_rows)
-            if group_batches:
-                staff_replied_seqs = {
-                    int(r["seq"])
-                    for r in self._conn.execute(
-                        f"""SELECT ie.seq FROM inbound_events AS ie
-                            WHERE ie.seq IN ({placeholders})
-                              AND {_inbox_sent_reply_sql(_INBOX_GROUP_STAFF_REPLY_MATCH_SQL)}""",
-                        seqs,
-                    ).fetchall()
-                }
 
             auto_reply_rows = self._conn.execute(
                 f"""
@@ -5401,7 +5490,60 @@ class SupportStore:
                     latest["auto_replies"] = [auto_by_id[rid] for rid in sorted(auto_by_id)]
                     latest["staff_replies"] = [staff_by_id[rid] for rid in sorted(staff_by_id)]
                 grouped_results.append(latest)
+            if group_sessions:
+                return self._inbox_sessions_locked(rows, grouped_results, department)
             return grouped_results
+
+    def _inbox_sessions_locked(
+        self, rows: list[sqlite3.Row], batches: list[dict[str, Any]], department: str | None,
+    ) -> list[dict[str, Any]]:
+        # Keep each batch intact: a session is never a valid target for a write.
+        membership = {row["seq"]: row for row in rows}
+        cases: dict[int, dict[int, dict[str, Any]]] = {}
+        for case in self._conn.execute(
+            f"""SELECT ie.seq, sc.case_id, sc.department, sc.status, sc.case_kind, sc.summary
+                FROM inbound_events ie JOIN staff_cases sc ON sc.case_id IN ({_EVENT_CASE_LINKS_SQL})
+                WHERE ie.seq IN ({','.join('?' for _ in rows)})
+                  AND sc.account_id = ie.account_id AND sc.reader_id = ie.reader_id
+                ORDER BY ie.seq""",
+            tuple(membership),
+        ):
+            session_cases = cases.setdefault(membership[case["seq"]]["session_seq"], {})
+            allowed = department is None or (department and department == case["department"])
+            session_cases.setdefault(case["case_id"], {
+                "seq": case["seq"], "department": case["department"], "status": case["status"],
+                "case_id": case["case_id"] if allowed else None,
+                "case_kind": case["case_kind"] if allowed or (
+                    case["case_kind"] == "emergency" and case["status"] == "open"
+                ) else "",
+                "summary": case["summary"] if allowed else "",
+            })
+
+        by_session: dict[int, list[dict[str, Any]]] = {}
+        for batch in batches:
+            seq = membership[batch["seq"]]["session_seq"]
+            by_session.setdefault(seq, []).append(batch)
+        result = []
+        for seq, turns in by_session.items():
+            handled = auto_handled = True
+            for turn in turns:
+                for item in turn.get("messages") or (turn,):
+                    if not item["ignored"] and not item["auto_replied"]:
+                        auto_handled = False
+                        if not item["staff_replied"]:
+                            handled = False
+            latest = turns[-1]
+            latest.update(
+                session_seq=seq, session_activity=_utc_iso(membership[seq]["activity"]),
+                session_cases=list(cases.get(seq, {}).values()),
+                session_message_count=sum(t["message_count"] for t in turns),
+                session_ignored=all(t["ignored"] for t in turns),
+                session_auto_handled=auto_handled, session_handled=handled,
+            )
+            turns.pop()
+            latest["previous_batches"] = turns
+            result.append(latest)
+        return result
 
     def _clarification_batch_links_locked(
         self, account_id: str, reader_id: str
@@ -5491,36 +5633,36 @@ class SupportStore:
 
     def get_inbox_message_history(
         self, event_seq: int, *, department: str | None = None, include_actions: bool = False,
+        scope: str = "topic",
     ) -> dict[str, Any] | None:
-        """Return sanitized chronological topic history for one retained inbox message.
+        """Return sanitized chronological history for one retained inbox message.
 
-        Includes messages/replies connected by case, clarification chain, or merged
-        batch. Explicit handoffs also include retained reader context from the 48
-        hours before the first request, after the last message of another case.
-        Standalone topics include only their own messages and directly bound replies.
+        Topic history follows case, clarification and batch links, with retained
+        handoff context. Session history instead follows the same sliding window
+        as the inbox, without pruned reader events or internal case notes.
         Never exposes ``reader_id`` or ``account_id`` or raw ``gray_enroll`` text.
         """
+        session_scope = scope == "session"
         with self._lock:
             now = float(self._clock())
             clauses = [
-                "seq = ?",
-                "reader_id <> ''",
-                "LOWER(msg_type) <> 'event'",
-                "event = ''",
-                "(expires_at_epoch IS NULL OR expires_at_epoch > ?)",
+                "ie.reader_id <> ''",
+                "LOWER(ie.msg_type) <> 'event'",
+                "ie.event = ''",
+                "(ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)",
             ]
-            params: list[Any] = [int(event_seq), now]
+            params: list[Any] = [now]
             if self.retention_seconds > 0:
-                clauses.append("received_at_epoch >= ?")
+                clauses.append("ie.received_at_epoch >= ?")
                 params.append(now - self.retention_seconds)
             target = self._conn.execute(
                 f"""
                 SELECT seq, account_id, reader_id, received_at_epoch, received_at_utc,
                        msg_type, content, filter_category, batch_id, staff_case_id, feedback_id
-                FROM inbound_events
-                WHERE {' AND '.join(clauses)}
+                FROM inbound_events AS ie
+                WHERE ie.seq = ? AND {' AND '.join(clauses)}
                 """,
-                tuple(params),
+                (int(event_seq), *params),
             ).fetchone()
             if target is None:
                 return None
@@ -5532,35 +5674,65 @@ class SupportStore:
             seqs: set[int] = {target_seq}
             batch_ids: set[int] = set()
             case_ids: set[int] = set()
-            if target["batch_id"] is not None:
-                batch_ids.add(int(target["batch_id"]))
-            if target["staff_case_id"] is not None:
-                case_ids.add(int(target["staff_case_id"]))
+            session_rows: list[sqlite3.Row] = []
+            if session_scope:
+                session_clauses = [*clauses, "ie.account_id = ?", "ie.reader_id = ?"]
+                session_rows = self._conn.execute(
+                    f"""
+                    {_inbox_session_ctes(session_clauses, INBOX_FILTER_ALL)}
+                    SELECT sm.seq AS event_seq, o.reply_id, o.trigger_kind, o.trigger_ref_id,
+                           o.content, o.delivery_mode, o.status, o.operator_username,
+                           o.msg_type, o.attachment_id, o.created_at_epoch, o.created_at_utc
+                    FROM session_members AS sm
+                    LEFT JOIN session_reply_anchors AS a ON a.seq = sm.seq
+                    LEFT JOIN outbound_replies AS o ON o.reply_id = a.reply_id
+                        AND {_STAFF_REPLY_VISIBLE_SQL}
+                    WHERE sm.session_seq = (SELECT session_seq FROM session_members WHERE seq = ?)
+                    """,
+                    (*params, account_id, reader_id, department, department, target_seq),
+                ).fetchall()
+                seqs = {int(row["event_seq"]) for row in session_rows}
+                if not seqs:
+                    return None
+                # Only the selected message's linked case supplies metadata to the dialog.
+                linked_case = self._conn.execute(
+                    f"""SELECT linked.case_id FROM inbound_events AS ie
+                    {_INBOX_CASE_JOIN_SQL}
+                    WHERE ie.seq = ? AND {_INBOX_VALID_BATCH_SQL}""",
+                    (target_seq,),
+                ).fetchone()
+                if linked_case is not None and linked_case["case_id"] is not None:
+                    case_ids.add(int(linked_case["case_id"]))
+            else:
+                if target["batch_id"] is not None:
+                    batch_ids.add(int(target["batch_id"]))
+                if target["staff_case_id"] is not None:
+                    case_ids.add(int(target["staff_case_id"]))
 
-            # Defense in depth: catch cases referencing target_seq via source_event_seq or staff_case_messages.
-            for crow in self._conn.execute(
-                """
-                SELECT case_id FROM staff_cases
-                WHERE account_id = ? AND reader_id = ? AND source_event_seq = ?
-                UNION
-                SELECT scm.case_id FROM staff_case_messages AS scm
-                JOIN staff_cases AS sc ON sc.case_id = scm.case_id
-                WHERE sc.account_id = ? AND sc.reader_id = ? AND scm.event_seq = ?
-                """,
-                (account_id, reader_id, target_seq, account_id, reader_id, target_seq),
-            ).fetchall():
-                case_ids.add(int(crow["case_id"]))
+                # Defense in depth: catch cases referencing target_seq via source_event_seq or staff_case_messages.
+                for crow in self._conn.execute(
+                    """
+                    SELECT case_id FROM staff_cases
+                    WHERE account_id = ? AND reader_id = ? AND source_event_seq = ?
+                    UNION
+                    SELECT scm.case_id FROM staff_case_messages AS scm
+                    JOIN staff_cases AS sc ON sc.case_id = scm.case_id
+                    WHERE sc.account_id = ? AND sc.reader_id = ? AND scm.event_seq = ?
+                    """,
+                    (account_id, reader_id, target_seq, account_id, reader_id, target_seq),
+                ).fetchall():
+                    case_ids.add(int(crow["case_id"]))
 
             clarify_forward, clarify_backward, clarify_by_orig_batch = (
                 self._clarification_batch_links_locked(account_id, reader_id)
-                if (batch_ids or case_ids)
+                if not session_scope and (batch_ids or case_ids)
                 else ({}, {}, {})
             )
             used_clarification = False
             handoff_context_cases: set[int] = set()
 
-            # Expand linked topics, plus retained context before an explicit handoff.
-            for _ in range(12):
+            # Expand legacy topics only. Session membership is fixed by the CTE.
+            for _ in range(0 if session_scope else 12):
                 before_size = (len(seqs), len(batch_ids), len(case_ids))
 
                 if batch_ids:
@@ -5746,7 +5918,7 @@ class SupportStore:
                         WHERE {' AND '.join(action_clauses)}""",
                     action_params,
                 ).fetchall()
-                previews = self._ignore_previews_locked({
+                previews = {} if session_scope else self._ignore_previews_locked({
                     int(row["ignore_case_id"]) for row in action_rows
                     if row["ignore_case_id"] is not None and row["ignore_version"]
                     and row["ignored_at_epoch"] is None
@@ -5754,6 +5926,8 @@ class SupportStore:
                 for row in action_rows:
                     seq_val = int(row["seq"])
                     unlinked = bool(row["valid_case_links"]) and row["resolved_case_id"] is None
+                    if session_scope and not unlinked:
+                        continue
                     inbox_actions[seq_val] = {
                         "can_manage": unlinked and (department is None or department == "circulation"),
                         "can_feedback": unlinked,
@@ -5850,8 +6024,13 @@ class SupportStore:
                     case_summary = {key: primary_case[key] for key in ("case_id", "department", "status")}
                     if department is None or primary_case["department"] == department:
                         case_info = {key: value for key, value in primary_case.items() if key != "department"}
+                        if session_scope:
+                            case_info.pop("closed_by")
+                            case_info.pop("resolution_note")
+                    elif session_scope:
+                        case_summary.pop("case_id")
 
-                if case_rows_by_id:
+                if case_rows_by_id and not session_scope:
                     valid_cids = sorted(case_rows_by_id)
                     vc_ph = ",".join("?" for _ in valid_cids)
                     case_msg_rows = self._conn.execute(
@@ -5911,7 +6090,18 @@ class SupportStore:
             # 3) AI / system auto replies bound to events or linked cases
             auto_by_id: dict[int, dict[str, Any]] = {}
             auto_anchor_by_id: dict[int, int] = {}
-            if included_seqs:
+            staff_out_rows: list[sqlite3.Row] = []
+            if session_scope:
+                for row in session_rows:
+                    if row["reply_id"] is None:
+                        continue
+                    if row["trigger_kind"] in ("staff_dashboard_reply", "staff_feedback_receipt", "staff_case_reply"):
+                        staff_out_rows.append(row)
+                    else:
+                        rid = int(row["reply_id"])
+                        auto_by_id[rid] = dict(row)
+                        auto_anchor_by_id[rid] = int(row["event_seq"])
+            elif included_seqs:
                 inc_list = sorted(included_seqs)
                 inc_ph = ",".join("?" for _ in inc_list)
                 for arow in self._conn.execute(
@@ -5941,7 +6131,7 @@ class SupportStore:
                     if rid not in auto_by_id:
                         auto_by_id[rid] = dict(arow)
 
-            if case_rows_by_id:
+            if not session_scope and case_rows_by_id:
                 valid_cids = sorted(case_rows_by_id)
                 vc_ph = ",".join("?" for _ in valid_cids)
                 for arow in self._conn.execute(
@@ -5977,7 +6167,7 @@ class SupportStore:
                 if st == "shadow":
                     continue
                 content = str(arow["content"] or "").strip()
-                if not content:
+                if not content and arow.get("attachment_id") is None:
                     continue
                 a_att_id = int(arow["attachment_id"]) if arow.get("attachment_id") is not None else None
                 a_att = auto_att_by_id.get(a_att_id) if a_att_id is not None else None
@@ -5997,7 +6187,7 @@ class SupportStore:
                         "status": st,
                         "trigger_kind": tkind,
                         "operator_username": str(arow["operator_username"] or "").strip(),
-                        "_anchor_seq": auto_anchor_by_id.get(rid, _anchor_seq_for_time(float(arow["created_at_epoch"]))),
+                        "_anchor_seq": auto_anchor_by_id[rid],
                         "_role_order": 1,
                         "_tie_id": rid,
                     }
@@ -6036,14 +6226,14 @@ class SupportStore:
             # 4) Staff replies from outbound_replies + deduplicated staff_case_messages
             staff_clauses: list[str] = []
             staff_params: list[Any] = [account_id, reader_id]
-            if included_seqs:
+            if not session_scope and included_seqs:
                 inc_list = sorted(included_seqs)
                 inc_ph = ",".join("?" for _ in inc_list)
                 staff_clauses.append(
                     f"(trigger_kind IN ('staff_dashboard_reply', 'staff_feedback_receipt') AND trigger_ref_id IN ({inc_ph}))"
                 )
                 staff_params.extend(inc_list)
-            if case_rows_by_id:
+            if not session_scope and case_rows_by_id:
                 valid_cids = sorted(case_rows_by_id)
                 vc_ph = ",".join("?" for _ in valid_cids)
                 staff_params.extend(valid_cids)
@@ -6066,6 +6256,7 @@ class SupportStore:
                     """,
                     (*staff_params, department, department),
                 ).fetchall()
+            if staff_out_rows:
                 staff_att_by_id = self._load_public_attachments_by_ids_locked(
                     int(srow["attachment_id"])
                     for srow in staff_out_rows
@@ -6073,7 +6264,7 @@ class SupportStore:
                 )
                 for srow in staff_out_rows:
                     content = str(srow["content"] or "").strip()
-                    if not content:
+                    if not content and srow["attachment_id"] is None:
                         continue
                     rid = int(srow["reply_id"])
                     tkind = str(srow["trigger_kind"] or "").strip().lower()
@@ -6086,12 +6277,15 @@ class SupportStore:
                     s_att_id = int(srow["attachment_id"]) if srow["attachment_id"] is not None else None
                     s_att = staff_att_by_id.get(s_att_id) if s_att_id is not None else None
                     s_msg_type = str(srow["msg_type"] or "").strip().lower()
-                    anchor = (
-                        tref
-                        if (tkind in {"staff_dashboard_reply", "staff_feedback_receipt"} and tref is not None)
-                        else _anchor_seq_for_time(ts_epoch)
-                    )
-                    if st == "sent":
+                    if session_scope:
+                        anchor = int(srow["event_seq"])
+                    else:
+                        anchor = (
+                            tref
+                            if (tkind in {"staff_dashboard_reply", "staff_feedback_receipt"} and tref is not None)
+                            else _anchor_seq_for_time(ts_epoch)
+                        )
+                    if st == "sent" and not session_scope:
                         sent_staff_dedupe.append(
                             {
                                 "content": content,
@@ -6189,7 +6383,10 @@ class SupportStore:
                 )
             )
             reader_message_count = sum(1 for item in entries if item["role"] == "reader")
-            if case_info is not None:
+            if session_scope:
+                topic_kind = "session"
+                is_new_topic = False
+            elif case_info is not None:
                 topic_kind = "staff_case"
                 is_new_topic = reader_message_count <= 1 and not used_clarification
             elif used_clarification:

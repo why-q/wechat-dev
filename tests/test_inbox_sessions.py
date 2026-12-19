@@ -1,0 +1,119 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from support_backend import SupportStore, classify_message
+
+
+class InboxSessionTests(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.now = 1_800_000_000.0
+        self.store = self.enterContext(SupportStore(Path(temp) / 'inbox.db', clock=lambda: self.now, merge_enabled=True))
+        self.message_id = 0
+
+    def receive(self, text, *, reader='reader', account='library'):
+        self.message_id += 1
+        return self.store.ingest_event({
+            'msg_type': 'text', 'msg_id': str(self.message_id), 'content': text,
+            'from_user': reader, 'to_user': account,
+        }, classify_message('text', text))
+
+    def reply(self, event, *, kind='staff_dashboard_reply', status='sent'):
+        self.store.record_outbound_reply(
+            account_id='library', reader_id='reader', trigger_kind=kind,
+            trigger_ref_id=event.seq, content='您好！', status=status,
+            delivery_mode='shadow' if status == 'shadow' else 'direct_https',
+        )
+
+    def sessions(self, **kwargs):
+        return self.store.list_librarian_inbox(group_sessions=True, **kwargs)
+
+    def test_greeting_sent_after_question_never_answers_the_question_with_same_batch_id(self):
+        greeting = self.receive('你好')
+        self.now += 300
+        question = self.receive('校外如何访问知网？')
+        self.assertEqual(greeting.seq, question.batch.batch_id)
+        self.now += 1
+        self.reply(greeting, kind='greeting')
+        for mode in ('unreplied', 'hide_replied'):
+            [row] = self.sessions(inbox_filter=mode)
+            self.assertEqual(row['seq'], question.seq)
+            self.assertEqual(row['auto_replies'], [])
+            self.assertFalse(row['session_handled'])
+            self.assertTrue(row['previous_batches'][0]['auto_replied'])
+        self.reply(question)
+        self.assertEqual(self.sessions(inbox_filter='hide_replied'), [])
+        self.now += 3600
+        phone = self.receive('手机也可以吗？')
+        [row] = self.sessions(inbox_filter='hide_replied')
+        self.assertEqual((row['seq'], row['session_message_count']), (phone.seq, 3))
+        self.assertFalse(row['session_handled'])
+        self.assertEqual(self.store.count_librarian_inbox(group_sessions=True), 1)
+        self.assertEqual(self.store.count_librarian_inbox(group_batches=True), 3)
+
+    def test_legacy_decision_greeting_draft_stays_on_its_batch(self):
+        hello = self.receive('你好')
+        self.reply(hello, kind='greeting')
+        question = self.receive('哈喽呀同学')
+        self.assertEqual(hello.seq, question.batch.batch_id)
+        draft = self.store.record_outbound_reply(
+            account_id='library', reader_id='reader', trigger_kind='greeting',
+            trigger_ref_id=question.batch.batch_id, content='问候草稿', status='shadow', delivery_mode='shadow',
+        )
+        [session] = self.sessions(inbox_filter='hide_replied')
+        self.assertEqual([r['content'] for r in session['auto_replies']], ['问候草稿'])
+        self.assertIsNone(self.store.get_inbox_shadow_reply_target(hello.seq, draft))
+        self.assertEqual(self.store.get_inbox_shadow_reply_target(question.seq, draft)['event_seq'], question.seq)
+
+    def test_window_slides_at_exact_boundary_across_days_but_non_sent_replies_do_not_extend_it(self):
+        first = self.receive('借书卡异常')
+        self.now += 25 * 3600
+        self.reply(first)
+        self.now += 86400
+        second = self.receive('还是不行')
+        self.now += 86400
+        third = self.receive('能否现场办理？')
+        [session] = self.sessions()
+        self.assertEqual([b['seq'] for b in session['previous_batches']], [first.seq, second.seq])
+        self.now += 3600
+        for status in ('shadow', 'failed', 'unknown', 'sending'):
+            self.reply(third, status=status)
+        self.now += 23 * 3600 + 1
+        latest = self.receive('新的咨询')
+        self.assertEqual([s['seq'] for s in self.sessions()], [latest.seq, third.seq])
+        self.assertEqual(self.store.count_librarian_inbox(group_sessions=True), 2)
+
+    def test_reply_reorders_one_conversation_and_cursor_does_not_mix_owners(self):
+        first = self.receive('请问几点开馆？')
+        self.now += 1
+        other = self.receive('另一位读者', reader='other')
+        self.now += 1
+        branch = self.receive('另一公众号', account='branch')
+        self.now += 1
+        self.reply(first)
+        self.assertEqual([s['seq'] for s in self.sessions(limit=2)], [first.seq, branch.seq])
+        self.assertEqual([s['seq'] for s in self.sessions(before=first.seq)], [branch.seq, other.seq])
+        self.assertEqual([s['seq'] for s in self.sessions(offset=2)], [other.seq])
+        self.assertEqual(self.store.count_librarian_inbox(group_sessions=True, inbox_filter='hide_replied'), 2)
+
+    def test_reply_to_older_session_does_not_extend_a_newer_one(self):
+        first = self.receive('旧的咨询')
+        self.now += 25 * 3600
+        second = self.receive('另一件事')
+        self.now += 3600
+        self.reply(first)
+        self.assertEqual([s['seq'] for s in self.sessions()], [first.seq, second.seq])
+        self.now += 24 * 3600
+        third = self.receive('新的咨询')
+        self.assertEqual([s['seq'] for s in self.sessions()], [third.seq, first.seq, second.seq])
+
+    def test_unanswered_earlier_question_keeps_session_visible_after_greeting(self):
+        self.receive('借书卡异常怎么办？')
+        self.now += 60
+        hello = self.receive('你好')
+        self.reply(hello, kind='greeting')
+        [row] = self.sessions(inbox_filter='hide_replied')
+        self.assertEqual(row['seq'], hello.seq)
+        self.assertFalse(row['session_handled'])
+        self.assertFalse(row['session_auto_handled'])

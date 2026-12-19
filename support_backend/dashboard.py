@@ -796,7 +796,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "loadLists({pageSize:sz,explicitSize:false,onlyQueue:true,queuePages:u.searchParams});"
     "}catch(err){location.assign(a.href);}"
     "}"
-    "var histDlg=null,histMeta=null,histBody=null,histReply=null,histFootNote=null,histTrigger=null,histReqId=0,histCtrl=null,histSeq=0,histReplying=false,histBatchSeqs='';"
+    "var histDlg=null,histMeta=null,histBody=null,histReply=null,histFootNote=null,histTrigger=null,histReqId=0,histCtrl=null,histSeq=0,histReplying=false,histBatchSeqs='',histBatchSeq='';"
     "function mkEl(tag,cls,txt){"
     "var el=document.createElement(tag);"
     "if(cls)el.className=cls;"
@@ -1244,7 +1244,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var remainingQuota=parseRemainingQuota(rep);"
     "var selectedFiles=[];"
     "var fm=mkEl('form','inbox-history-reply-form');"
-    "var action=opts.caseId?'/dashboard/librarian/cases/'+opts.caseId+'/reply':rep.action;"
+    "var action=opts.caseId?'/dashboard/librarian/cases/'+opts.caseId+'/reply':(histBatchSeqs&&histBatchSeq?'/dashboard/librarian/inbox/'+encodeURIComponent(histBatchSeq)+'/reply':rep.action);"
     "fm.method='post';fm.setAttribute('method','post');fm.setAttribute('action',action);"
     "fm.setAttribute('enctype','multipart/form-data');"
     "fm.setAttribute('data-remaining-quota',String(remainingQuota));"
@@ -1482,6 +1482,8 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(histFootNote){"
     "if(data.case&&data.case.case_id){"
     "histFootNote.textContent='关联工单 #'+data.case.case_id+' · '+(data.case.case_kind_label||'工单')+' · '+(data.case.status_label||'');"
+    "}else if(data.topic_kind==='session'){"
+    "histFootNote.textContent='按时间顺序展示私信会话';"
     "}else if(data.is_new_topic){"
     "histFootNote.textContent='独立新话题';"
     "}else{"
@@ -1595,8 +1597,9 @@ _LIBRARIAN_TABS_SCRIPT = (
     "histSeq=seqNum;"
     "histCaseId=opts.caseId||'';"
     "if(!opts.keepOpen){"
-    "var groupRow=!histCaseId&&triggerEl&&triggerEl.closest?triggerEl.closest('li.case-row--compact[data-inbox-seq]'):null;"
+    "var groupRow=!histCaseId&&triggerEl&&triggerEl.closest&&!triggerEl.hasAttribute('data-session-case-link')?(triggerEl.closest('[data-session-batch-seq]')||triggerEl.closest('li.case-row--compact[data-inbox-seq]')):null;"
     "histBatchSeqs=groupRow?groupRow.getAttribute('data-batch-seqs')||'':'';"
+    "histBatchSeq=groupRow?(groupRow.getAttribute('data-session-batch-seq')||groupRow.getAttribute('data-inbox-seq')||''):'';"
     "histReplying=false;"
     "histTrigger=triggerEl||null;"
     "clearNode(histMeta);clearNode(histBody);clearNode(histReply);"
@@ -1610,7 +1613,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "histCtrl=window.AbortController?new AbortController():null;"
     "var fetchOpts={credentials:'same-origin',cache:'no-store',headers:{'X-Requested-With':'fetch'}};"
     "if(histCtrl)fetchOpts.signal=histCtrl.signal;"
-    "fetch('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/history',fetchOpts)"
+    "fetch('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/history?scope=session',fetchOpts)"
     ".then(function(res){"
     "if(res.status===404){return {__err:'未找到该消息的历史记录，请刷新列表后重试。'};}"
     "if(res.status===401||res.status===403){return {__err:'登录状态已过期，请刷新页面后重试。'};}"
@@ -1670,10 +1673,10 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(!ib||!e.target||!e.target.closest||handleOperation(e.target))return;"
     "var fillBtn=e.target.closest('button[data-fill-shadow]');"
     "if(fillBtn&&ib.contains(fillBtn)){"
-    "var row=fillBtn.closest('li.case-row');"
+    "var row=fillBtn.closest('[data-session-batch-seq]')||fillBtn.closest('li.case-row');"
     "var card=fillBtn.closest('.inbox-auto-reply');"
     "var body=card&&card.querySelector('.inbox-auto-reply-body');"
-    "if(row&&body)openInboxHistory(row.getAttribute('data-inbox-seq'),fillBtn,{focusReply:true,draft:body.textContent});"
+    "if(row&&body)openInboxHistory(row.getAttribute('data-session-batch-seq')||row.getAttribute('data-inbox-seq'),fillBtn,{focusReply:true,draft:body.textContent});"
     "return;"
     "}"
     "var a=e.target&&e.target.closest?e.target.closest('a[data-inbox-filter],.inbox-paging a[href]'):null;"
@@ -4187,7 +4190,7 @@ def _librarian_dashboard(
     if before is None and inbox_through_seq is None and view in ("all", "inbox"):
         inbox_through_seq = store.max_librarian_inbox_seq()
     inbox_total = store.count_librarian_inbox(
-        group_batches=True,
+        group_sessions=True,
         inbox_filter=resolved_filter, through_seq=inbox_through_seq if before is None else None,
     )
     analytics["inbox_count"] = inbox_total
@@ -6416,6 +6419,7 @@ def create_dashboard_router(
             store.get_inbox_message_history, event_seq,
             department=None if principal.is_admin else (principal.department or ""),
             include_actions=can_ignore,
+            scope="session" if request.query_params.get("scope") == "session" else "topic",
         )
         if raw_history is None:
             return JSONResponse(

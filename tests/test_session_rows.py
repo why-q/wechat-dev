@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import re
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from support_backend.dashboard_inbox import render_inbox
+from support_backend.db import SupportStore
+from support_backend.filters import FilterDecision
+
+
+def _row_seqs(html: str) -> list[int]:
+    return [int(seq) for seq in re.findall(r'<li\b[^>]*data-inbox-seq="(\d+)"', html)]
+
+
+def _row_attrs(html: str, seq: int) -> str:
+    match = re.search(rf'<li\b[^>]*id="inbox-{seq}"[^>]*>', html)
+    assert match is not None, f"Missing session row for seq={seq}"
+    return match.group(0)
+
+
+def _forms(html: str) -> dict[str, str]:
+    return dict(re.findall(r'<form\b[^>]*action="([^"]+)"[^>]*>(.*?)</form>', html, re.S))
+
+
+class SessionRowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.now = 1_800_000_000.0
+        self.message_id = 0
+        self.store = self.enterContext(SupportStore(
+            root / "sessions.sqlite", merge_enabled=True, clock=lambda: self.now,
+        ))
+
+    def ingest(self, text: str, *, reader: str = "reader", category: str = "question"):
+        self.message_id += 1
+        event = self.store.ingest_event(
+            {
+                "transport": "cloud", "msg_type": "text", "msg_id": str(self.message_id),
+                "from_user": reader, "to_user": "library", "content": text,
+                "create_time": str(int(self.now)),
+            },
+            FilterDecision(category=category, reason=category, normalized_text=text),
+        )
+        self.now += 1
+        return event
+
+    def new_batch(self, text: str, *, reader: str = "reader"):
+        event = self.ingest(text, reader=reader)
+        self.store.flush_batch(event.batch.batch_id)
+        self.now += 300
+        return event
+
+    def reply(self, kind: str, ref_id: int, content: str, *, reader: str = "reader", status: str = "sent"):
+        return self.store.record_outbound_reply(
+            account_id="library", reader_id=reader, trigger_kind=kind, trigger_ref_id=ref_id,
+            content=content, status=status, delivery_mode="shadow" if status == "shadow" else "direct_https",
+        )
+
+    def create_case(self, event, summary: str, *, kind: str = "staff_todo"):
+        case = self.store.create_staff_case(
+            account_id="library", reader_id="reader", case_kind=kind, summary=summary,
+            source_event_seq=event.seq, source_batch_id=event.batch.batch_id,
+        )
+        assert case is not None
+        return case
+
+    def test_previous_batch_retains_preview_actions_and_unanswered_state(self) -> None:
+        first = self.ingest("哪里可以充电？<原文>")
+        second = self.ingest("自习区有插座吗？")
+        self.assertEqual(first.batch.batch_id, second.batch.batch_id)
+        self.store.flush_batch(first.batch.batch_id)
+        draft_id = self.reply("tier2_short", first.batch.batch_id, "旧批次参考草稿", status="shadow")
+        self.now += 300
+        latest = self.new_batch("手机可以联网吗？")
+        self.reply("staff_dashboard_reply", latest.seq, "手机可以联网。")
+
+        html = render_inbox(self.store, can_reply=True, can_ignore=True, inbox_filter="hide_replied")
+        self.assertEqual(_row_seqs(html), [latest.seq])
+        self.assertIn('data-inbox-total="1"', html)
+        attrs = _row_attrs(html, latest.seq)
+        for attr in ('data-handled="0"', 'data-auto-handled="0"', 'data-staff-replied="0"', 'data-ignored="0"'):
+            self.assertIn(attr, attrs)
+        self.assertIn("会话 3 条消息", html)
+        self.assertRegex(html, r'<div class="inbox-session-meta">[^\n]*>未回复</span>')
+        self.assertIn("馆员已回复", html)
+        previous = html.split('<details class="queue-details inbox-previous-batches"', 1)[1]
+        seqs = f"{first.seq},{second.seq}"
+        self.assertIn(f'data-session-batch-seq="{second.seq}" data-batch-seqs="{seqs}"', previous)
+        self.assertIn("哪里可以充电？&lt;原文&gt;", previous)
+        self.assertIn("自习区有插座吗？", previous)
+        self.assertIn("旧批次参考草稿", previous)
+        self.assertIn(f'data-inbox-history-seq="{first.seq}"', previous)
+        self.assertIn(f'data-inbox-history-seq="{second.seq}"', previous)
+        self.assertNotIn('data-inbox-seq=', previous)
+
+        forms = _forms(html)
+        old_prefix = f"/dashboard/librarian/inbox/{second.seq}/"
+        new_prefix = f"/dashboard/librarian/inbox/{latest.seq}/"
+        for action in ("ignore", "to-feedback", "to-staff", "transfer"):
+            self.assertIn(f'name="batch_seqs" value="{seqs}"', forms[old_prefix + action])
+            self.assertNotIn('name="batch_seqs"', forms[new_prefix + action])
+        self.assertIn(f'name="batch_seqs" value="{seqs}"', forms[old_prefix + f"shadow/{draft_id}/send"])
+        self.assertEqual(html.count("data-history-reply"), 2)
+
+    def test_new_question_after_greeting_and_mixed_reply_filters(self) -> None:
+        greeting = self.ingest("你好", category="greeting")
+        self.reply("greeting", greeting.seq, "您好！")
+        self.now += 300
+        latest = self.new_batch("请问知网怎么用？")
+
+        for mode in ("unreplied", "hide_replied"):
+            html = render_inbox(self.store, inbox_filter=mode)
+            self.assertEqual(_row_seqs(html), [latest.seq])
+            attrs = _row_attrs(html, latest.seq)
+            self.assertIn('data-auto-replied="0"', attrs)
+            self.assertIn('data-auto-handled="0"', attrs)
+            self.assertIn('data-handled="0"', attrs)
+            self.assertIn("未回复", html)
+            self.assertIn("智能客服已回复", html)
+            self.assertNotIn("inbox-session-cases", html)
+
+        self.reply("staff_dashboard_reply", latest.seq, "请使用图书馆网站。")
+        html = render_inbox(self.store, inbox_filter="unreplied")
+        attrs = _row_attrs(html, latest.seq)
+        self.assertIn('data-handled="1"', attrs)
+        self.assertIn('data-auto-handled="0"', attrs)
+        self.assertIn('data-auto-replied="0"', attrs)
+        self.assertIn('data-staff-replied="0"', attrs)
+        self.assertEqual(_row_seqs(render_inbox(self.store, inbox_filter="hide_replied")), [])
+
+        self.reply("preset_exact", latest.batch.batch_id, "使用图书馆网站。")
+        attrs = _row_attrs(render_inbox(self.store), latest.seq)
+        self.assertIn('data-auto-handled="1"', attrs)
+        self.assertEqual(_row_seqs(render_inbox(self.store, inbox_filter="unreplied")), [])
+
+    def test_case_progress_counts_only_closed_and_redacts_other_department(self) -> None:
+        first = self.new_batch("借书证问题")
+        second = self.new_batch("网络问题")
+        latest = self.new_batch("误发了这一条")
+        closed = self.create_case(first, "本部门<结案摘要>")
+        restricted = self.create_case(second, "不得泄露的部门摘要")
+        ignored = self.create_case(latest, "忽略工单")
+        self.store.close_staff_case(closed.case_id, resolution_note="内部结案说明不展示")
+        self.store.transfer_staff_case(
+            restricted.case_id, expected_department="circulation", target_department="technology",
+            actor="alice", reason="内部转派理由不展示",
+        )
+        self.store.mark_staff_case_replied(restricted.case_id, "内部工单留言不展示")
+        self.reply("staff_case_reply", restricted.case_id, "请尝试重新联网。")
+        self.store.ignore_staff_case(ignored.case_id)
+
+        html = render_inbox(self.store, can_reply=True, can_ignore=True, department="circulation")
+        self.assertEqual(_row_seqs(html), [latest.seq])
+        self.assertIn("工单已完成 1/2", html)
+        self.assertIn("流通部 · 已结案", html)
+        self.assertIn("技术部 · 已处理 · 等待读者", html)
+        self.assertIn("流通部 · 已忽略", html)
+        self.assertIn("本部门&lt;结案摘要&gt;", html)
+        self.assertIn("请尝试重新联网。", html)
+        for hidden in ("不得泄露的部门摘要", "内部结案说明不展示", "内部转派理由不展示", "内部工单留言不展示", f"#{restricted.case_id}"):
+            self.assertNotIn(hidden, html)
+        self.assertCountEqual(
+            re.findall(r'data-inbox-history-seq="(\d+)" data-session-case-link', html),
+            [str(first.seq), str(latest.seq)],
+        )
+        self.assertNotIn(f"/dashboard/librarian/inbox/{second.seq}/ignore", html)
+        self.assertIn(f"/dashboard/librarian/inbox/{first.seq}/ignore", html)
+
+    def test_open_emergency_in_earlier_batch_is_visible_and_confirmation_stays_scoped(self) -> None:
+        older = self.new_batch("请馆员紧急到场")
+        latest = self.new_batch("后续消息")
+        case = self.create_case(older, "紧急求助", kind="emergency")
+        html = render_inbox(self.store, can_ignore=True)
+        self.assertEqual(_row_seqs(html), [latest.seq])
+        meta = html.split('<div class="inbox-session-meta">', 1)[1].split("</div>", 1)[0]
+        self.assertIn("紧急事项待处理", meta)
+        self.assertIn("流通部 · 待回复", html)
+        self.assertNotIn("工单已完成", html)
+        self.assertIn(f'data-inbox-history-seq="{older.seq}" data-session-case-link', html)
+        forms = _forms(html)
+        old_ignore = forms[f"/dashboard/librarian/inbox/{older.seq}/ignore"]
+        self.assertIn('name="ignore_version"', old_ignore)
+        self.assertIn('name="confirm" value="yes" required', old_ignore)
+        self.assertNotIn('name="ignore_version"', forms[f"/dashboard/librarian/inbox/{latest.seq}/ignore"])
+        self.store.close_staff_case(case.case_id)
+        self.assertNotIn("紧急事项待处理", render_inbox(self.store))
+
+    def test_readonly_previous_link_has_separate_history_and_external_link(self) -> None:
+        title = "图书馆借阅指南"
+        url = "https://library.example/guide"
+        link = self.store.ingest_event(
+            {
+                "transport": "cloud", "msg_type": "link", "msg_id": "link-only",
+                "from_user": "reader", "to_user": "library", "content": title,
+                "raw_body": f"<xml><Title>{title}</Title><Url>{url}</Url></xml>",
+            },
+            FilterDecision(category="question", reason="question", normalized_text=title),
+        )
+        if link.batch is not None:
+            self.store.flush_batch(link.batch.batch_id)
+        self.now += 3600
+        latest = self.new_batch("指南里的续借方法还适用吗？")
+        html = render_inbox(self.store, can_reply=False, can_ignore=False)
+        self.assertEqual(_row_seqs(html), [latest.seq])
+        previous = html.split('<details class="queue-details inbox-previous-batches"', 1)[1]
+        self.assertRegex(previous, rf'<button[^>]*data-inbox-history-seq="{link.seq}"[^>]*>查看会话</button>')
+        self.assertIn(f'href="{url}"', previous)
+        self.assertNotIn('data-history-reply', previous)
+
+    def test_activity_order_pagination_uses_full_sequence_snapshot(self) -> None:
+        events = [self.new_batch(f"咨询 {i}", reader=f"reader-{i}") for i in range(6)]
+        self.reply("staff_dashboard_reply", events[0].seq, "较晚发出的回复", reader="reader-0")
+        activity_label = datetime.fromtimestamp(self.now, timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+        expected = [events[0].seq, *(event.seq for event in reversed(events[1:]))]
+        first = render_inbox(self.store, page_size=5)
+        self.assertEqual(_row_seqs(first), expected[:5])
+        self.assertIn(f"最后交流 {activity_label}", first)
+        self.assertIn('data-inbox-total="6"', first)
+        self.assertIn(f"inbox_page=2:{events[-1].seq}", first)
+        self.new_batch("分页期间的来信", reader="new-reader")
+        second = render_inbox(self.store, page=2, page_size=5, through_seq=events[-1].seq)
+        self.assertEqual(_row_seqs(second), expected[5:])
+        self.assertIn('data-inbox-total="6"', second)

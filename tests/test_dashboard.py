@@ -1095,7 +1095,7 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertEqual(res_20.status_code, 200)
         self.assertIn("library_dashboard_page_size=20", res_20.headers.get("set-cookie", ""))
         self.assertEqual(res_20.text.count('class="badge teal case-state">未回复'), 20)
-        self.assertIn("第 1 / 3 页（共 51 条）", res_20.text)
+        self.assertIn("第 1 / 3 页（共 51 个会话）", res_20.text)
         self.assertIn("每页条数", res_20.text)
 
         # 2) Subsequent request without query param remembers cookie page_size=20
@@ -1119,7 +1119,7 @@ class DashboardRouteTests(unittest.TestCase):
         )
         self.assertEqual(res_30_p2.status_code, 200)
         self.assertEqual(res_30_p2.text.count('class="badge teal case-state">未回复'), 21)
-        self.assertIn("第 2 / 2 页（共 51 条）", res_30_p2.text)
+        self.assertIn("第 2 / 2 页（共 51 个会话）", res_30_p2.text)
 
         # 4) Cases pagination works in 全部视图 alongside inbox pagination
         res_cases_p2 = self.client.request(
@@ -1131,7 +1131,7 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn("第 2 / 2 页（共 15 条）", res_cases_p2.text)
         self.assertIn("工单分页测试 #11", res_cases_p2.text)
         self.assertNotIn("工单分页测试 #02", res_cases_p2.text)
-        self.assertIn("第 2 / 6 页（共 51 条）", res_cases_p2.text)
+        self.assertIn("第 2 / 6 页（共 51 个会话）", res_cases_p2.text)
 
         # 5) Smooth inbox-fragment endpoint also honors page_size & inbox_page
         frag = self.client.request(
@@ -1142,7 +1142,7 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertEqual(frag.status_code, 200)
         self.assertIn('data-inbox-count="11"', frag.text)
         self.assertIn('data-inbox-total="51"', frag.text)
-        self.assertIn("第 3 / 3 页（共 51 条）", frag.text)
+        self.assertIn("第 3 / 3 页（共 51 个会话）", frag.text)
 
         # 6) Smooth lists-fragment JSON endpoint updates both queue and inbox + persists cookie
         unauth_lists = self.client.request("GET", "/dashboard/librarian/lists-fragment")
@@ -1163,7 +1163,7 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertIn("普通未结案队列", payload_20["queue_html"])
         self.assertIn("工单分页测试 #01", payload_20["queue_html"])
         self.assertIn('data-inbox-count="20"', payload_20["inbox_html"])
-        self.assertIn("第 1 / 3 页（共 51 条）", payload_20["inbox_html"])
+        self.assertIn("第 1 / 3 页（共 51 个会话）", payload_20["inbox_html"])
 
         # 7) only=queue skips inbox rendering for fast cases pagination
         lists_q2 = self.client.request(
@@ -3216,7 +3216,7 @@ function runScenario(startView, preserveFocus) {
         abortedCount,
         headingFocused,
         asyncFocusPreserved,
-        historyFetchTriggered: fetched.some((u) => u === '/dashboard/librarian/inbox/42/history'),
+        historyFetchTriggered: fetched.some((u) => u === '/dashboard/librarian/inbox/42/history?scope=session'),
         historyDlgOpen,
         historyDlgClosedOnSwap,
         historyText,

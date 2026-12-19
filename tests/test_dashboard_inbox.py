@@ -25,7 +25,7 @@ class InboxProjectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, SupportStore(Path(temp) / "inbox.db") as store:
             for index in range(52):
                 store.ingest_event(
-                    {"msg_type": "text", "msg_id": str(index), "from_user": "reader", "content": "你好"},
+                    {"msg_type": "text", "msg_id": str(index), "from_user": f"reader-{index}", "content": "你好"},
                     classify_message(msg_type="text", content="你好"),
                 )
 
@@ -40,9 +40,9 @@ class InboxProjectionTests(unittest.TestCase):
                 store._conn.set_progress_handler(tick, 1)
                 try:
                     counts = (
-                        store.count_librarian_inbox(),
-                        store.count_librarian_inbox(hide_auto_replied=True),
-                        store.count_librarian_inbox(inbox_filter="hide_replied"),
+                        store.count_librarian_inbox(group_sessions=True),
+                        store.count_librarian_inbox(group_sessions=True, hide_auto_replied=True),
+                        store.count_librarian_inbox(group_sessions=True, inbox_filter="hide_replied"),
                     )
                 finally:
                     store._conn.set_progress_handler(None, 0)
@@ -54,7 +54,7 @@ class InboxProjectionTests(unittest.TestCase):
             self.assertLess(count_work() * 4, initial_work)
             last_page = render_inbox(store, page=999, inbox_filter="hide_replied")
             self.assertIn('data-inbox-total="52"', last_page)
-            self.assertIn("第 2 / 2 页（共 52 条）", last_page)
+            self.assertIn("第 2 / 2 页（共 52 个会话）", last_page)
             self.assertEqual(_inbox_row_count(last_page), 2)
 
     def test_inbox_count_tracks_replies_ignore_clear_and_restore(self):
@@ -141,7 +141,7 @@ class InboxProjectionTests(unittest.TestCase):
                     content = "<reader> & private"
                     payload = {
                         "transport": "cloud", "msg_type": "text", "event": "",
-                        "msg_id": str(index), "from_user": private_id, "to_user": "library",
+                        "msg_id": str(index), "from_user": f"{private_id}-{index}", "to_user": "library",
                         "content": content, "create_time": "1800000000",
                     }
                     result = store.ingest_event(payload, classify_message(msg_type="text", content=content), client_ip="")
@@ -797,7 +797,8 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertNotIn("馆员直接回复的消息", html_hide_replied)
                 self.assertNotIn("合批第一句", html_hide_replied)
                 self.assertNotIn("合批第二句", html_hide_replied)
-                self.assertNotIn("工单首问", html_hide_replied)
+                self.assertIn("工单首问", html_hide_replied)
+                self.assertNotIn(f'data-inbox-seq="{ev_c1.seq}"', html_hide_replied)
                 self.assertNotIn("被忽略的消息", html_hide_replied)
                 self.assertIn("工单回复后的新追问", html_hide_replied)
                 self.assertIn("仅影子草稿未发送", html_hide_replied)
@@ -958,7 +959,9 @@ class InboxProjectionTests(unittest.TestCase):
                             hidden.update((original[2], original[5]))
                         if mode == "hide_replied":
                             hidden.add(original[9])
-                        expected = [seq for seq in reversed(original) if seq not in hidden]
+                        # Successful replies move their conversations above older incoming messages.
+                        ordered = [original[9], original[5], *(s for s in reversed(original) if s not in (original[9], original[5]))]
+                        expected = [seq for seq in ordered if seq not in hidden]
                         initial_url = f"/dashboard/librarian?view=inbox&show=all&page_size=5&inbox_filter={mode}"
                         html = request(initial_url)
                         visited = []
@@ -996,7 +999,7 @@ class InboxProjectionTests(unittest.TestCase):
             with SupportStore(path) as store, SupportStore(path) as writer:
                 def ingest(index):
                     return writer.ingest_event(
-                        {"msg_type": "text", "msg_id": str(index), "from_user": "reader", "content": "你好"},
+                        {"msg_type": "text", "msg_id": str(index), "from_user": f"reader-{index}", "content": "你好"},
                         classify_message(msg_type="text", content="你好"),
                     ).seq
 
@@ -1045,7 +1048,7 @@ class InboxProjectionTests(unittest.TestCase):
 
                 p1 = render_inbox(store, page=1, page_size=20)
                 self.assertEqual(_inbox_row_count(p1), 20)
-                self.assertIn("第 1 / 3 页（共 55 条）", p1)
+                self.assertIn("第 1 / 3 页（共 55 个会话）", p1)
                 self.assertIn("私信消息 #54", p1)
                 self.assertNotIn("私信消息 #34", p1)
                 self.assertIn("inbox_page=2", p1)
@@ -1054,14 +1057,14 @@ class InboxProjectionTests(unittest.TestCase):
 
                 p2 = render_inbox(store, page=2, page_size=20)
                 self.assertEqual(_inbox_row_count(p2), 20)
-                self.assertIn("第 2 / 3 页（共 55 条）", p2)
+                self.assertIn("第 2 / 3 页（共 55 个会话）", p2)
                 self.assertIn("私信消息 #34", p2)
                 self.assertIn("上一页", p2)
                 self.assertIn("下一页（更早私信）", p2)
 
                 p3 = render_inbox(store, page=3, page_size=20)
                 self.assertEqual(_inbox_row_count(p3), 15)
-                self.assertIn("第 3 / 3 页（共 55 条）", p3)
+                self.assertIn("第 3 / 3 页（共 55 个会话）", p3)
                 self.assertIn("私信消息 #00", p3)
                 self.assertNotIn("下一页（更早私信）", p3)
 
@@ -1143,9 +1146,9 @@ class InboxProjectionTests(unittest.TestCase):
                     reused = render_inbox(store, can_reply=False, total_count=1)
                 self.assertIn('data-inbox-total="1"', reused)
 
-                # Malformed received_at_utc falls back cleanly instead of raising ValueError
-                bad_rows = store.list_librarian_inbox(limit=10)
-                bad_rows[0]["received_at_utc"] = "not-a-timestamp"
+                # Malformed activity time falls back cleanly instead of raising ValueError.
+                bad_rows = store.list_librarian_inbox(limit=10, group_sessions=True)
+                bad_rows[0]["session_activity"] = "not-a-timestamp"
                 with mock.patch.object(store, "list_librarian_inbox", return_value=bad_rows):
                     safe_html = render_inbox(store, can_reply=False, total_count=1)
                 self.assertIn("not-a-timestamp", safe_html)
@@ -1741,16 +1744,14 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertFalse(inbox_by_seq[ev_c3.seq]["staff_replied"])
 
                 html_case = render_inbox(store, can_reply=True, active_view="inbox")
-                li_c1 = _row_li(html_case, ev_c1.seq)
-                li_c3 = _row_li(html_case, ev_c3.seq)
-                self.assertIn(f'data-inbox-toggle-key="auto-{ev_c1.seq}"', li_c1)
-                self.assertIn("已转交馆员核查您的借阅记录。", li_c1)
-                self.assertNotIn("缴费流程", li_c1)
-                self.assertNotIn("inbox-auto-reply--shadow", _row_li(html_case, ev_c2.seq))
-                self.assertIn("已补充转交馆员为您说明缴费流程。", li_c3)
-                self.assertNotIn("核查您的借阅记录", li_c3)
-                self.assertIn(f'data-inbox-toggle-key="auto-{ev_c3.seq}"', li_c3)
-                self.assertNotIn("inbox-shadow-collapsed", li_c1 + li_c3)
+                self.assertNotIn(f'data-inbox-seq="{ev_c1.seq}"', html_case)
+                conversation = _row_li(html_case, ev_c3.seq)
+                self.assertEqual(conversation.count(f'data-inbox-toggle-key="auto-{ev_c1.seq}"'), 1)
+                self.assertNotIn(f'data-inbox-toggle-key="auto-{ev_c2.seq}"', conversation)
+                self.assertEqual(conversation.count(f'data-inbox-toggle-key="auto-{ev_c3.seq}"'), 1)
+                self.assertEqual(conversation.count("已转交馆员核查您的借阅记录。"), 1)
+                self.assertEqual(conversation.count("已补充转交馆员为您说明缴费流程。"), 1)
+                self.assertNotIn("inbox-shadow-collapsed", conversation)
             finally:
                 store.close()
 
@@ -2787,9 +2788,11 @@ class InboxProjectionTests(unittest.TestCase):
                     client_ip="",
                 )
 
-                # Rendered inbox exposes clickable history triggers with data-inbox-seq
+                # One conversation, anchored at its last message, retains the earlier question's focus.
                 rendered = render_inbox(store)
-                self.assertIn(f'data-inbox-seq="{ev_q.seq}"', rendered)
+                self.assertEqual(_inbox_row_count(rendered), 1)
+                self.assertIn(f'data-inbox-seq="{ev_gray.seq}"', rendered)
+                self.assertNotIn(secret_kw, rendered)
                 self.assertIn(f'data-inbox-history-seq="{ev_q.seq}"', rendered)
                 self.assertIn('aria-haspopup="dialog"', rendered)
 
@@ -2987,7 +2990,7 @@ eval(src);
                         timeout=10,
                     ).stdout
                     js_res = json.loads(out)
-                    self.assertEqual(js_res["fetched"], ["/dashboard/librarian/inbox/42/history"])
+                    self.assertEqual(js_res["fetched"], ["/dashboard/librarian/inbox/42/history?scope=session"])
                     self.assertEqual(js_res["showModalCalls"], 1)
                     self.assertEqual(js_res["closeCalls"], 1)
                     self.assertEqual(js_res["focusRestored"], 1)
@@ -3736,7 +3739,7 @@ function clickTrig(t) {
                     js_res = json.loads(out)
                     self.assertTrue(js_res["noPermHidden"])
                     self.assertFalse(js_res["noPermHasForm"])
-                    self.assertEqual(js_res["messageUrl"], "/dashboard/librarian/inbox/42/history")
+                    self.assertEqual(js_res["messageUrl"], "/dashboard/librarian/inbox/42/history?scope=session")
                     self.assertEqual(js_res["replyUrl"], js_res["messageUrl"])
                     self.assertEqual(js_res["messageAction"], js_res["formAction"])
                     self.assertTrue(js_res["replyFocused"])
