@@ -1244,7 +1244,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var remainingQuota=parseRemainingQuota(rep);"
     "var selectedFiles=[];"
     "var fm=mkEl('form','inbox-history-reply-form');"
-    "var action=opts.caseId?'/dashboard/librarian/cases/'+opts.caseId+'/reply':(histBatchSeqs&&histBatchSeq?'/dashboard/librarian/inbox/'+encodeURIComponent(histBatchSeq)+'/reply':rep.action);"
+    "var action=opts.caseId?'/dashboard/librarian/cases/'+opts.caseId+'/reply':(histBatchSeq?'/dashboard/librarian/inbox/'+encodeURIComponent(histBatchSeq)+'/reply':rep.action);"
     "fm.method='post';fm.setAttribute('method','post');fm.setAttribute('action',action);"
     "fm.setAttribute('enctype','multipart/form-data');"
     "fm.setAttribute('data-remaining-quota',String(remainingQuota));"
@@ -1359,32 +1359,24 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "function renderHistoryActions(it,reply){"
     "var meta=it.inbox_action;"
-    "if(it.role!=='reader'||!it.seq||!meta)return null;"
+    "if(it.role!=='reader'||!it.seq||!meta||!meta.can_feedback)return null;"
     "var wrap=mkEl('div','inbox-remediation-actions inbox-history-actions');"
-    "function addAction(action,label,note){"
     "var details=mkEl('details','inbox-action-details');"
-    "details.appendChild(mkEl('summary','button button--quiet button--xs',label));"
+    "details.appendChild(mkEl('summary','button button--quiet button--xs','转入反馈'));"
     "var fm=mkEl('form','inbox-operation-form');"
     "fm.method='post';fm.setAttribute('method','post');"
-    "fm.setAttribute('action','/dashboard/librarian/inbox/'+encodeURIComponent(String(it.seq))+'/'+action);"
+    "fm.setAttribute('action','/dashboard/librarian/inbox/'+encodeURIComponent(String(it.seq))+'/to-feedback');"
     "collectReplyStateParams().forEach(function(kv){appendHiddenField(fm,kv[0],kv[1]);});"
-    "if(action!=='to-feedback')appendHiddenField(fm,'history_single','yes');"
-    "fm.appendChild(mkEl('p','panel-note',note));"
-    "if(action==='to-feedback'&&reply&&reply.can_reply){"
+    "fm.appendChild(mkEl('p','panel-note','仅将此条私信收录到「意见反馈」。'));"
+    "if(reply&&reply.can_reply){"
     "var receipt=mkEl('label','inbox-receipt-check');"
     "var cb=mkEl('input');cb.type='checkbox';cb.name='send_receipt';cb.value='yes';"
     "cb.setAttribute('type','checkbox');cb.setAttribute('name','send_receipt');cb.setAttribute('value','yes');"
     "receipt.appendChild(cb);receipt.appendChild(document.createTextNode(' 同时补发反馈回执'));fm.appendChild(receipt);"
     "}"
-    "var submit=mkEl('button','button button--xs','确认'+label);"
+    "var submit=mkEl('button','button button--xs','确认转入反馈');"
     "submit.type='submit';submit.setAttribute('type','submit');fm.appendChild(submit);"
     "details.appendChild(fm);wrap.appendChild(details);"
-    "}"
-    "if(meta.can_ignore){"
-    "if(meta.ignored)addAction('restore','撤销忽略','仅恢复此条私信的处理状态。');"
-    "else addAction('ignore','忽略此条','仅将此条私信标为无需回复，不会发送微信消息。');"
-    "}"
-    "if(meta.can_feedback)addAction('to-feedback','转入反馈','仅将此条私信收录到「意见反馈」。');"
     "return wrap;"
     "}"
     "function renderHistoryData(data,opts){"
@@ -1597,7 +1589,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "histSeq=seqNum;"
     "histCaseId=opts.caseId||'';"
     "if(!opts.keepOpen){"
-    "var groupRow=!histCaseId&&triggerEl&&triggerEl.closest&&!triggerEl.hasAttribute('data-session-case-link')?(triggerEl.closest('[data-session-batch-seq]')||triggerEl.closest('li.case-row--compact[data-inbox-seq]')):null;"
+    "var groupRow=!histCaseId&&triggerEl&&triggerEl.closest?triggerEl.closest('li.case-row--compact[data-inbox-seq]'):null;"
     "histBatchSeqs=groupRow?groupRow.getAttribute('data-batch-seqs')||'':'';"
     "histBatchSeq=groupRow?(groupRow.getAttribute('data-session-batch-seq')||groupRow.getAttribute('data-inbox-seq')||''):'';"
     "histReplying=false;"
@@ -4035,7 +4027,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "inbox-ignored": ("私信已标记忽略（无需回复）。", "info"),
     "ignore-stale": ("未忽略。工单或留言已更新，请查看最新消息后重新确认。", "error"),
     "restore-stale": ("未撤销忽略。请核对最新工单状态后再操作。", "error"),
-    "inbox-restored": ("已撤销该条私信的忽略标记。", "info"),
+    "inbox-restored": ("已撤销忽略。", "info"),
     "inbox-to-feedback": ("已转入「意见反馈看板」。", "info"),
     "inbox-to-feedback-sent": ("已转入「意见反馈看板」并向读者补发反馈回执。", "info"),
     "inbox-already-feedback": ("该条私信已登记在「意见反馈看板」中。", "info"),
@@ -7577,62 +7569,13 @@ def create_dashboard_router(
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/ignore")
     async def ignore_inbox_from_dashboard(request: Request, event_seq: int) -> Response:
-        epoch = _request_history_epoch(request)
-        principal, error = await _auth(
-            request,
-            required_permission=PERM_CLOSE_CASE,
-        )
-        if error is not None or principal is None:
-            return error or _plain_error(403, "permission denied")
-        if not _csrf_valid(request, settings):
-            return _plain_error(403, "same-origin request required")
-        form = await _read_form(request, max_bytes=8192, max_fields=16)
-        if form is None:
-            return _plain_error(400, "invalid form")
-        store = _store_from_request(request)
-        if store is None:
-            return _plain_error(503, "dashboard data unavailable")
-
-        redir_kw = _librarian_redirect_kwargs(form, request.query_params)
-        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER:
-            return _redirect_librarian("invalid", **redir_kw)
-        if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
-            return _plain_error(404, "not found")
-
-        try:
-            result = store.apply_to_history(
-                epoch, store.ignore_inbox_event, event_seq,
-                require_unlinked=form.get("history_single") == "yes",
-                batch_seqs=_inbox_batch_seqs(form),
-                ignored_by=principal.username,
-                ignore_version=form.get("ignore_version", "") if form.get("confirm") == "yes" else None,
-                expected_department=None if principal.is_admin else (principal.department or ""),
-            )
-        except IgnoreConfirmationRequired:
-            return _redirect_librarian("invalid", **redir_kw)
-        except StaleIgnoreConfirmation:
-            return _redirect_librarian("ignore-stale", **redir_kw)
-        if result is None:
-            return _redirect_librarian("not-found", **redir_kw)
-        _reschedule_detached_batch(request.app.state.support_pipeline, result)
-        log_info(
-            "case",
-            "inbox.ignored",
-            f"馆员忽略读者私信 #{event_seq}",
-            flow_stage="馆员面板 → 忽略私信",
-            seq=event_seq,
-            case_id=result.get("ignored_case_id"),
-            detail={
-                "operator": principal.username,
-                "already_ignored": bool(result.get("already_ignored")),
-                "ignored_case_id": result.get("ignored_case_id"),
-            },
-            store=store,
-        )
-        return _redirect_librarian("inbox-ignored", **redir_kw)
+        return await _change_inbox_ignore(request, event_seq, ignored=True)
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/restore")
     async def restore_inbox_from_dashboard(request: Request, event_seq: int) -> Response:
+        return await _change_inbox_ignore(request, event_seq, ignored=False)
+
+    async def _change_inbox_ignore(request: Request, event_seq: int, *, ignored: bool) -> Response:
         epoch = _request_history_epoch(request)
         principal, error = await _auth(
             request,
@@ -7655,32 +7598,48 @@ def create_dashboard_router(
         if not principal.is_admin and not store.can_access_inbox_event(event_seq, principal.department or "", write=True):
             return _plain_error(404, "not found")
 
+        department = None if principal.is_admin else (principal.department or "")
+        confirmed = form.get("confirm") == "yes"
+        session = "session_version" in form
         try:
-            result = store.apply_to_history(
-                epoch, store.restore_ignored_inbox_event, event_seq,
-                require_unlinked=form.get("history_single") == "yes",
-                batch_seqs=_inbox_batch_seqs(form),
-                ignore_version=form.get("ignore_version"),
-                expected_department=None if principal.is_admin else (principal.department or ""),
-            )
-        except (IgnoreConfirmationRequired, StaleIgnoreConfirmation):
-            return _redirect_librarian("restore-stale", **redir_kw)
+            if session:
+                if not form["session_version"] or "batch_seqs" in form or "history_single" in form:
+                    return _redirect_librarian("invalid", **redir_kw)
+                result = store.apply_to_history(
+                    epoch, store.set_inbox_session_ignored, event_seq,
+                    session_version=form["session_version"], ignored=ignored, ignored_by=principal.username,
+                    confirmed=confirmed, expected_department=department,
+                )
+            else:
+                version = form.get("ignore_version")
+                if ignored:
+                    version = (version or "") if confirmed else None
+                result = store.apply_to_history(
+                    epoch, store.ignore_inbox_event if ignored else store.restore_ignored_inbox_event, event_seq,
+                    require_unlinked=form.get("history_single") == "yes", batch_seqs=_inbox_batch_seqs(form),
+                    ignore_version=version, expected_department=department,
+                    **({"ignored_by": principal.username} if ignored else {}),
+                )
+        except IgnoreConfirmationRequired:
+            return _redirect_librarian("invalid" if ignored else "restore-stale", **redir_kw)
+        except StaleIgnoreConfirmation:
+            return _redirect_librarian("ignore-stale" if ignored else "restore-stale", **redir_kw)
         if result is None:
             return _redirect_librarian("not-found", **redir_kw)
+        if ignored:
+            for batch in result["batches"] if session else (result,):
+                _reschedule_detached_batch(request.app.state.support_pipeline, batch)
+        action = "ignored" if ignored else "restored"
+        label = "忽略" if ignored else "撤销忽略"
+        case_key = action + "_case_id"
         log_info(
-            "case",
-            "inbox.restored",
-            f"馆员撤销私信 #{event_seq} 的忽略标记",
-            flow_stage="馆员面板 → 撤销忽略",
-            seq=event_seq,
-            case_id=result.get("restored_case_id"),
-            detail={
-                "operator": principal.username,
-                "restored_case_id": result.get("restored_case_id"),
-            },
+            "case", f"inbox.{action}", f"馆员{label}读者{'会话' if session else '私信'} #{event_seq}",
+            flow_stage=f"馆员面板 → {label}私信", seq=event_seq, case_id=result.get(case_key),
+            detail={"operator": principal.username, case_key: result.get(case_key),
+                    "already_ignored": bool(result.get("already_ignored")), "session": session},
             store=store,
         )
-        return _redirect_librarian("inbox-restored", **redir_kw)
+        return _redirect_librarian(f"inbox-{action}", **redir_kw)
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/to-feedback")
     async def convert_inbox_to_feedback(request: Request, event_seq: int) -> Response:

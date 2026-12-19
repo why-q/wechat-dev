@@ -1000,148 +1000,104 @@ def _history_reply_trigger(seq: int, quota: Mapping[str, object] | None) -> str:
     )
 
 
+_EMERGENCY_CONFIRM_CHECKBOX = (
+    '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
+    "确认非紧急求助，无需回复</label>"
+)
+
+
+def _emergency_ignore_preview(preview: Mapping[str, Any] | None, *, session: bool = False) -> str:
+    if not preview:
+        return ""
+    text = preview["content"]
+    summary = text if len(text) <= 120 else text[:120] + "…"
+    label = "历史工单摘要" if preview.get("historical") else f'{"工单" if session else ""}最新读者留言 · {escape_html(preview["time"])}'
+    detail = f'<p class="panel-note">{label}<br>{escape_html(summary)}</p>'
+    if len(text) > 120:
+        detail += f'<details><summary>查看完整留言</summary><p class="panel-note">{escape_html(text)}</p></details>'
+    if preview["fetch_status"] == "ready":
+        detail += (
+            f'<a href="/dashboard/media/{int(preview["attachment_id"])}" target="_blank" '
+            'rel="noopener noreferrer">查看图片（新窗口）</a>'
+        )
+    elif preview["fetch_status"] == "pending":
+        detail += '<p class="panel-note">图片加载中，请关闭弹窗，稍后刷新页面再打开核实。</p>'
+    elif preview["fetch_status"] == "expired":
+        detail += '<p class="panel-note">图片已过期或未随备份恢复，请通过其他方式核实。</p>'
+    elif preview["attachment_id"] is not None:
+        detail += '<p class="panel-note">图片加载失败，请通过其他方式核实。</p>'
+    return detail
+
+
 def _emergency_ignore_confirmation(row: Mapping[str, Any]) -> str:
     version = str(row.get("ignore_version") or "")
-    preview = row.get("ignore_preview")
-    detail = ""
-    if preview:
-        text = preview["content"]
-        summary = text if len(text) <= 120 else text[:120] + "…"
-        label = "历史工单摘要" if preview.get("historical") else f'最新读者留言 · {escape_html(preview["time"])}'
-        detail = f'<p class="panel-note">{label}<br>{escape_html(summary)}</p>'
-        if len(text) > 120:
-            detail += f'<details><summary>查看完整留言</summary><p class="panel-note">{escape_html(text)}</p></details>'
-        if preview["fetch_status"] == "ready":
-            detail += (
-                f'<a href="/dashboard/media/{int(preview["attachment_id"])}" target="_blank" '
-                'rel="noopener noreferrer">查看图片（新窗口）</a>'
-            )
-        elif preview["fetch_status"] == "pending":
-            detail += '<p class="panel-note">图片加载中，请关闭弹窗，稍后刷新页面再打开核实。</p>'
-        elif preview["fetch_status"] == "expired":
-            detail += '<p class="panel-note">图片已过期或未随备份恢复，请通过其他方式核实。</p>'
-        elif preview["attachment_id"] is not None:
-            detail += '<p class="panel-note">图片加载失败，请通过其他方式核实。</p>'
     return (
-        f'{detail}<input type="hidden" name="ignore_version" value="{escape_html(version)}">'
-        '<label class="confirm-label"><input type="checkbox" name="confirm" value="yes" required> '
-        "确认非紧急求助，无需回复</label>"
+        f'{_emergency_ignore_preview(row.get("ignore_preview"))}'
+        f'<input type="hidden" name="ignore_version" value="{escape_html(version)}">'
+        f'{_EMERGENCY_CONFIRM_CHECKBOX}'
     )
 
 
 def _render_inbox_ignore_control(
-    row: Mapping[str, object],
-    *,
-    active_view: str,
-    show_closed: bool,
-    hide_auto_replied: bool = False,
-    inbox_filter: str | None = None,
-    page_size: int = PAGE_SIZE,
-    inbox_page: int = 1,
-    cases_page: int = 1,
-    emergency_page: int = 1,
-    closed_page: int = 1,
-    batch_seqs: str = "",
+    row: Mapping[str, Any], page_state: Mapping[str, Any],
 ) -> tuple[str, str]:
-    seq = _safe_int(row.get("seq"), 0)
-    state_inputs = _inbox_form_state_inputs(
-        active_view=active_view,
-        show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
-        inbox_filter=inbox_filter,
-        page_size=page_size,
-        inbox_page=inbox_page,
-        cases_page=cases_page,
-        emergency_page=emergency_page,
-        closed_page=closed_page,
-        batch_seqs=batch_seqs,
-    )
-    ignored = bool(row.get("ignored"))
-    subject = "本批私信" if batch_seqs else "这条私信"
+    seq = int(row["session_seq"])
+    state_inputs = _inbox_form_state_inputs(**page_state)
+    ignored = row["session_ignored"]
     action = "restore" if ignored else "ignore"
     label = "撤销忽略" if ignored else "忽略"
-    version = str(row.get("ignore_version") or "")
+    confirmation = ""
+    cases = row["session_cases"]
     if ignored:
-        if version:
-            state_inputs += f'<input type="hidden" name="ignore_version" value="{escape_html(version)}">'
-        note = "撤销后，关联的紧急工单将恢复为待办。" if version else f"撤销后，{subject}会恢复为原来的处理状态。"
-    elif version:
-        note = f"忽略{subject}会同时将关联的紧急工单移出待办。此操作不会发送微信消息。"
+        note = "撤销后，本会话会恢复为原来的处理状态。"
+        if any(case["status"] == "ignored" for case in cases):
+            note += "关联的已忽略工单将恢复为待办。"
     else:
-        note = f"将{subject}标为无需回复。此操作不会发送微信消息。"
+        note = "将本会话中的所有私信标为无需回复。此操作不会发送微信消息。"
+        if any(case["status"] in ("open", "replied") for case in cases):
+            note = "忽略本会话会同时将关联的待办工单移出待办。此操作不会发送微信消息。"
+        if row["session_confirm"]:
+            note = "忽略本会话会同时将关联的待办工单（含紧急工单）移出待办。此操作不会发送微信消息。"
+            emergency_ids = {case["case_id"] for case in cases if case["case_kind"] == "emergency"}
+            for batch in (*row["previous_batches"], row):
+                for member in batch.get("messages") or (batch,):
+                    case_id = member["resolved_case_id"]
+                    if case_id in emergency_ids and member.get("ignore_preview"):
+                        confirmation += _emergency_ignore_preview(member["ignore_preview"], session=True)
+                        emergency_ids.remove(case_id)
+            confirmation += _EMERGENCY_CONFIRM_CHECKBOX
     return _inbox_operation(
         seq, action, label,
         f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/{action}">'
-        f'{state_inputs}<p class="panel-note">{note}</p>'
-        f'{_emergency_ignore_confirmation(row) if version and not ignored else ""}'
+        f'{state_inputs}<input type="hidden" name="session_version" value="{escape_html(row["session_version"])}">'
+        f'<p class="panel-note">{note}</p>{confirmation}'
         f'<button class="button button--xs" type="submit">确认{label}</button></form>',
     )
 
 
-def _render_inbox_remediation_controls(
-    row: Mapping[str, object],
-    *,
-    can_manage: bool,
-    can_escalate: bool,
-    can_reply: bool,
-    is_text_eligible: bool,
-    active_view: str,
-    show_closed: bool,
-    hide_auto_replied: bool = False,
-    inbox_filter: str | None = None,
-    page_size: int = PAGE_SIZE,
-    inbox_page: int = 1,
-    cases_page: int = 1,
-    emergency_page: int = 1,
-    closed_page: int = 1,
-    batch_seqs: str = "",
-) -> list[tuple[str, str]]:
-    seq = _safe_int(row.get("seq"), 0)
-    if seq <= 0 or not can_manage:
-        return []
-    raw_fb_id = row.get("feedback_id")
-    fb_id = _safe_int(raw_fb_id, 0) if raw_fb_id is not None else 0
-    raw_case_id = row.get("staff_case_id")
-    case_id = _safe_int(raw_case_id, 0) if raw_case_id is not None else 0
-    state_inputs = _inbox_form_state_inputs(
-        active_view=active_view,
-        show_closed=show_closed,
-        hide_auto_replied=hide_auto_replied,
-        inbox_filter=inbox_filter,
-        page_size=page_size,
-        inbox_page=inbox_page,
-        cases_page=cases_page,
-        emergency_page=emergency_page,
-        closed_page=closed_page,
-        batch_seqs=batch_seqs,
-    )
-    parts: list[tuple[str, str]] = []
-    subject = "本批私信" if batch_seqs else "这条私信"
-    if is_text_eligible and fb_id <= 0 and case_id <= 0:
-        raw_quota = row.get("reply_quota")
-        quota = raw_quota if isinstance(raw_quota, Mapping) else {}
-        receipt_html = (
-            '<label class="inbox-receipt-check">'
-            '<input type="checkbox" name="send_receipt" value="yes"> 同时补发反馈回执'
-            "</label>"
-            if can_reply and quota.get("can_reply", False)
-            else ""
+def _render_inbox_staff_control(
+    row: Mapping[str, Any], page_state: Mapping[str, Any],
+) -> tuple[str, str] | None:
+    members = row.get("messages") or (row,)
+    if (
+        not row["can_manage"]
+        or any(
+            member["resolved_case_id"] is not None or str(member["filter_category"] or "").strip().lower() == "gray_enroll"
+            for member in members
         )
-        parts.append(_inbox_operation(
-            seq, "to-feedback", "转入反馈",
-            f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-feedback">'
-            f'{state_inputs}<p class="panel-note">将{subject}收录到「意见反馈」。</p>{receipt_html}'
-            '<button class="button button--xs" type="submit">确认转入</button></form>',
-        ))
-    if can_escalate and case_id <= 0:
-        note = "将本批私信合并为一条人工工单，供馆员跟进。" if batch_seqs else "创建一条人工工单，供馆员跟进。"
-        parts.append(_inbox_operation(
-            seq, "to-staff", "转人工工单",
-            f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-staff">'
-            f'{state_inputs}<p class="panel-note">{note}</p>'
-            '<button class="button button--xs" type="submit">确认转人工工单</button></form>',
-        ))
-    return parts
+        or not any(_is_inbox_text_eligible(member) for member in members)
+    ):
+        return None
+    seq = int(row["seq"])
+    batch_seqs = _batch_seqs(row)
+    state_inputs = _inbox_form_state_inputs(**page_state, batch_seqs=batch_seqs)
+    note = "将本批私信合并为一条人工工单，供馆员跟进。" if batch_seqs else "创建一条人工工单，供馆员跟进。"
+    return _inbox_operation(
+        seq, "to-staff", "转人工工单",
+        f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-staff">'
+        f'{state_inputs}<p class="panel-note">{note}</p>'
+        '<button class="button button--xs" type="submit">确认转人工工单</button></form>',
+    )
 
 
 def _department_transfer_fields(
@@ -1344,8 +1300,12 @@ def _render_session_state(row: Mapping[str, Any], *, auto_replied: bool, staff_r
     return '<span class="badge good case-state">已处理</span>'
 
 
+def _batch_seqs(row: Mapping[str, Any]) -> str:
+    members = row.get("messages")
+    return ",".join(str(member["seq"]) for member in members) if members else ""
+
+
 def _render_inbox_batch(
-    store: SupportStore,
     row: Mapping[str, Any],
     *,
     can_reply: bool,
@@ -1356,19 +1316,13 @@ def _render_inbox_batch(
 ) -> str:
     seq = _safe_int(row.get("seq"), 0)
     members = row.get("messages") or (row,)
-    batch_seqs = ",".join(str(member["seq"]) for member in members) if len(members) > 1 else ""
+    batch_seqs = _batch_seqs(row)
     action_state = dict(page_state, batch_seqs=batch_seqs)
-    row_can_manage = can_ignore and bool(row["can_manage"])
-    case_ids = {_safe_int(member["resolved_case_id"], 0) for member in members}
-    versions = {member["ignore_version"] for member in members if member.get("ignore_version")}
-    non_gray = all(str(member["filter_category"] or "").strip().lower() != "gray_enroll" for member in members)
-    text_eligible = [_is_inbox_text_eligible(member) for member in members]
-    is_text_eligible = all(text_eligible)
     is_ignored = bool(row.get("ignored"))
     previous_batches = row["previous_batches"] if session else ()
     state_html = _render_inbox_state(row) if previous_batches or not session else ""
     auto_replies_html, has_sent_reply = _render_auto_replies(
-        row, can_reply=can_reply, department=department, **action_state,
+        row, can_reply=can_reply and session, department=department, **action_state,
     )
     session_meta = cases_html = previous_html = ""
     if session:
@@ -1405,13 +1359,13 @@ def _render_inbox_batch(
         cases_html = _render_session_cases(row)
         if previous_batches:
             older = "".join(_render_inbox_batch(
-                store, batch, can_reply=can_reply, can_ignore=can_ignore,
+                batch, can_reply=False, can_ignore=False,
                 department=department, page_state=page_state,
             ) for batch in previous_batches)
             previous_html = (
                 '<details class="queue-details inbox-previous-batches" '
                 f'data-inbox-toggle-key="previous-{row["session_seq"]}">'
-                f'<summary>查看更早消息及操作（{len(previous_batches)} 批）</summary>{older}</details>'
+                f'<summary>查看更早消息（{len(previous_batches)} 批）</summary>{older}</details>'
             )
     else:
         if has_sent_reply and not is_ignored:
@@ -1421,41 +1375,26 @@ def _render_inbox_batch(
             state_html += f'<span class="badge {badge["status_tone"]}">{escape_html(badge["status_label"])}</span>'
     state_html += auto_replies_html
     reply_logs_html = _render_staff_replies(row)
-    actions: list[tuple[str, str]] = []
-    if row_can_manage and len(case_ids - {0}) <= 1 and len(versions) <= 1:
-        actions.append(_render_inbox_ignore_control(row, **action_state))
-    feedback_ids = {_safe_int(member.get("feedback_id"), 0) for member in members}
     feedback_id = _safe_int(row.get("feedback_id"), 0)
-    if is_text_eligible and feedback_id > 0 and len(feedback_ids) == 1:
+    if feedback_id > 0 and all(member.get("feedback_id") == feedback_id and _is_inbox_text_eligible(member) for member in members):
         state_html += f'<span class="badge good">已入反馈 #{feedback_id}</span>'
-    actions.extend(_render_inbox_remediation_controls(
-        row, can_manage=can_ignore, can_reply=can_reply,
-        can_escalate=row_can_manage and non_gray and any(text_eligible) and case_ids == {0},
-        is_text_eligible=is_text_eligible and case_ids == {0} and feedback_ids == {0},
-        **action_state,
-    ))
 
-    reply_trigger = ""
-    if can_reply and seq > 0:
-        raw_quota = row.get("reply_quota")
-        reply_trigger = _history_reply_trigger(seq, raw_quota if isinstance(raw_quota, Mapping) else None)
-    if row_can_manage and non_gray and len(case_ids) == 1:
-        linked_id = next(iter(case_ids))
-        linked_case = store.get_staff_case_target(linked_id) if linked_id else None
-        transfer = _department_transfer_fields(
-            owner=str(linked_case.get("department") or "") if linked_case else "circulation",
-            department=department, can_manage=True,
-            transfer_version=int(linked_case.get("transfer_version", 0)) if linked_case else 0,
-        )
-        if transfer is not None:
-            label, fields = transfer
-            actions.append(_inbox_operation(
-                seq, "transfer", label,
-                f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/transfer">'
-                f'{_inbox_form_state_inputs(**action_state)}{fields}'
-                f'<button class="button button--xs" type="submit">确认{label}</button></form>',
-            ))
-    row_actions = _row_actions(seq, reply_trigger, actions)
+    row_actions = ""
+    if session:
+        actions: list[tuple[str, str]] = []
+        if can_ignore:
+            if row["session_version"]:
+                actions.append(_render_inbox_ignore_control(row, page_state))
+            for batch in (row, *reversed(previous_batches)):
+                staff_control = _render_inbox_staff_control(batch, page_state)
+                if staff_control is not None:
+                    actions.append(staff_control)
+                    break
+        reply_trigger = ""
+        if can_reply and seq > 0:
+            raw_quota = row.get("reply_quota")
+            reply_trigger = _history_reply_trigger(seq, raw_quota if isinstance(raw_quota, Mapping) else None)
+        row_actions = _row_actions(seq, reply_trigger, actions)
     message_html = "".join(_render_inbox_message(
         member, int(member["seq"]), show_time=not session or bool(batch_seqs),
     ) for member in members)
@@ -1469,13 +1408,13 @@ def _render_inbox_batch(
             f'{session_meta}{batch_count}{message_html}</div>'
         )
     body = f'{message_html}<div class="inbox-state-group">{state_html}</div>{reply_logs_html}{row_actions}'
-    batch_attr = f' data-session-batch-seq="{seq}"'
-    if batch_seqs or not session:
-        batch_attr += f' data-batch-seqs="{escape_html(batch_seqs)}"'
     if not session:
         row_cls = "case-row--compact inbox-session-batch" + (" case-row--ignored" if is_ignored else "")
-        return f'<div class="{row_cls}"{batch_attr}>{body}</div>'
+        return f'<div class="{row_cls}">{body}</div>'
 
+    batch_attr = f' data-session-batch-seq="{seq}"'
+    if batch_seqs:
+        batch_attr += f' data-batch-seqs="{escape_html(batch_seqs)}"'
     session_seq = int(row["session_seq"])
     ignored = bool(row["session_ignored"])
     row_cls = "case-row case-row--compact" + (" case-row--ignored" if ignored else "")
@@ -1506,7 +1445,7 @@ def render_inbox(
     department: str | None = None,
     total_count: int | None = None,
 ) -> str:
-    """Render retained reader conversations with original batch-scoped operations."""
+    """Render retained reader conversations with session controls and read-only older batches."""
     view = active_view if active_view in _VALID_VIEWS else "all"
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_size = normalize_page_size(page_size)
@@ -1592,7 +1531,7 @@ def render_inbox(
         emergency_page=emergency_page, closed_page=closed_page,
     )
     items = [_render_inbox_batch(
-        store, row, can_reply=can_reply, can_ignore=can_ignore,
+        row, can_reply=can_reply, can_ignore=can_ignore,
         department=department, page_state=page_state, session=True,
     ) for row in page_rows]
 

@@ -1493,7 +1493,9 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertNotIn("<form", menu)
                 self.assertNotIn('type="submit"', menu)
                 positions = []
-                for action in ("ignore", "to-feedback", "to-staff", "transfer"):
+                for removed in ("to-feedback", "transfer"):
+                    self.assertNotIn(f'inbox-operation-{ev_direct.seq}-{removed}', row_actions)
+                for action in ("ignore", "to-staff"):
                     dialog_id = f"inbox-operation-{ev_direct.seq}-{action}"
                     positions.append(menu.index(f'aria-controls="{dialog_id}"'))
                     dialog = dialogs.split(f'id="{dialog_id}"', 1)[1].split("</dialog>", 1)[0]

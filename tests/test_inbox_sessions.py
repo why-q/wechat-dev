@@ -29,6 +29,43 @@ class InboxSessionTests(unittest.TestCase):
     def sessions(self, **kwargs):
         return self.store.list_librarian_inbox(group_sessions=True, **kwargs)
 
+    def test_session_ignore_route_rejects_stale_and_mixed_scope_before_changing_any_message(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from support_backend import SupportPipeline
+        from support_backend.dashboard import create_dashboard_router
+
+        origin = 'https://dashboard.example'
+        app = FastAPI()
+        app.include_router(create_dashboard_router(admin_password='admin-password', public_origin=origin))
+        app.state.support_pipeline = SupportPipeline(self.store, auto_reply_enabled=False)
+        client = self.enterContext(TestClient(app, base_url=origin, follow_redirects=False))
+
+        def submit(seq, version, action='ignore', **fields):
+            result = client.post(
+                f'/dashboard/librarian/inbox/{seq}/{action}', auth=('admin', 'admin-password'),
+                headers={'origin': origin}, data={'session_version': version, **fields},
+            )
+            self.assertEqual(result.status_code, 303)
+            return result.headers['location']
+
+        hello = self.receive('你好')
+        old = self.sessions()[0]['session_version']
+        self.now += 300
+        other = self.receive('其他咨询', reader='other')
+        question = self.receive('能在手机上看知网吗？')
+        version = self.sessions()[0]['session_version']
+        self.assertIn('ignore-stale', submit(hello.seq, old))
+        for fields in ({'history_single': 'yes'}, {'batch_seqs': str(question.seq)}):
+            self.assertIn('invalid', submit(question.seq, version, **fields))
+        self.assertFalse(any(row['ignored'] for row in self.store.list_librarian_inbox()))
+        self.assertIn('inbox-ignored', submit(question.seq, version))
+        ignored = {row['seq'] for row in self.store.list_librarian_inbox() if row['ignored']}
+        self.assertEqual(ignored, {hello.seq, question.seq})
+        self.assertEqual([row['seq'] for row in self.sessions(inbox_filter='hide_replied')], [other.seq])
+        self.assertIn('inbox-restored', submit(question.seq, self.sessions()[0]['session_version'], 'restore'))
+        self.assertFalse(any(row['ignored'] for row in self.store.list_librarian_inbox()))
+
     def test_greeting_sent_after_question_never_answers_the_question_with_same_batch_id(self):
         greeting = self.receive('你好')
         self.now += 300

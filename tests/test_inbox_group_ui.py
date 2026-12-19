@@ -82,30 +82,45 @@ class InboxGroupUITests(unittest.TestCase):
         base = f"/dashboard/librarian/inbox/{latest.seq}"
         forms = _forms(group)
         self.assertCountEqual([path for path, _ in forms], [
-            f"{base}/ignore", f"{base}/to-feedback", f"{base}/to-staff", f"{base}/transfer",
-            f"{base}/shadow/{draft_id}/send",
+            f"{base}/ignore", f"{base}/to-staff", f"{base}/shadow/{draft_id}/send",
         ])
-        for _, body in forms:
-            self.assertIn(f'name="batch_seqs" value="{seqs}"', body)
+        self.assertEqual(group.count('popovertarget="inbox-operations-'), 1)
+        for path, body in forms:
+            if path.endswith("/ignore"):
+                self.assertRegex(body, r'name="session_version" value="[^\"]+"')
+                self.assertNotIn('name="batch_seqs"', body)
+                self.assertNotIn('name="ignore_version"', body)
+                self.assertNotIn('name="confirm"', body)
+            else:
+                self.assertIn(f'name="batch_seqs" value="{seqs}"', body)
+                self.assertNotIn('name="session_version"', body)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js required for history UI runtime test")
-    def test_history_reply_submits_group_snapshot_but_single_actions_do_not(self) -> None:
+    def test_history_reply_uses_latest_batch_and_feedback_remains_per_message(self) -> None:
+        older = self.ingest("older", "更早的问题")
+        self.store.flush_batch(older.batch.batch_id)
         first = self.ingest("first", "哪里可以充电？")
         latest = self.ingest("second", "自习区有插座吗？")
+        self.assertNotEqual(older.batch.batch_id, latest.batch.batch_id)
+        single_older = self.ingest("older-single", "昨天开馆吗？", reader="other-reader")
+        self.store.flush_batch(single_older.batch.batch_id)
         single = self.ingest("single", "几点闭馆？", reader="other-reader")
+        self.assertNotEqual(single_older.batch.batch_id, single.batch.batch_id)
         self.store.ignore_inbox_event(single.seq, ignored_by="manager")
         rendered = render_inbox(self.store, can_reply=True, can_ignore=True)
         group = _row(rendered, latest.seq)
-        batch_seqs = re.search(r'data-batch-seqs="([^"]+)"', group).group(1)
+        batch_seqs = re.search(r'data-batch-seqs="([^\"]+)"', group).group(1)
+        self.assertEqual(batch_seqs, f"{first.seq},{latest.seq}")
         histories = {
             str(seq): format_inbox_history_payload(
-                self.store.get_inbox_message_history(seq, include_actions=True), can_reply=True, can_ignore=True,
+                self.store.get_inbox_message_history(seq, include_actions=True, scope="session"),
+                can_reply=True, can_ignore=True,
             )
-            for seq in (latest.seq, single.seq)
+            for seq in (older.seq, latest.seq, single_older.seq, single.seq)
         }
         harness = r"""
 const assert = require('node:assert/strict');
-const {script, histories, batchSeqs, latest, first, single} = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const {script, histories, batchSeqs, latest, first, older, single, singleOlder} = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 class El {
   constructor(tag) {
     this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.listeners = {};
@@ -144,15 +159,22 @@ class El {
 }
 const body = new El('body'), inbox = body.appendChild(new El('div'));
 inbox.id = 'inbox';
-function row(seq, batch) {
+function row(seq, batch, previousSeq) {
   const li = inbox.appendChild(new El('li'));
   li.className = 'case-row case-row--compact'; li.setAttribute('data-inbox-seq', seq);
+  li.setAttribute('data-session-batch-seq', seq);
   if (batch) li.setAttribute('data-batch-seqs', batch);
-  const b = li.appendChild(new El('button'));
-  b.setAttribute('data-inbox-history-seq', seq); b.setAttribute('data-history-reply', '');
-  return b;
+  const reply = li.appendChild(new El('button'));
+  reply.setAttribute('data-inbox-history-seq', seq); reply.setAttribute('data-history-reply', '');
+  const details = li.appendChild(new El('details'));
+  details.className = 'inbox-previous-batches';
+  const preview = details.appendChild(new El('div'));
+  preview.className = 'case-row--compact inbox-session-batch';
+  const previous = preview.appendChild(new El('button'));
+  previous.setAttribute('data-inbox-history-seq', previousSeq);
+  return {reply, previous};
 }
-const groupTrigger = row(latest, batchSeqs), singleTrigger = row(single, '');
+const group = row(latest, batchSeqs, older), standalone = row(single, '', singleOlder);
 const posts = [];
 global.document = {
   body, hidden: false, addEventListener() {}, contains: n => body.contains(n),
@@ -189,34 +211,41 @@ async function submit(dlg) {
   form.dispatch('submit', {preventDefault() {}});
   await flush();
 }
-(async () => {
-  let dlg = await open(groupTrigger);
+function assertFeedbackActions(dlg, seqs) {
   const actions = dlg.querySelectorAll('.inbox-history-actions').flatMap(w => w.querySelectorAll('form'));
-  assert.deepEqual(actions.map(f => f.getAttribute('action')), [first, latest].flatMap(seq => [
-    `/dashboard/librarian/inbox/${seq}/ignore`, `/dashboard/librarian/inbox/${seq}/to-feedback`,
-  ]));
+  assert.deepEqual(actions.map(f => f.getAttribute('action')), seqs.map(seq => `/dashboard/librarian/inbox/${seq}/to-feedback`));
   for (const f of actions) {
     assert.equal(f.querySelector('input[name="batch_seqs"]'), null);
-    if (f.getAttribute('action').endsWith('/ignore')) assert.equal(f.querySelector('input[name="history_single"]').value, 'yes');
+    assert.equal(f.querySelector('input[name="history_single"]'), null);
+    assert.equal(f.querySelector('input[name="session_version"]'), null);
   }
+}
+(async () => {
+  let dlg = await open(group.reply);
+  assertFeedbackActions(dlg, [older, first, latest]);
   await submit(dlg);
   assert.equal(posts[0].url, `/dashboard/librarian/inbox/${latest}/reply`);
   assert.equal(posts[0].fields.batch_seqs, batchSeqs);
   dlg.querySelector('.inbox-history-close').dispatch('click', {});
-  dlg = await open(singleTrigger);
-  const restore = dlg.querySelector('.inbox-history-actions').querySelector('form');
-  assert.equal(restore.getAttribute('action'), `/dashboard/librarian/inbox/${single}/restore`);
-  assert.equal(restore.querySelector('input[name="history_single"]').value, 'yes');
+  dlg = await open(group.previous);
+  assertFeedbackActions(dlg, [older, first, latest]);
   await submit(dlg);
-  assert.equal(posts[1].url, `/dashboard/librarian/inbox/${single}/reply`);
-  assert.equal(posts[1].fields.batch_seqs, undefined);
+  assert.equal(posts[1].url, `/dashboard/librarian/inbox/${latest}/reply`);
+  assert.equal(posts[1].fields.batch_seqs, batchSeqs);
+  dlg.querySelector('.inbox-history-close').dispatch('click', {});
+  dlg = await open(standalone.previous);
+  assertFeedbackActions(dlg, [singleOlder, single]);
+  await submit(dlg);
+  assert.equal(posts[2].url, `/dashboard/librarian/inbox/${single}/reply`);
+  assert.equal(posts[2].fields.batch_seqs, undefined);
 })().catch(err => {console.error(err); process.exitCode = 1;});
 """
         subprocess.run(
             [shutil.which("node"), "-e", harness],
             input=json.dumps({
                 "script": _LIBRARIAN_TABS_SCRIPT, "histories": histories, "batchSeqs": batch_seqs,
-                "latest": latest.seq, "first": first.seq, "single": single.seq,
+                "latest": latest.seq, "first": first.seq, "older": older.seq,
+                "single": single.seq, "singleOlder": single_older.seq,
             }),
             text=True, capture_output=True, check=True, timeout=10,
         )
@@ -291,17 +320,18 @@ async function submit(dlg) {
         self.assertTrue(all("inbox_action" not in item for item in items("manager")))
         group = _row(render_inbox(self.store, can_ignore=True), latest.seq)
         ignore_form = dict(_forms(group))[f"/dashboard/librarian/inbox/{latest.seq}/ignore"]
-        self.assertIn(f'name="batch_seqs" value="{first.seq},{latest.seq}"', ignore_form)
-        self.assertRegex(ignore_form, r'name="ignore_version" value="[^"]+"')
+        self.assertNotIn('name="batch_seqs"', ignore_form)
+        self.assertNotIn('name="ignore_version"', ignore_form)
+        self.assertRegex(ignore_form, r'name="session_version" value="[^"]+"')
         self.assertIn('name="confirm" value="yes" required', ignore_form)
         self.assertIn("确认非紧急求助，无需回复", ignore_form)
-        version = re.search(r'name="ignore_version" value="([^"]+)"', ignore_form).group(1)
-        stale = client.post(
+        version = re.search(r'name="session_version" value="([^"]+)"', ignore_form).group(1)
+        unconfirmed = client.post(
             f"/dashboard/librarian/inbox/{latest.seq}/ignore",
-            data={"history_single": "yes", "ignore_version": version, "confirm": "yes"},
+            data={"session_version": version},
             auth=("manager", "manager-test-password"),
             headers={"origin": "https://dashboard.example", "sec-fetch-site": "same-origin"},
             follow_redirects=False,
         )
-        self.assertEqual(stale.status_code, 303)
+        self.assertEqual(unconfirmed.status_code, 303)
         self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "open")

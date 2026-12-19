@@ -800,9 +800,16 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
         return form.group(1)
 
     def _ignore_version(self, form: str) -> str:
-        match = re.search(r'<input type="hidden" name="ignore_version" value="([^"]+)"', form)
-        self.assertIsNotNone(match, "missing ignore_version in GET form")
-        return unescape(match.group(1))
+        return self._version_fields("cases", form)["ignore_version"]
+
+    def _version_fields(self, view: str, form: str) -> dict[str, str]:
+        field = "session_version" if view == "inbox" else "ignore_version"
+        if view == "inbox":
+            for legacy_field in ("ignore_version", "batch_seqs", "history_single"):
+                self.assertNotIn(f'name="{legacy_field}"', form)
+        match = re.search(rf'<input type="hidden" name="{field}" value="([^"]+)"', form)
+        self.assertIsNotNone(match, f"missing {field} in GET form")
+        return {field: unescape(match.group(1))}
 
     def _submit_ignore(self, path: str, view: str, result: str, **fields: str) -> None:
         response = self.client.request(
@@ -834,7 +841,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 form = self._get_action_form(f"{path}/ignore")
                 self.assertIn('<input type="checkbox" name="confirm" value="yes" required>', form)
                 self.assertIn("确认非紧急求助，无需回复", form)
-                version = self._ignore_version(form)
+                version = self._version_fields("inbox", form)
 
                 for ignore, key in ((self.store.ignore_staff_case, case_id), (self.store.ignore_inbox_event, seq)):
                     with self.assertRaises(ValueError, msg=ignore.__name__):
@@ -843,10 +850,10 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
 
                 for fields, result, status in (
                     ({}, "invalid", "open"),
-                    ({"ignore_version": version}, "invalid", "open"),
-                    ({"confirm": "no", "ignore_version": version}, "invalid", "open"),
+                    (version, "invalid", "open"),
+                    ({"confirm": "no", **version}, "invalid", "open"),
                     ({"confirm": "yes"}, "ignore-stale", "open"),
-                    ({"confirm": "yes", "ignore_version": version}, "inbox-ignored", "ignored"),
+                    ({"confirm": "yes", **version}, "inbox-ignored", "ignored"),
                 ):
                     with self.subTest(fields=fields):
                         self._submit_ignore(f"{path}/ignore", "inbox", result, **fields)
@@ -856,18 +863,29 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 self.assertNotIn('name="confirm"', undo_form)
                 restored = self.client.request(
                     "POST", f"{path}/restore",
-                    body=urlencode({"view": "inbox", "ignore_version": self._ignore_version(undo_form)}).encode(),
+                    body=urlencode({"view": "inbox", **self._version_fields("inbox", undo_form)}).encode(),
                     headers=self.lib_headers,
                 )
                 self.assertEqual(restored.status_code, 303)
                 self.assertEqual(restored.headers["location"], "/dashboard/librarian?view=inbox&result=inbox-restored")
                 assert_state("open")
 
+                # Older inbox clients still submit the linked emergency case version.
+                legacy = self.store.list_librarian_inbox(through_seq=seq, limit=1)[0]
+                self._submit_ignore(f"{path}/ignore", "inbox", "inbox-ignored",
+                                    confirm="yes", ignore_version=legacy["ignore_version"])
+                assert_state("ignored", ignored=True)
+                legacy = self.store.list_librarian_inbox(through_seq=seq, limit=1)[0]
+                self._submit_ignore(f"{path}/restore", "inbox", "inbox-restored", ignore_version=legacy["ignore_version"])
+                assert_state("open")
+
                 self.store.close_staff_case(case_id)
-                self.assertNotIn('name="confirm"', self._get_action_form(f"{path}/ignore"))
+                form = self._get_action_form(f"{path}/ignore")
+                self.assertNotIn('name="confirm"', form)
                 ignored = self.client.request(
                     "POST", f"{path}/ignore",
-                    body=urlencode({"view": "inbox"}).encode(), headers=self.lib_headers,
+                    body=urlencode({"view": "inbox", **self._version_fields("inbox", form)}).encode(),
+                    headers=self.lib_headers,
                 )
                 self.assertEqual(ignored.status_code, 303)
                 self.assertEqual(ignored.headers["location"], "/dashboard/librarian?view=inbox&result=inbox-ignored")
@@ -902,20 +920,23 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 ignore = paths[ignore_view] + "/ignore"
                 form = self._get_action_form(ignore, view=ignore_view)
                 self.assertIn('<input type="checkbox" name="confirm" value="yes" required>', form)
-                version = self._ignore_version(form)
-                self._submit_ignore(ignore, ignore_view, "invalid", ignore_version=version)
+                version = self._version_fields(ignore_view, form)
+                pre_ignore_undo_version = self._version_fields(
+                    undo_view, self._get_action_form(paths[undo_view] + "/ignore", view=undo_view),
+                )
+                self._submit_ignore(ignore, ignore_view, "invalid", **version)
                 assert_state(False)
                 self._submit_ignore(ignore, ignore_view, "ignore-stale", confirm="yes")
                 assert_state(False)
                 self._submit_ignore(ignore, ignore_view, prefixes[ignore_view] + "ignored",
-                                    confirm="yes", ignore_version=version)
+                                    confirm="yes", **version)
                 assert_state(True)
 
                 undo = paths[undo_view] + "/restore"
-                undo_version = self._ignore_version(self._get_action_form(undo, view=undo_view + "&show=all"))
-                self._submit_ignore(undo, undo_view, "restore-stale", ignore_version=version)
+                undo_version = self._version_fields(undo_view, self._get_action_form(undo, view=undo_view + "&show=all"))
+                self._submit_ignore(undo, undo_view, "restore-stale", **pre_ignore_undo_version)
                 assert_state(True)
-                self._submit_ignore(undo, undo_view, prefixes[undo_view] + "restored", ignore_version=undo_version)
+                self._submit_ignore(undo, undo_view, prefixes[undo_view] + "restored", **undo_version)
                 assert_state(False)
 
     def test_ambiguous_inbox_case_links_reject_writes(self) -> None:
@@ -944,11 +965,16 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                         )
                 before = [self.store.get_staff_case_target(case_id) for case_id in case_ids]
                 self.assertIsNone(write(event.seq))
-                response = self.client.request(
-                    "POST", f"/dashboard/librarian/inbox/{event.seq}/{action}",
-                    body=b"view=inbox", headers=self.lib_headers,
-                )
-                self.assertEqual(response.status_code, 404)
+                path = f"/dashboard/librarian/inbox/{event.seq}/{action}"
+                page = self.client.request("GET", "/dashboard/librarian?view=inbox", headers=self.lib_headers)
+                self.assertEqual(page.status_code, 200)
+                self.assertNotIn(f'action="{path}"', page.text)
+                for fields in ({}, {"session_version": "untrusted-version"}):
+                    response = self.client.request(
+                        "POST", path,
+                        body=urlencode({"view": "inbox", **fields}).encode(), headers=self.lib_headers,
+                    )
+                    self.assertEqual(response.status_code, 404)
                 self.assertEqual([self.store.get_staff_case_target(case_id) for case_id in case_ids], before)
                 self.assertEqual(self.store.list_librarian_inbox()[0]["ignored"], ignored)
 
@@ -960,12 +986,12 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
             self.store._conn.execute("UPDATE inbound_events SET staff_case_id = NULL WHERE seq = ?", (seq,))
 
         path = f"/dashboard/librarian/inbox/{seq}/ignore"
-        version = self._ignore_version(self._get_action_form(path))
-        self._submit_ignore(path, "inbox", "invalid", ignore_version=version)
+        version = self._version_fields("inbox", self._get_action_form(path))
+        self._submit_ignore(path, "inbox", "invalid", **version)
         self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "replied")
         self.assertFalse(self.store.list_librarian_inbox()[0]["ignored"])
 
-        self._submit_ignore(path, "inbox", "inbox-ignored", confirm="yes", ignore_version=version)
+        self._submit_ignore(path, "inbox", "inbox-ignored", confirm="yes", **version)
         self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
         self.assertTrue(self.store.list_librarian_inbox()[0]["ignored"])
 
@@ -975,7 +1001,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
         case_path = f"/dashboard/librarian/cases/{case_id}/ignore"
         inbox_path = f"/dashboard/librarian/inbox/{seq}/ignore"
         old_forms = [
-            (path, view, self._ignore_version(self._get_action_form(path, view=view)))
+            (path, view, self._version_fields(view, self._get_action_form(path, view=view)))
             for path, view in ((case_path, "cases"), (inbox_path, "inbox"))
         ]
 
@@ -995,31 +1021,45 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
 
         for path, view, version in old_forms:
             with self.subTest(view=view):
-                self._submit_ignore(path, view, "ignore-stale", confirm="yes", ignore_version=version)
+                self._submit_ignore(path, view, "ignore-stale", confirm="yes", **version)
                 self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "open")
                 self.assertEqual(
                     {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
                     {seq: False, image.seq: False},
                 )
 
-        version = self._ignore_version(self._get_action_form(case_path, view="cases"))
-        self._submit_ignore(case_path, "cases", "ignored", confirm="yes", ignore_version=version)
+        # Only the latest message may anchor a new session form.
+        page = self.client.request("GET", "/dashboard/librarian?view=inbox", headers=self.lib_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn(f'action="{inbox_path}"', page.text)
+        fresh_path = f"/dashboard/librarian/inbox/{image.seq}/ignore"
+        version = self._version_fields("inbox", self._get_action_form(fresh_path))
+        self._submit_ignore(fresh_path, "inbox", "inbox-ignored", confirm="yes", **version)
+        self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
+        self.assertEqual(
+            {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
+            {seq: True, image.seq: True},
+        )
+        undo = fresh_path.removesuffix("/ignore") + "/restore"
+        self._submit_ignore(undo, "inbox", "inbox-restored", **self._version_fields("inbox", self._get_action_form(undo)))
+        version = self._version_fields("cases", self._get_action_form(case_path, view="cases"))
+        self._submit_ignore(case_path, "cases", "ignored", confirm="yes", **version)
         self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
         self.assertEqual(
             {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
             {seq: True, image.seq: True},
         )
 
-    def _get_emergency_ignore_forms(self, case_id: int, seq: int) -> dict[str, tuple[str, str]]:
+    def _get_emergency_ignore_forms(self, case_id: int, seq: int) -> dict[str, tuple[str, dict[str, str]]]:
         forms = {}
         for view, target in (("cases", case_id), ("inbox", seq)):
             path = f"/dashboard/librarian/{view}/{target}/ignore"
-            forms[view] = (path, self._ignore_version(self._get_action_form(path, view=view)))
+            forms[view] = (path, self._version_fields(view, self._get_action_form(path, view=view)))
         return forms
 
-    def _assert_ignore_forms_stale(self, forms: dict[str, tuple[str, str]]) -> None:
+    def _assert_ignore_forms_stale(self, forms: dict[str, tuple[str, dict[str, str]]]) -> None:
         for view, (path, version) in forms.items():
-            self._submit_ignore(path, view, "ignore-stale", confirm="yes", ignore_version=version)
+            self._submit_ignore(path, view, "ignore-stale", confirm="yes", **version)
 
     def test_old_ignore_forms_stay_stale_after_either_undo(self) -> None:
         for undo_view, prefix in (("cases", ""), ("inbox", "inbox-")):
@@ -1028,12 +1068,12 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                     case_id, seq = self._ingest_emergency(f"r_undo_{undo_view}_{fresh_view}")
                     old_forms = self._get_emergency_ignore_forms(case_id, seq)
                     path, version = old_forms[undo_view]
-                    self._submit_ignore(path, undo_view, f"{prefix}ignored", confirm="yes", ignore_version=version)
+                    self._submit_ignore(path, undo_view, f"{prefix}ignored", confirm="yes", **version)
                     undo = path.removesuffix("/ignore") + "/restore"
                     undo_form = self._get_action_form(undo, view=undo_view + "&show=all")
                     restored = self.client.request(
                         "POST", undo,
-                        body=urlencode({"view": undo_view, "ignore_version": self._ignore_version(undo_form)}).encode(),
+                        body=urlencode({"view": undo_view, **self._version_fields(undo_view, undo_form)}).encode(),
                         headers=self.lib_headers,
                     )
                     self.assertEqual(restored.status_code, 303)
@@ -1044,23 +1084,23 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                     self._assert_ignore_forms_stale(old_forms)
                     self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "open")
                     path, version = self._get_emergency_ignore_forms(case_id, seq)[fresh_view]
-                    self._submit_ignore(path, fresh_view, result, confirm="yes", ignore_version=version)
+                    self._submit_ignore(path, fresh_view, result, confirm="yes", **version)
                     self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
-                    self._submit_ignore(undo, undo_view, "restore-stale", ignore_version=self._ignore_version(undo_form))
+                    self._submit_ignore(undo, undo_view, "restore-stale", **self._version_fields(undo_view, undo_form))
                     self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
 
     def test_restore_forms_expire_after_backup_restore(self) -> None:
         case_id, seq = self._ingest_emergency("undo_backup")
         path, version = self._get_emergency_ignore_forms(case_id, seq)["cases"]
-        self._submit_ignore(path, "cases", "ignored", confirm="yes", ignore_version=version)
+        self._submit_ignore(path, "cases", "ignored", confirm="yes", **version)
         backup = self.root / "ignored.db"
         self.store.export_sqlite_backup(backup)
         for view, target in (("cases", case_id), ("inbox", seq)):
             undo = f"/dashboard/librarian/{view}/{target}/restore"
-            old = self._ignore_version(self._get_action_form(undo, view=view + "&show=all"))
+            old = self._version_fields(view, self._get_action_form(undo, view=view + "&show=all"))
             self.store.restore_from_sqlite(backup)
             self._submit_ignore(undo, view, "restore-stale")
-            self._submit_ignore(undo, view, "restore-stale", ignore_version=old)
+            self._submit_ignore(undo, view, "restore-stale", **old)
             self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
             self.assertTrue(self.store.list_librarian_inbox()[0]["ignored"])
 
@@ -1076,7 +1116,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "open")
                 forms = self._get_emergency_ignore_forms(case_id, seq)
                 path, version = forms[view]
-                self._submit_ignore(path, view, result, confirm="yes", ignore_version=version)
+                self._submit_ignore(path, view, result, confirm="yes", **version)
                 self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "ignored")
 
     def test_restore_normalizes_case_kinds(self) -> None:
@@ -1105,7 +1145,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 self.assertEqual(self.store.get_staff_case_target(case_id)["case_kind"], expected)
                 if expected == "emergency":
                     for view, (_, version) in self._get_emergency_ignore_forms(case_id, seq).items():
-                        self.assertTrue(version, view)
+                        self.assertTrue(next(iter(version.values())), view)
 
     def test_same_time_followup_without_source_event_keeps_full_text(self) -> None:
         case_id, seq = self._ingest_emergency("legacy_preview")
@@ -1136,7 +1176,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
         self.now += 1
         self.assertTrue(self.store.finish_outbound_reply(reply_id, status="sent"))
 
-        for view, key in (("cases", f"case-{case_id}"), ("inbox", str(seq))):
+        for view, key in (("cases", f"case-{case_id}"), ("inbox", str(followup.seq))):
             with self.subTest(view=view):
                 page = self.client.request("GET", f"/dashboard/librarian?view={view}", headers=self.lib_headers)
                 self.assertEqual(page.status_code, 200)
@@ -1195,9 +1235,8 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                     self.assertNotIn(other_label, form)
                     self.assertNotIn(text, form)
                     if view == "inbox":
-                        self.assertIn(f'name="batch_seqs" value="{source.seq},{image.seq}"', form)
                         self.assertIn('<input type="checkbox" name="confirm" value="yes" required>', form)
-                        self._ignore_version(form)
+                        self._version_fields("inbox", form)
 
     def test_ignore_previews_expand_original_source_text_not_merged_text(self) -> None:
         reader_id = "r_merged_preview"
@@ -1228,6 +1267,9 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
             with self.subTest(mismatch=mismatch):
                 reader_id = f"r_mismatch_{mismatch}"
                 case_id, source_seq = self._ingest_emergency(reader_id)
+                source_version = self._version_fields("inbox", self._get_action_form(
+                    f"/dashboard/librarian/inbox/{source_seq}/ignore",
+                ))
                 foreign = self._ingest_preview_text(
                     "r_other" if mismatch == "reader" else reader_id, f"foreign-{mismatch}",
                     "请问周末什么时候开馆？", account_id="gh_other" if mismatch == "account" else "gh_lib",
@@ -1251,8 +1293,16 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 self.assertIsNone(self.store.list_librarian_inbox()[0]["ignore_preview"])
                 self.assertIsNone(self.store.ignore_inbox_event(foreign.seq))
                 assert_state("open")
-                path, version = self._get_emergency_ignore_forms(case_id, source_seq)["cases"]
-                self._submit_ignore(path, "cases", "ignored", confirm="yes", ignore_version=version)
+                response = self.client.request(
+                    "POST", f"/dashboard/librarian/inbox/{foreign.seq}/ignore",
+                    body=urlencode({"view": "inbox", "confirm": "yes", **source_version}).encode(),
+                    headers=self.lib_headers,
+                )
+                self.assertEqual(response.status_code, 404)
+                assert_state("open")
+                path = f"/dashboard/librarian/cases/{case_id}/ignore"
+                version = self._version_fields("cases", self._get_action_form(path, view="cases"))
+                self._submit_ignore(path, "cases", "ignored", confirm="yes", **version)
                 self.assertIsNone(self.store.restore_ignored_inbox_event(foreign.seq))
                 assert_state("ignored", source_ignored=True)
                 with self.store._conn:
@@ -1263,17 +1313,36 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 assert_state("open", foreign_ignored=True)
 
     def test_inbox_ignore_restore_and_permission_enforcement(self) -> None:
-        ing = self.store.ingest_event(
-            {
-                "transport": "cloud",
-                "to_user": "gh_lib",
-                "from_user": "r_inbox",
-                "msg_type": "text",
-                "msg_id": "m_ib_1",
-                "content": "发错窗口啦 买菜清单：牛奶 鸡蛋",
-            },
-            classify_message("text", "发错窗口啦 买菜清单：牛奶 鸡蛋"),
+        old = self._ingest_preview_text("r_inbox", "old", "请问这本书可以续借吗？")
+        assert old.batch is not None
+        self.assertIsNotNone(self.store.flush_batch(old.batch.batch_id))
+        self.now += 25 * 3600
+        earlier = self._ingest_preview_text("r_inbox", "earlier", "发错窗口啦 买菜清单：牛奶")
+        assert earlier.batch is not None
+        self.assertIsNotNone(self.store.flush_batch(earlier.batch.batch_id))
+        self.now += 1
+        ing = self._ingest_preview_text("r_inbox", "latest", "发错窗口啦 买菜清单：鸡蛋")
+        foreign_reader = self._ingest_preview_text("r_other", "outside-reader", "请问周末开馆时间？")
+        foreign_account = self._ingest_preview_text(
+            "r_inbox", "outside-account", "请问今天开馆时间？", account_id="gh_other",
         )
+        assert ing.batch is not None
+        self.assertNotEqual(earlier.batch.batch_id, ing.batch.batch_id)
+
+        def assert_state(ignored: bool) -> None:
+            self.assertEqual(
+                {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
+                {old.seq: False, earlier.seq: ignored, ing.seq: ignored,
+                 foreign_reader.seq: False, foreign_account.seq: False},
+            )
+
+        ignore_path = f"/dashboard/librarian/inbox/{ing.seq}/ignore"
+        page = self.client.request("GET", "/dashboard/librarian?view=inbox", headers=self.lib_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn(f'action="/dashboard/librarian/inbox/{earlier.seq}/ignore"', page.text)
+        self.assertIn(f'action="/dashboard/librarian/inbox/{old.seq}/ignore"', page.text)
+        form = self._get_action_form(ignore_path)
+        version = self._version_fields("inbox", form)
 
         # Read-only librarian without PERM_CLOSE_CASE gets 403
         self.store.create_dashboard_user(
@@ -1285,35 +1354,191 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
         )
         denied = self.client.request(
             "POST",
-            f"/dashboard/librarian/inbox/{ing.seq}/ignore",
-            body=urlencode({"view": "inbox"}).encode(),
+            ignore_path,
+            body=urlencode({"view": "inbox", **version}).encode(),
             headers={**self.csrf_headers, **_basic_auth("viewer_only", "viewer-password")},
         )
         self.assertEqual(denied.status_code, 403)
 
-        # Standard librarian ignores an ordinary inbox event without confirmation.
-        ignore_path = f"/dashboard/librarian/inbox/{ing.seq}/ignore"
-        self.assertNotIn('name="confirm"', self._get_action_form(ignore_path))
+        # Cross-origin requests cannot use an otherwise valid session form.
+        denied = self.client.request(
+            "POST", ignore_path,
+            body=urlencode({"view": "inbox", **version}).encode(),
+            headers={**self.lib_headers, "origin": "https://evil.example"},
+        )
+        self.assertEqual(denied.status_code, 403)
+        assert_state(False)
+
+        # A session token cannot be used against another session.
+        self._submit_ignore(f"/dashboard/librarian/inbox/{old.seq}/ignore", "inbox", "ignore-stale", **version)
+        assert_state(False)
+
+        # Standard librarian ignores an ordinary inbox session without confirmation.
+        self.assertNotIn('name="confirm"', form)
         ignored = self.client.request(
             "POST",
             ignore_path,
-            body=urlencode({"view": "inbox"}).encode(),
+            body=urlencode({"view": "inbox", **version}).encode(),
             headers=self.lib_headers,
         )
         self.assertEqual(ignored.status_code, 303)
         self.assertEqual(ignored.headers["location"], "/dashboard/librarian?view=inbox&result=inbox-ignored")
-        self.assertTrue(self.store.list_librarian_inbox()[0]["ignored"])
+        assert_state(True)
 
-        # Restore inbox event
+        # Restore inbox session
+        restore_path = f"/dashboard/librarian/inbox/{ing.seq}/restore"
+        undo_version = self._version_fields("inbox", self._get_action_form(restore_path))
+        self._submit_ignore(restore_path, "inbox", "restore-stale", **version)
+        denied = self.client.request(
+            "POST", restore_path,
+            body=urlencode({"view": "inbox", **undo_version}).encode(),
+            headers={**self.csrf_headers, **_basic_auth("viewer_only", "viewer-password")},
+        )
+        self.assertEqual(denied.status_code, 403)
+        assert_state(True)
         restored = self.client.request(
             "POST",
-            f"/dashboard/librarian/inbox/{ing.seq}/restore",
-            body=urlencode({"view": "inbox"}).encode(),
+            restore_path,
+            body=urlencode({"view": "inbox", **undo_version}).encode(),
             headers=self.lib_headers,
         )
         self.assertEqual(restored.status_code, 303)
         self.assertEqual(restored.headers["location"], "/dashboard/librarian?view=inbox&result=inbox-restored")
-        self.assertFalse(self.store.list_librarian_inbox()[0]["ignored"])
+        assert_state(False)
+
+        # Legacy single-event writes retain their original scope without a session token.
+        legacy_path = f"/dashboard/librarian/inbox/{earlier.seq}"
+        self._submit_ignore(f"{legacy_path}/ignore", "inbox", "inbox-ignored")
+        self.assertEqual(
+            {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
+            {old.seq: False, earlier.seq: True, ing.seq: False,
+             foreign_reader.seq: False, foreign_account.seq: False},
+        )
+        self._submit_ignore(f"{legacy_path}/restore", "inbox", "inbox-restored")
+        assert_state(False)
+
+    def test_session_restore_form_stays_stale_when_new_message_arrives(self) -> None:
+        reader_id = "r_new_message_after_ignore"
+        old = self._ingest_preview_text(reader_id, "ignored-message", "借阅系统没有显示借阅记录。")
+        path = f"/dashboard/librarian/inbox/{old.seq}"
+        self._submit_ignore(f"{path}/ignore", "inbox", "inbox-ignored",
+                            **self._version_fields("inbox", self._get_action_form(f"{path}/ignore")))
+        undo = self._version_fields("inbox", self._get_action_form(f"{path}/restore"))
+
+        self.now += 1
+        new = self._ingest_preview_text(reader_id, "new-after-ignore", "重新登录后还是看不到记录。")
+        latest_path = f"/dashboard/librarian/inbox/{new.seq}"
+        for anchor in (path, latest_path):
+            with self.subTest(anchor=anchor):
+                self._submit_ignore(f"{anchor}/restore", "inbox", "restore-stale", **undo)
+                self.assertEqual(
+                    {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
+                    {old.seq: True, new.seq: False},
+                )
+
+        # The session is only partly ignored, so the current control ignores both messages.
+        page = self.client.request("GET", "/dashboard/librarian?view=inbox", headers=self.lib_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn(f'action="{path}/restore"', page.text)
+        self.assertNotIn(f'action="{latest_path}/restore"', page.text)
+        self._submit_ignore(f"{latest_path}/ignore", "inbox", "inbox-ignored",
+                            **self._version_fields("inbox", self._get_action_form(f"{latest_path}/ignore")))
+        self.assertEqual(
+            {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
+            {old.seq: True, new.seq: True},
+        )
+        self._submit_ignore(f"{latest_path}/restore", "inbox", "inbox-restored",
+                            **self._version_fields("inbox", self._get_action_form(f"{latest_path}/restore")))
+        self.assertEqual(
+            {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
+            {old.seq: False, new.seq: False},
+        )
+
+    def test_session_ignore_requires_confirmation_for_emergency_in_earlier_batch(self) -> None:
+        reader_id = "r_emergency_in_earlier_batch"
+        earlier = self._ingest_preview_text(reader_id, "earlier-emergency", "借阅系统没有显示借阅记录。")
+        assert earlier.batch is not None
+        # Force two separate batches, then attach distinct cases to the two messages.
+        self.assertIsNotNone(self.store.flush_batch(earlier.batch.batch_id))
+        self.now += 1
+        latest = self._ingest_preview_text(reader_id, "latest-other-batch", "请问怎样在手机上续借？")
+        assert latest.batch is not None
+        self.assertNotEqual(earlier.batch.batch_id, latest.batch.batch_id)
+        emergency = self.store.create_staff_case(
+            account_id="gh_lib", reader_id=reader_id, summary="借阅系统没有显示借阅记录。",
+            source_event_seq=earlier.seq, case_kind="emergency",
+        )
+        ordinary = self.store.create_staff_case(
+            account_id="gh_lib", reader_id=reader_id, summary="请问怎样在手机上续借？",
+            source_event_seq=latest.seq, case_kind="staff_todo",
+        )
+
+        def assert_state(ignored: bool) -> None:
+            for case in (emergency, ordinary):
+                self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "ignored" if ignored else "open")
+            self.assertEqual(
+                {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
+                {earlier.seq: ignored, latest.seq: ignored},
+            )
+
+        path = f"/dashboard/librarian/inbox/{latest.seq}"
+        form = self._get_action_form(f"{path}/ignore")
+        self.assertIn('<input type="checkbox" name="confirm" value="yes" required>', form)
+        version = self._version_fields("inbox", form)
+        self._submit_ignore(f"{path}/ignore", "inbox", "invalid", **version)
+        assert_state(False)
+        self._submit_ignore(f"{path}/ignore", "inbox", "inbox-ignored", confirm="yes", **version)
+        assert_state(True)
+        undo = self._get_action_form(f"{path}/restore")
+        self.assertNotIn('name="confirm"', undo)
+        self._submit_ignore(f"{path}/restore", "inbox", "inbox-restored", **self._version_fields("inbox", undo))
+        assert_state(False)
+
+        # Access to the latest message is not enough if an earlier case changed departments.
+        version = self._version_fields("inbox", self._get_action_form(f"{path}/ignore"))
+        self.assertIsNotNone(self.store.transfer_staff_case(
+            emergency.case_id, expected_department="circulation", target_department="technology", actor="librarian",
+        ))
+        page = self.client.request("GET", "/dashboard/librarian?view=inbox", headers=self.lib_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn(f'action="{path}/ignore"', page.text)
+        self._submit_ignore(f"{path}/ignore", "inbox", "not-found", confirm="yes", **version)
+        assert_state(False)
+
+    def test_session_ignore_does_not_change_case_spanning_separate_sessions(self) -> None:
+        reader_id = "r_spanning_case"
+        old = self._ingest_preview_text(reader_id, "old-case-message", "借阅系统没有显示借阅记录。")
+        assert old.batch is not None
+        self.assertIsNotNone(self.store.flush_batch(old.batch.batch_id))
+        self.now += 25 * 3600
+        latest = self._ingest_preview_text(reader_id, "new-case-message", "重新登录后还是看不到记录。")
+        path = f"/dashboard/librarian/inbox/{latest.seq}/ignore"
+        version = self._version_fields("inbox", self._get_action_form(path))
+        case = self.store.create_staff_case(
+            account_id="gh_lib", reader_id=reader_id, summary="借阅记录异常", source_event_seq=old.seq,
+        )
+        self.assertIsNotNone(self.store.append_followup_to_staff_case(
+            case.case_id, merged_text="重新登录后还是看不到记录。", source_event_seq=latest.seq,
+        ))
+        page = self.client.request("GET", "/dashboard/librarian?view=inbox", headers=self.lib_headers)
+        self.assertEqual(page.status_code, 200)
+        self.assertNotIn(f'action="{path}"', page.text)
+        self.assertNotIn(f'action="/dashboard/librarian/inbox/{old.seq}/ignore"', page.text)
+        self._submit_ignore(path, "inbox", "not-found", **version)
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "open")
+        self.assertEqual(
+            {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
+            {old.seq: False, latest.seq: False},
+        )
+
+        # A closed case no longer needs synchronization across session boundaries.
+        self.store.close_staff_case(case.case_id)
+        self._submit_ignore(path, "inbox", "inbox-ignored", **self._version_fields("inbox", self._get_action_form(path)))
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "closed")
+        self.assertEqual(
+            {row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()},
+            {old.seq: False, latest.seq: True},
+        )
 
     def test_urgent_case_preview_excludes_text_merged_into_native_link(self) -> None:
         reader_id = "r_link_preview"
@@ -1350,9 +1575,8 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 self.assertIn(title, form)
                 self.assertNotIn(earlier, form)
                 if view == "inbox":
-                    self.assertIn(f'name="batch_seqs" value="{text.seq},{link.seq}"', form)
                     self.assertIn('<input type="checkbox" name="confirm" value="yes" required>', form)
-                    self._ignore_version(form)
+                    self._version_fields("inbox", form)
 
     def test_case_preview_without_staff_case_messages_prefers_original_inbox(self) -> None:
         case_id, seq = self._ingest_emergency("r_backup_original")
@@ -1391,7 +1615,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
             )
             self.assertEqual(removed.rowcount, 1)
 
-        for view, target in (("cases", case_id), ("inbox", seq)):
+        for view, target in (("cases", case_id), ("inbox", followup.seq)):
             with self.subTest(view=view):
                 form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
                 self.assertIn(latest, form)
@@ -1431,7 +1655,7 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
             image.pending_media_attachment_id, status="expired",
         ))
 
-        for view, target in (("cases", case_id), ("inbox", seq)):
+        for view, target in (("cases", case_id), ("inbox", image.seq)):
             with self.subTest(view=view):
                 form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
                 self.assertIn("[图片消息]", form)

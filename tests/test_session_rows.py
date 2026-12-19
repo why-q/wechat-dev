@@ -67,7 +67,7 @@ class SessionRowTests(unittest.TestCase):
         assert case is not None
         return case
 
-    def test_previous_batch_retains_preview_actions_and_unanswered_state(self) -> None:
+    def test_previous_batch_retains_readonly_draft_and_unanswered_state(self) -> None:
         first = self.ingest("哪里可以充电？<原文>")
         second = self.ingest("自习区有插座吗？")
         self.assertEqual(first.batch.batch_id, second.batch.batch_id)
@@ -87,8 +87,8 @@ class SessionRowTests(unittest.TestCase):
         self.assertRegex(html, r'<div class="inbox-session-meta">[^\n]*>未回复</span>')
         self.assertIn("馆员已回复", html)
         previous = html.split('<details class="queue-details inbox-previous-batches"', 1)[1]
-        seqs = f"{first.seq},{second.seq}"
-        self.assertIn(f'data-session-batch-seq="{second.seq}" data-batch-seqs="{seqs}"', previous)
+        self.assertNotIn('data-session-batch-seq=', previous)
+        self.assertNotIn('data-batch-seqs=', previous)
         self.assertIn("哪里可以充电？&lt;原文&gt;", previous)
         self.assertIn("自习区有插座吗？", previous)
         self.assertIn("旧批次参考草稿", previous)
@@ -99,11 +99,18 @@ class SessionRowTests(unittest.TestCase):
         forms = _forms(html)
         old_prefix = f"/dashboard/librarian/inbox/{second.seq}/"
         new_prefix = f"/dashboard/librarian/inbox/{latest.seq}/"
-        for action in ("ignore", "to-feedback", "to-staff", "transfer"):
-            self.assertIn(f'name="batch_seqs" value="{seqs}"', forms[old_prefix + action])
-            self.assertNotIn('name="batch_seqs"', forms[new_prefix + action])
-        self.assertIn(f'name="batch_seqs" value="{seqs}"', forms[old_prefix + f"shadow/{draft_id}/send"])
-        self.assertEqual(html.count("data-history-reply"), 2)
+        self.assertCountEqual(forms, [new_prefix + "ignore", new_prefix + "to-staff"])
+        self.assertRegex(forms[new_prefix + "ignore"], r'name="session_version" value="[^\"]+"')
+        self.assertNotIn('name="batch_seqs"', forms[new_prefix + "ignore"])
+        self.assertNotIn('name="batch_seqs"', forms[new_prefix + "to-staff"])
+        self.assertNotIn(old_prefix + f"shadow/{draft_id}/send", html)
+        self.assertNotIn("data-fill-shadow", previous)
+        self.assertNotIn("<form", previous)
+        self.assertNotIn("inbox-row-actions", previous)
+        self.assertNotIn("data-history-reply", previous)
+        self.assertEqual(html.count("data-history-reply"), 1)
+        self.assertIn(f'data-inbox-history-seq="{latest.seq}" data-history-reply', html)
+        self.assertEqual(html.count('popovertarget="inbox-operations-'), 1)
 
     def test_new_question_after_greeting_and_mixed_reply_filters(self) -> None:
         greeting = self.ingest("你好", category="greeting")
@@ -166,27 +173,81 @@ class SessionRowTests(unittest.TestCase):
             re.findall(r'data-inbox-history-seq="(\d+)" data-session-case-link', html),
             [str(first.seq), str(latest.seq)],
         )
-        self.assertNotIn(f"/dashboard/librarian/inbox/{second.seq}/ignore", html)
-        self.assertIn(f"/dashboard/librarian/inbox/{first.seq}/ignore", html)
+        self.assertEqual(_forms(html), {})
+        self.assertEqual(html.count("data-history-reply"), 1)
 
-    def test_open_emergency_in_earlier_batch_is_visible_and_confirmation_stays_scoped(self) -> None:
+    def test_open_emergency_in_earlier_batches_requires_one_confirmation(self) -> None:
         older = self.new_batch("请馆员紧急到场")
+        second = self.new_batch("另有同学跌倒")
         latest = self.new_batch("后续消息")
         case = self.create_case(older, "紧急求助", kind="emergency")
+        second_case = self.create_case(second, "紧急求助二", kind="emergency")
         html = render_inbox(self.store, can_ignore=True)
         self.assertEqual(_row_seqs(html), [latest.seq])
         meta = html.split('<div class="inbox-session-meta">', 1)[1].split("</div>", 1)[0]
         self.assertIn("紧急事项待处理", meta)
         self.assertIn("流通部 · 待回复", html)
-        self.assertNotIn("工单已完成", html)
+        self.assertIn("工单已完成 0/2", html)
         self.assertIn(f'data-inbox-history-seq="{older.seq}" data-session-case-link', html)
         forms = _forms(html)
-        old_ignore = forms[f"/dashboard/librarian/inbox/{older.seq}/ignore"]
-        self.assertIn('name="ignore_version"', old_ignore)
-        self.assertIn('name="confirm" value="yes" required', old_ignore)
-        self.assertNotIn('name="ignore_version"', forms[f"/dashboard/librarian/inbox/{latest.seq}/ignore"])
+        self.assertCountEqual(forms, [
+            f"/dashboard/librarian/inbox/{latest.seq}/ignore",
+            f"/dashboard/librarian/inbox/{latest.seq}/to-staff",
+        ])
+        ignore = forms[f"/dashboard/librarian/inbox/{latest.seq}/ignore"]
+        self.assertRegex(ignore, r'name="session_version" value="[^\"]+"')
+        self.assertEqual(ignore.count('name="confirm" value="yes" required'), 1)
+        self.assertNotIn('name="ignore_version"', ignore)
+        self.assertNotIn('name="batch_seqs"', ignore)
+        self.assertIn("确认非紧急求助，无需回复", ignore)
+        self.assertEqual(ignore.count("工单最新读者留言"), 2)
+        self.assertIn("请馆员紧急到场", ignore)
+        self.assertIn("另有同学跌倒", ignore)
         self.store.close_staff_case(case.case_id)
-        self.assertNotIn("紧急事项待处理", render_inbox(self.store))
+        self.store.close_staff_case(second_case.case_id)
+        closed = render_inbox(self.store, can_ignore=True)
+        self.assertNotIn("紧急事项待处理", closed)
+        self.assertNotIn('name="confirm"', _forms(closed)[f"/dashboard/librarian/inbox/{latest.seq}/ignore"])
+
+    def test_to_staff_uses_latest_eligible_unlinked_batch(self) -> None:
+        earliest = self.new_batch("早先的问题")
+        first = self.ingest("借阅机怎么用？")
+        second = self.ingest("可以自助续借吗？")
+        self.assertEqual(first.batch.batch_id, second.batch.batch_id)
+        self.store.flush_batch(first.batch.batch_id)
+        self.now += 300
+        latest = self.new_batch("已建立人工工单的问题")
+        self.create_case(latest, "借阅问题")
+
+        html = render_inbox(self.store, can_ignore=True, department="circulation")
+        forms = _forms(html)
+        self.assertCountEqual(forms, [
+            f"/dashboard/librarian/inbox/{latest.seq}/ignore",
+            f"/dashboard/librarian/inbox/{second.seq}/to-staff",
+        ])
+        self.assertIn(f'name="batch_seqs" value="{first.seq},{second.seq}"', forms[f"/dashboard/librarian/inbox/{second.seq}/to-staff"])
+        self.assertNotIn(f"/dashboard/librarian/inbox/{earliest.seq}/to-staff", html)
+        self.assertNotIn("/to-staff", render_inbox(self.store, can_ignore=True, department="technology"))
+
+    def test_ignore_or_restore_depends_on_entire_session(self) -> None:
+        older = self.new_batch("首条消息")
+        latest = self.new_batch("最后一条消息")
+        self.store.ignore_inbox_event(latest.seq, ignored_by="manager")
+        prefix = f"/dashboard/librarian/inbox/{latest.seq}/"
+
+        partial = render_inbox(self.store, can_ignore=True)
+        self.assertIn('data-ignored="0"', _row_attrs(partial, latest.seq))
+        self.assertIn(prefix + "ignore", _forms(partial))
+        self.assertNotIn(prefix + "restore", _forms(partial))
+        self.store.ignore_inbox_event(older.seq, ignored_by="manager")
+        ignored = render_inbox(self.store, can_ignore=True)
+        self.assertIn('data-ignored="1"', _row_attrs(ignored, latest.seq))
+        forms = _forms(ignored)
+        self.assertIn(prefix + "restore", forms)
+        self.assertNotIn(prefix + "ignore", forms)
+        self.assertRegex(forms[prefix + "restore"], r'name="session_version" value="[^\"]+"')
+        self.assertNotIn('name="batch_seqs"', forms[prefix + "restore"])
+        self.assertNotIn('name="confirm"', forms[prefix + "restore"])
 
     def test_readonly_previous_link_has_separate_history_and_external_link(self) -> None:
         title = "图书馆借阅指南"

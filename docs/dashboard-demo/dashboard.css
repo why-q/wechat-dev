@@ -2501,6 +2501,7 @@ button.inbox-session-case-label {
 }
 
 .inbox-session-batch {
+  grid-template-columns: minmax(0, 1fr);
   border-top: 1px solid var(--rule);
   padding-inline: 6px;
   min-width: 0;

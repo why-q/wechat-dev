@@ -597,9 +597,15 @@ class RemediationAndEvalLoopTests(unittest.TestCase):
         self.assertNotIn(FEEDBACK_RECEIVED_REPLY, read_only.text)
         self.assertIn('data-fill-template="1"', lib_page.text)
         self.assertIn("填入回复框", lib_page.text)
-        self.assertIn(f"/dashboard/librarian/inbox/{seq1}/to-feedback", lib_page.text)
+        self.assertNotIn(f"/dashboard/librarian/inbox/{seq1}/to-feedback", lib_page.text)
         self.assertIn(f"/dashboard/librarian/inbox/{seq1}/to-staff", lib_page.text)
-        self.assertIn("同时补发反馈回执", lib_page.text)
+        for headers, can_receipt in ((self.full_lib_headers, True), (self.closer_headers, False)):
+            history = self.client.request("GET", f"/dashboard/librarian/inbox/{seq1}/history?scope=session", headers=headers)
+            self.assertEqual(history.status_code, 200)
+            payload = json.loads(history.text)
+            item = next(item for item in payload["items"] if item["role"] == "reader" and item["seq"] == seq1)
+            self.assertTrue(item["inbox_action"]["can_feedback"])
+            self.assertEqual(payload["reply"]["can_reply"], can_receipt)
 
         # Verify CSP hashes match every inline <script> tag on librarian page.
         csp = lib_page.headers.get("content-security-policy", "")
