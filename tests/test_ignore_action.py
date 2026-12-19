@@ -873,6 +873,85 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
                 self.assertEqual(ignored.headers["location"], "/dashboard/librarian?view=inbox&result=inbox-ignored")
                 assert_state("closed", ignored=True)
 
+    def test_batch_only_emergency_link_syncs_ignore_and_restore(self) -> None:
+        reader_id = "r_batch_only"
+        event = self._ingest_preview_text(reader_id, "batch-only", "借阅系统没有显示借阅记录。")
+        assert event.batch is not None
+        self.assertIsNotNone(self.store.flush_batch(event.batch.batch_id))
+        case = self.store.create_staff_case(
+            account_id="gh_lib", reader_id=reader_id, summary="误报待核实", case_kind="emergency",
+        )
+        with self.store._conn:
+            self.store._conn.execute(
+                "UPDATE merge_batches SET staff_case_id = ? WHERE batch_id = ?",
+                (case.case_id, event.batch.batch_id),
+            )
+
+        paths = {
+            "cases": f"/dashboard/librarian/cases/{case.case_id}",
+            "inbox": f"/dashboard/librarian/inbox/{event.seq}",
+        }
+        prefixes = {"cases": "", "inbox": "inbox-"}
+
+        def assert_state(ignored: bool) -> None:
+            self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "ignored" if ignored else "open")
+            self.assertEqual({row["seq"]: row["ignored"] for row in self.store.list_librarian_inbox()}, {event.seq: ignored})
+
+        for ignore_view, undo_view in (("cases", "inbox"), ("inbox", "cases")):
+            with self.subTest(ignore=ignore_view, undo=undo_view):
+                ignore = paths[ignore_view] + "/ignore"
+                form = self._get_action_form(ignore, view=ignore_view)
+                self.assertIn('<input type="checkbox" name="confirm" value="yes" required>', form)
+                version = self._ignore_version(form)
+                self._submit_ignore(ignore, ignore_view, "invalid", ignore_version=version)
+                assert_state(False)
+                self._submit_ignore(ignore, ignore_view, "ignore-stale", confirm="yes")
+                assert_state(False)
+                self._submit_ignore(ignore, ignore_view, prefixes[ignore_view] + "ignored",
+                                    confirm="yes", ignore_version=version)
+                assert_state(True)
+
+                undo = paths[undo_view] + "/restore"
+                undo_version = self._ignore_version(self._get_action_form(undo, view=undo_view + "&show=all"))
+                self._submit_ignore(undo, undo_view, "restore-stale", ignore_version=version)
+                assert_state(True)
+                self._submit_ignore(undo, undo_view, prefixes[undo_view] + "restored", ignore_version=undo_version)
+                assert_state(False)
+
+    def test_ambiguous_inbox_case_links_reject_writes(self) -> None:
+        reader_id = "r_ambiguous"
+        event = self._ingest_preview_text(reader_id, "ambiguous", "借阅系统没有显示借阅记录。")
+        case_ids = [
+            self.store.create_staff_case(
+                account_id="gh_lib", reader_id=reader_id, summary=summary, source_event_seq=event.seq,
+            ).case_id
+            for summary in ("第一张工单", "第二张工单")
+        ]
+        # Two equally valid source links, with no direct link to disambiguate them.
+        with self.store._conn:
+            self.store._conn.execute("UPDATE inbound_events SET staff_case_id = NULL WHERE seq = ?", (event.seq,))
+
+        for action, write in (("ignore", self.store.ignore_inbox_event), ("restore", self.store.restore_ignored_inbox_event)):
+            with self.subTest(action=action):
+                ignored = action == "restore"
+                if ignored:
+                    for case_id in case_ids:
+                        self.assertIsNotNone(self.store.ignore_staff_case(case_id, expected_department="circulation"))
+                    # An ambiguous event can still carry an ignored flag from older data.
+                    with self.store._conn:
+                        self.store._conn.execute(
+                            "UPDATE inbound_events SET ignored_at_epoch = ? WHERE seq = ?", (self.now, event.seq),
+                        )
+                before = [self.store.get_staff_case_target(case_id) for case_id in case_ids]
+                self.assertIsNone(write(event.seq))
+                response = self.client.request(
+                    "POST", f"/dashboard/librarian/inbox/{event.seq}/{action}",
+                    body=b"view=inbox", headers=self.lib_headers,
+                )
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual([self.store.get_staff_case_target(case_id) for case_id in case_ids], before)
+                self.assertEqual(self.store.list_librarian_inbox()[0]["ignored"], ignored)
+
     def test_ignore_replied_inbox_linked_only_by_event_seq(self) -> None:
         case_id, seq = self._ingest_emergency("r_replied")
         self.assertTrue(self.store.mark_staff_case_replied(case_id, "请问现在能打开门了吗？"))
@@ -1285,6 +1364,30 @@ class IgnoreDashboardRouteTests(unittest.TestCase):
             with self.subTest(view=view):
                 form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
                 self.assertIn("我被反锁在三楼了", form)
+                self.assertNotIn(summary, form)
+                self.assertNotIn("历史工单摘要", form)
+
+    def test_ignore_previews_show_latest_inbox_when_case_message_is_missing(self) -> None:
+        reader_id = "r_partial_history"
+        case_id, seq = self._ingest_emergency(reader_id)
+        self.now += 1
+        latest = "后门也打不开，我在三楼西侧。"
+        summary = "三楼门锁故障待处理。"
+        followup = self._ingest_preview_text(reader_id, "partial-history", latest)
+        self.assertIsNotNone(self.store.append_followup_to_staff_case(
+            case_id, merged_text=summary, source_event_seq=followup.seq,
+        ))
+        with self.store._conn:
+            removed = self.store._conn.execute(
+                "DELETE FROM staff_case_messages WHERE case_id = ? AND event_seq = ?", (case_id, followup.seq),
+            )
+            self.assertEqual(removed.rowcount, 1)
+
+        for view, target in (("cases", case_id), ("inbox", seq)):
+            with self.subTest(view=view):
+                form = self._get_action_form(f"/dashboard/librarian/{view}/{target}/ignore", view=view)
+                self.assertIn(latest, form)
+                self.assertNotIn("我被反锁在三楼了", form)
                 self.assertNotIn(summary, form)
                 self.assertNotIn("历史工单摘要", form)
 

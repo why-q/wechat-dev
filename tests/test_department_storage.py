@@ -171,6 +171,161 @@ class DepartmentStorageTests(unittest.TestCase):
                 if linked:
                     self.assertEqual(self.store.get_staff_case_target(case_id)["department"], "circulation")
 
+    def test_staff_takeover_rejects_cross_owner_batch_members_and_attachments(self):
+        for corrupt in ("batch", "inbound_only", "message_only", "foreign_message_batch", "attachment",
+                        "attachment_event", "member_case", "member_source_case", "attachment_case"):
+            for mismatch in ("account_id", "reader_id"):
+                with self.subTest(corrupt=corrupt, mismatch=mismatch):
+                    reader = f"{corrupt}-{mismatch}"
+                    events = [self.store.ingest_event(
+                        {"to_user": "library", "from_user": reader, "msg_type": "text",
+                         "msg_id": f"{reader}-{index}", "content": "需要帮助"},
+                        FilterDecision(category="question", reason="question", normalized_text="需要帮助"),
+                    ) for index in range(2)]
+                    first, member = events
+                    batch_id = first.batch.batch_id
+                    self.assertEqual(member.batch.batch_id, batch_id)
+                    run_id = self.store.record_triage_run(
+                        batch_id=batch_id, account_id="library", reader_id=reader,
+                        generation=first.batch.generation, clarified_already=False, stage_path="tier2_short",
+                    )
+                    if corrupt == "foreign_message_batch":
+                        foreign = self.store.ingest_event(
+                            {"to_user": "foreign" if mismatch == "account_id" else "library",
+                             "from_user": "foreign" if mismatch == "reader_id" else reader,
+                             "msg_type": "text", "msg_id": f"{reader}-foreign", "content": "另一条消息"},
+                            FilterDecision(category="question", reason="question", normalized_text="另一条消息"),
+                        )
+                    conn = self.store._conn
+                    with conn:
+                        conn.execute("UPDATE merge_batches SET merged_text = '需要帮助' WHERE batch_id = ?", (batch_id,))
+                        if corrupt == "inbound_only":
+                            conn.execute("DELETE FROM batch_messages WHERE event_seq = ?", (member.seq,))
+                        if corrupt in ("message_only", "attachment_event"):
+                            conn.execute("UPDATE inbound_events SET batch_id = NULL WHERE seq = ?", (member.seq,))
+                        if corrupt == "attachment_event":
+                            conn.execute("DELETE FROM batch_messages WHERE event_seq = ?", (member.seq,))
+                        if corrupt.startswith("attachment"):
+                            attachment_id = conn.execute(
+                                """INSERT INTO media_attachments(direction, account_id, reader_id, batch_id, event_seq,
+                                                                 created_at_epoch, created_at_utc)
+                                   VALUES ('inbound', 'library', ?, ?, ?, 1800000000, '')""",
+                                (reader, batch_id, member.seq),
+                            ).lastrowid
+                        if corrupt == "batch":
+                            conn.execute(f"UPDATE merge_batches SET {mismatch} = 'foreign' WHERE batch_id = ?", (batch_id,))
+                        elif corrupt in ("inbound_only", "message_only", "attachment_event"):
+                            conn.execute(f"UPDATE inbound_events SET {mismatch} = 'foreign' WHERE seq = ?", (member.seq,))
+                        elif corrupt == "foreign_message_batch":
+                            conn.execute("UPDATE batch_messages SET batch_id = ? WHERE event_seq = ?",
+                                         (foreign.batch.batch_id, member.seq))
+                        elif corrupt == "attachment":
+                            conn.execute(f"UPDATE media_attachments SET {mismatch} = 'foreign' WHERE attachment_id = ?",
+                                         (attachment_id,))
+                        else:
+                            owner = {"account_id": "library", "reader_id": reader, mismatch: "foreign"}
+                            case_id = self.store.create_staff_case(**owner, summary="外部工单").case_id
+                            if corrupt == "member_case":
+                                conn.execute("UPDATE inbound_events SET staff_case_id = ? WHERE seq = ?", (case_id, member.seq))
+                            elif corrupt == "member_source_case":
+                                conn.execute("UPDATE staff_cases SET source_event_seq = ? WHERE case_id = ?", (member.seq, case_id))
+                            else:
+                                conn.execute("UPDATE media_attachments SET case_id = ? WHERE attachment_id = ?", (case_id, attachment_id))
+
+                    before_batch = self.store.get_batch(batch_id)
+                    before_writes = conn.total_changes
+                    self.assertIsNone(self.store.transfer_inbox_event(
+                        first.seq, expected_department="circulation", target_department="technology", actor="alice",
+                    ))
+                    self.assertIsNone(self.store.escalate_inbound_event_to_staff_case(first.seq))
+                    self.assertIsNone(self.store.escalate_triage_run_to_staff_case(run_id))
+                    self.assertEqual(self.store.get_batch(batch_id), before_batch)
+                    self.assertEqual(conn.total_changes, before_writes)
+
+    def test_triage_takeover_rejects_wrong_run_owner_and_existing_case_owner(self):
+        event = self.store.ingest_event(
+            {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "triage", "content": "需要帮助"},
+            FilterDecision(category="question", reason="question", normalized_text="需要帮助"),
+        )
+        batch_id = event.batch.batch_id
+        conn = self.store._conn
+        with conn:
+            conn.execute("UPDATE merge_batches SET merged_text = '需要帮助' WHERE batch_id = ?", (batch_id,))
+        valid_case = self.store.create_staff_case(account_id="library", reader_id="reader", summary="同一读者")
+        wrong_case = self.store.create_staff_case(account_id="other", reader_id="reader", summary="其他账号")
+        run = dict(batch_id=batch_id, account_id="library", reader_id="reader", generation=event.batch.generation,
+                   clarified_already=False, stage_path="tier2_short")
+        wrong_owner_run = self.store.record_triage_run(**{**run, "reader_id": "foreign"})
+        wrong_case_run = self.store.record_triage_run(**run, staff_case_id=wrong_case.case_id)
+        valid_run = self.store.record_triage_run(**run, staff_case_id=valid_case.case_id)
+        before_writes = conn.total_changes
+        self.assertIsNone(self.store.escalate_triage_run_to_staff_case(wrong_owner_run))
+        self.assertIsNone(self.store.escalate_triage_run_to_staff_case(wrong_case_run))
+        self.assertEqual(conn.total_changes, before_writes)
+        with conn:
+            conn.execute("UPDATE merge_batches SET staff_case_id = ? WHERE batch_id = ?", (wrong_case.case_id, batch_id))
+        before_writes = conn.total_changes
+        self.assertIsNone(self.store.escalate_triage_run_to_staff_case(valid_run))
+        self.assertEqual(conn.total_changes, before_writes)
+        with conn:
+            conn.execute("UPDATE merge_batches SET staff_case_id = NULL WHERE batch_id = ?", (batch_id,))
+        self.assertEqual(self.store.escalate_triage_run_to_staff_case(valid_run)["case_id"], valid_case.case_id)
+        self.assertEqual(self.store.get_batch(batch_id).staff_case_id, valid_case.case_id)
+        self.assertEqual(self.store.get_triage_run(valid_run)["audit_feedback"]["expected_route"], "staff_action")
+
+    def test_staff_takeover_rejects_reclaiming_attachment_from_foreign_batch(self):
+        question = FilterDecision(category="question", reason="question", normalized_text="需要帮助")
+        target, photo, foreign = [self.store.ingest_event(
+            {"to_user": "library", "from_user": reader, "msg_type": "text", "msg_id": msg_id, "content": "需要帮助"},
+            question,
+        ) for msg_id, reader in (("target", "reader"), ("photo", "reader"), ("previous", "foreign"))]
+        batch_id = target.batch.batch_id
+        foreign_batch = foreign.batch.batch_id
+        self.store.record_triage_run(
+            batch_id=foreign_batch, account_id="library", reader_id="foreign", generation=foreign.batch.generation,
+            clarified_already=False, stage_path="tier2_short",
+        )
+        conn = self.store._conn
+        with conn:
+            conn.execute("UPDATE merge_batches SET status = 'flushed' WHERE batch_id = ?", (foreign_batch,))
+            conn.execute("DELETE FROM batch_messages WHERE event_seq = ?", (photo.seq,))
+            conn.execute("UPDATE inbound_events SET batch_id = NULL, msg_type = 'image' WHERE seq = ?", (photo.seq,))
+            attachment_id = conn.execute(
+                """INSERT INTO media_attachments(direction, account_id, reader_id, event_seq, batch_id,
+                                                 created_at_epoch, created_at_utc)
+                   VALUES ('inbound', 'library', 'reader', ?, ?, 1800000000, '')""",
+                (photo.seq, foreign_batch),
+            ).lastrowid
+        self.assertIsNone(self.store.escalate_inbound_event_to_staff_case(target.seq))
+        self.assertEqual(self.store.list_staff_cases(), [])
+        self.assertEqual(self.store.get_media_attachment(attachment_id)["batch_id"], foreign_batch)
+        with conn:
+            conn.execute("UPDATE media_attachments SET batch_id = NULL WHERE attachment_id = ?", (attachment_id,))
+        case = self.store.escalate_inbound_event_to_staff_case(target.seq)
+        self.assertIsNotNone(case)
+        attachment = self.store.get_media_attachment(attachment_id)
+        self.assertEqual(attachment["batch_id"], batch_id)
+        self.assertEqual(attachment["case_id"], case["case_id"])
+
+    def test_transfer_without_batch_rejects_foreign_event_attachment(self):
+        event = self.store.ingest_event(
+            {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": "single", "content": "需要帮助"},
+            FilterDecision(category="question", reason="question", normalized_text="需要帮助"),
+        )
+        conn = self.store._conn
+        with conn:
+            conn.execute("DELETE FROM batch_messages WHERE event_seq = ?", (event.seq,))
+            conn.execute("UPDATE inbound_events SET batch_id = NULL WHERE seq = ?", (event.seq,))
+            conn.execute(
+                """INSERT INTO media_attachments(direction, account_id, reader_id, event_seq, created_at_epoch, created_at_utc)
+                   VALUES ('inbound', 'library', 'foreign', ?, 1800000000, '')""",
+                (event.seq,),
+            )
+        self.assertIsNone(self.store.transfer_inbox_event(
+            event.seq, expected_department="circulation", target_department="technology", actor="alice",
+        ))
+        self.assertEqual(self.store.list_staff_cases(), [])
+
     def test_scoped_queue_notifications_and_stale_mutations(self):
         private = self.store.create_staff_case(account_id="library", reader_id="reader1", summary="仅技术部可见")
         other = self.store.create_staff_case(account_id="library", reader_id="reader2", summary="仅流通部可见")

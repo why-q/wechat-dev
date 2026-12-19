@@ -309,19 +309,16 @@ def _canonical_case_kind(value: str) -> str:
     return normalized if normalized in ("emergency", "staff_todo") else value
 
 
-# The inbox prompt and the write must target the same case, including older indirect links.
-_INBOX_LINKED_CASE_SQL = """COALESCE(
-    (SELECT case_id FROM staff_cases WHERE case_id = ie.staff_case_id
-     AND account_id = ie.account_id AND reader_id = ie.reader_id AND status IN ({statuses})),
-    (SELECT case_id FROM staff_cases
-     WHERE account_id = ie.account_id AND reader_id = ie.reader_id AND status IN ({statuses})
-       AND (source_event_seq = ie.seq OR case_id IN (
-           SELECT case_id FROM staff_case_messages WHERE event_seq = ie.seq
-       ))
-     ORDER BY updated_at_epoch DESC, case_id DESC LIMIT 1)
-)"""
-_INBOX_ACTIVE_CASE_SQL = _INBOX_LINKED_CASE_SQL.format(statuses="'open', 'replied'")
-_INBOX_IGNORED_CASE_SQL = _INBOX_LINKED_CASE_SQL.format(statuses="'ignored'")
+# UNION deduplicates independent links to the same case. Never pick between conflicting cases.
+_EVENT_CASE_LINKS_SQL = """
+    SELECT ie.staff_case_id AS case_id WHERE ie.staff_case_id IS NOT NULL
+    UNION SELECT case_id FROM staff_cases WHERE source_event_seq = ie.seq
+    UNION SELECT case_id FROM staff_case_messages WHERE event_seq = ie.seq
+    UNION SELECT staff_case_id FROM merge_batches WHERE batch_id = ie.batch_id AND staff_case_id IS NOT NULL
+"""
+_UNIQUE_EVENT_CASE_SQL = f"""(SELECT MIN(case_id) FROM ({_EVENT_CASE_LINKS_SQL}) HAVING COUNT(*) = 1)"""
+_INBOX_CASE_JOIN_SQL = f"""LEFT JOIN staff_cases AS linked ON linked.case_id = {_UNIQUE_EVENT_CASE_SQL}
+    AND linked.account_id = ie.account_id AND linked.reader_id = ie.reader_id"""
 
 
 # Bind the confirmation to the case and its last message, not a coarse timestamp.
@@ -3990,18 +3987,17 @@ class SupportStore:
         ignored_at_epoch: float | None,
         ignored_by: str,
     ) -> None:
-        """Sync ignored state onto inbound_events linked to `case_id`."""
+        """Sync only unambiguous links within the case owner's history."""
         self._conn.execute(
-            """
-            UPDATE inbound_events
-            SET ignored_by = CASE WHEN ? IS NULL THEN '' WHEN ignored_at_epoch IS NULL THEN ? ELSE ignored_by END,
-                ignored_at_epoch = CASE WHEN ? IS NULL THEN NULL ELSE COALESCE(ignored_at_epoch, ?) END
-            WHERE (account_id, reader_id) = (SELECT account_id, reader_id FROM staff_cases WHERE case_id = ?)
-              AND (staff_case_id = ? OR seq = (SELECT source_event_seq FROM staff_cases WHERE case_id = ?)
-                   OR seq IN (SELECT event_seq FROM staff_case_messages WHERE case_id = ?))
-            """,
-            (ignored_at_epoch, ignored_by.strip(), ignored_at_epoch, ignored_at_epoch,
-             case_id, case_id, case_id, case_id),
+            f"""UPDATE inbound_events AS ie
+            SET ignored_by = CASE WHEN :stamp IS NULL THEN '' WHEN ignored_at_epoch IS NULL THEN :actor ELSE ignored_by END,
+                ignored_at_epoch = CASE WHEN :stamp IS NULL THEN NULL ELSE COALESCE(ignored_at_epoch, :stamp) END
+            WHERE (ie.account_id, ie.reader_id) = (SELECT account_id, reader_id FROM staff_cases WHERE case_id = :cid)
+              AND (ie.batch_id IS NULL OR EXISTS (
+                  SELECT 1 FROM merge_batches b WHERE b.batch_id = ie.batch_id
+                    AND b.account_id = ie.account_id AND b.reader_id = ie.reader_id))
+              AND {_UNIQUE_EVENT_CASE_SQL} = :cid""",
+            {"stamp": ignored_at_epoch, "actor": ignored_by.strip(), "cid": case_id},
         )
 
     @staticmethod
@@ -4091,7 +4087,7 @@ class SupportStore:
     def _inbox_ignore_target_locked(
         self, event_seq: int, now: float, *, restore: bool = False,
     ) -> sqlite3.Row | None:
-        linked_case_sql = _INBOX_IGNORED_CASE_SQL if restore else _INBOX_ACTIVE_CASE_SQL
+        status_sql = "linked.status = 'ignored'" if restore else "linked.status IN ('open', 'replied')"
         clauses = [
             "ie.seq = ?",
             "ie.reader_id <> ''",
@@ -4107,7 +4103,7 @@ class SupportStore:
             f"""
             SELECT ie.ignored_at_epoch, linked.case_id, {_IGNORE_VERSION_SQL}
             FROM inbound_events AS ie
-            LEFT JOIN staff_cases AS linked ON linked.case_id = {linked_case_sql}
+            {_INBOX_CASE_JOIN_SQL} AND {status_sql}
             WHERE {' AND '.join(clauses)}
             """,
             params,
@@ -4863,26 +4859,22 @@ class SupportStore:
         if not case_ids:
             return {}
         now = float(self._clock())
+        cutoff = (now - self.retention_seconds,) if self.retention_seconds > 0 else ()
         # Triage writes merged text later than images received during the same batch.
         rows = self._conn.execute(
             f"""WITH cases AS (
                     SELECT case_id, account_id, reader_id, source_event_seq,
                            latest_message, summary, created_at_epoch
                     FROM staff_cases WHERE case_id IN ({','.join('?' for _ in case_ids)})
-                ), ranked AS (
+                ), candidates AS (
                     SELECT m.case_id, m.item_id, ie.seq,
-                           COALESCE(ie.received_at_epoch, m.created_at_epoch) AS received,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY m.case_id
-                               ORDER BY COALESCE(ie.received_at_epoch, m.created_at_epoch) DESC,
-                                        (ie.seq IS NULL) DESC, ie.seq DESC, m.item_id DESC
-                           ) AS position
+                           COALESCE(ie.received_at_epoch, m.created_at_epoch) AS received
                     FROM cases c JOIN staff_case_messages m ON m.case_id = c.case_id
                     LEFT JOIN inbound_events ie ON ie.seq = m.event_seq
                     WHERE m.sender_role = 'reader'
                       AND (m.event_seq IS NULL OR (
                            ie.account_id = c.account_id AND ie.reader_id = c.reader_id
-                           AND (ie.staff_case_id IS NULL OR ie.staff_case_id = c.case_id)
+                           AND {_UNIQUE_EVENT_CASE_SQL} = c.case_id
                            AND ie.reader_id <> '' AND lower(ie.msg_type) <> 'event' AND ie.event = ''
                            AND ie.filter_category <> 'gray_enroll'
                       ))
@@ -4890,41 +4882,49 @@ class SupportStore:
                            CASE WHEN lower(ie.msg_type) = 'text' THEN ie.content ELSE m.content END,
                            ' ' || char(9, 10, 11, 12, 13)
                       ) <> '')
-                ), fallback AS (
-                    SELECT c.case_id, ie.seq, ROW_NUMBER() OVER (
-                        PARTITION BY c.case_id ORDER BY ie.received_at_epoch DESC, ie.seq DESC
-                    ) AS position
+                    UNION ALL
+                    SELECT c.case_id, NULL, ie.seq, ie.received_at_epoch
                     FROM cases c
-                    LEFT JOIN ranked r ON r.case_id = c.case_id AND r.position = 1
                     JOIN inbound_events ie ON ie.account_id = c.account_id AND ie.reader_id = c.reader_id
-                        AND (ie.staff_case_id = c.case_id OR (ie.staff_case_id IS NULL AND ie.seq = c.source_event_seq))
-                    WHERE r.case_id IS NULL AND ie.reader_id <> '' AND lower(ie.msg_type) <> 'event' AND ie.event = ''
+                    WHERE ie.reader_id <> '' AND lower(ie.msg_type) <> 'event' AND ie.event = ''
                       AND ie.filter_category <> 'gray_enroll'
                       AND (ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)
-                      AND (? <= 0 OR ie.received_at_epoch >= ?)
+                      {"AND ie.received_at_epoch >= ?" if cutoff else ""}
+                      AND (ie.staff_case_id = c.case_id OR (ie.staff_case_id IS NULL AND (
+                           ie.seq = c.source_event_seq OR (ie.batch_id IS NOT NULL AND EXISTS (
+                               SELECT 1 FROM merge_batches mb WHERE mb.batch_id = ie.batch_id
+                                 AND mb.staff_case_id = c.case_id
+                                 AND mb.account_id = ie.account_id AND mb.reader_id = ie.reader_id
+                           ))
+                      )))
+                      AND {_UNIQUE_EVENT_CASE_SQL} = c.case_id
                       AND (lower(ie.msg_type) IN ('link', 'image') OR trim(ie.content, ' ' || char(9, 10, 11, 12, 13)) <> '')
+                ), ranked AS (
+                    SELECT *, ROW_NUMBER() OVER (
+                        PARTITION BY case_id ORDER BY received DESC, (seq IS NULL) DESC, seq DESC, item_id DESC
+                    ) AS position
+                    FROM candidates
                 )
-                SELECT c.case_id, COALESCE(r.received, ie.received_at_epoch, c.created_at_epoch) AS created_at_epoch,
+                SELECT c.case_id, COALESCE(r.received, c.created_at_epoch) AS created_at_epoch,
                        a.attachment_id, a.fetch_status, lower(ie.msg_type) AS msg_type, ie.link_meta_json,
-                       r.item_id IS NULL AND f.seq IS NULL AS historical,
-                       CASE WHEN r.item_id IS NULL AND f.seq IS NULL THEN
+                       r.case_id IS NULL AS historical,
+                       CASE WHEN r.case_id IS NULL THEN
                                  CASE WHEN trim(c.latest_message, ' ' || char(9, 10, 11, 12, 13)) <> ''
                                       THEN c.latest_message ELSE c.summary END
                             WHEN r.item_id IS NULL OR lower(ie.msg_type) = 'text' THEN ie.content
                             ELSE m.content END AS content
                 FROM cases c
                 LEFT JOIN ranked r ON r.case_id = c.case_id AND r.position = 1
-                LEFT JOIN fallback f ON f.case_id = c.case_id AND f.position = 1
                 LEFT JOIN staff_case_messages m ON m.item_id = r.item_id
-                LEFT JOIN inbound_events ie ON ie.seq = COALESCE(r.seq, f.seq)
+                LEFT JOIN inbound_events ie ON ie.seq = r.seq
                 LEFT JOIN media_attachments a ON a.attachment_id = COALESCE(m.attachment_id, (
                     SELECT MAX(attachment_id) FROM media_attachments
-                    WHERE event_seq = f.seq AND direction = 'inbound'
+                    WHERE r.item_id IS NULL AND event_seq = r.seq AND direction = 'inbound'
                       AND account_id = c.account_id AND reader_id = c.reader_id
                       AND (case_id IS NULL OR case_id = c.case_id)
                 )) AND a.account_id = c.account_id AND a.reader_id = c.reader_id
-                   AND (a.case_id = c.case_id OR (f.seq IS NOT NULL AND a.case_id IS NULL))""",
-            (*case_ids, now, self.retention_seconds, now - self.retention_seconds),
+                   AND (a.case_id = c.case_id OR (r.item_id IS NULL AND a.case_id IS NULL))""",
+            (*case_ids, now, *cutoff),
         )
         previews: dict[int, dict[str, Any]] = {}
         for r in rows:
@@ -4988,8 +4988,9 @@ class SupportStore:
                 FROM inbound_events AS ie
                 LEFT JOIN staff_cases AS sc ON sc.case_id = ie.staff_case_id
                   AND sc.account_id = ie.account_id AND sc.reader_id = ie.reader_id
-                LEFT JOIN staff_cases AS linked ON linked.case_id = CASE WHEN ie.ignored_at_epoch IS NULL
-                    THEN {_INBOX_ACTIVE_CASE_SQL} ELSE {_INBOX_IGNORED_CASE_SQL} END
+                {_INBOX_CASE_JOIN_SQL} AND (
+                    (ie.ignored_at_epoch IS NULL AND linked.status IN ('open', 'replied'))
+                    OR (ie.ignored_at_epoch IS NOT NULL AND linked.status = 'ignored'))
                 WHERE {' AND '.join(clauses)}
                 ORDER BY ie.seq DESC
                 LIMIT ? OFFSET ?
@@ -9277,6 +9278,88 @@ class SupportStore:
                 "revoked_rule_id": fb_res.get("revoked_rule_id") if fb_res else None,
             }
 
+    def _staff_takeover_owner_matches_locked(
+        self,
+        account_id: str,
+        reader_id: str,
+        batch_id: int | None,
+        *,
+        transfer_event_seq: int | None = None,
+        run_case_id: int | None = None,
+        new_case_at: float | None = None,
+    ) -> bool:
+        if not account_id:
+            return False
+        # Case creation can reclaim up to five images after setting the target batch's case ID.
+        reclaim_sql = _MEDIA_BATCH_FINISHED_WITHOUT_CASE_SQL.format(batch_id_expr="ma.batch_id")
+        return self._conn.execute(
+            f"""WITH reclaimed_attachments AS (
+                   SELECT ma.attachment_id
+                   FROM inbound_events AS ie
+                   JOIN media_attachments AS ma ON ma.event_seq = ie.seq
+                   WHERE :reclaim_since IS NOT NULL
+                     AND ie.account_id = :account AND ie.reader_id = :reader
+                     AND ie.context_consumed_at_epoch IS NULL
+                     AND ie.received_at_epoch >= (
+                         SELECT MAX(first_received_at_epoch, :reclaim_since)
+                         FROM merge_batches WHERE batch_id = :batch
+                     )
+                     AND ie.batch_id IS NULL AND ie.staff_case_id IS NULL
+                     AND ma.direction = 'inbound' AND ma.account_id = :account AND ma.reader_id = :reader
+                     AND ma.case_id IS NULL
+                     AND (ma.batch_id IS NULL OR (ma.batch_id <> :batch AND {reclaim_sql}))
+                   ORDER BY ma.attachment_id LIMIT 5
+               ), target_attachments AS (
+                   SELECT attachment_id, account_id, reader_id, event_seq, batch_id, case_id
+                   FROM media_attachments
+                   WHERE (batch_id = :batch AND direction = 'inbound') OR event_seq = :transfer_event
+                      OR attachment_id IN (SELECT attachment_id FROM reclaimed_attachments)
+               ), event_links(seq) AS (
+                   SELECT seq FROM inbound_events WHERE batch_id = :batch
+                   UNION SELECT event_seq FROM batch_messages WHERE batch_id = :batch
+                   UNION SELECT event_seq FROM target_attachments WHERE event_seq IS NOT NULL
+               ), target_events AS (
+                   SELECT links.seq, ie.account_id, ie.reader_id, ie.batch_id, ie.staff_case_id
+                   FROM event_links AS links LEFT JOIN inbound_events AS ie ON ie.seq = links.seq
+               ), batch_links(batch_id) AS (
+                   SELECT :batch WHERE :batch IS NOT NULL
+                   UNION SELECT batch_id FROM target_events WHERE batch_id IS NOT NULL
+                   UNION SELECT batch_id FROM batch_messages WHERE event_seq IN (SELECT seq FROM target_events)
+                   UNION SELECT batch_id FROM target_attachments WHERE batch_id IS NOT NULL
+               ), target_batches AS (
+                   SELECT mb.account_id, mb.reader_id, mb.staff_case_id
+                   FROM batch_links AS links LEFT JOIN merge_batches AS mb ON mb.batch_id = links.batch_id
+               ), case_links(case_id) AS (
+                   SELECT :run_case
+                   UNION ALL SELECT staff_case_id FROM target_batches
+                   UNION ALL SELECT staff_case_id FROM target_events
+                   UNION ALL SELECT case_id FROM target_attachments
+                   UNION ALL SELECT case_id FROM staff_cases WHERE source_event_seq IN (SELECT seq FROM target_events)
+                   UNION ALL SELECT case_id FROM staff_cases WHERE source_batch_id = :batch
+                   UNION ALL SELECT case_id FROM staff_case_messages WHERE event_seq IN (SELECT seq FROM target_events)
+                   UNION ALL SELECT case_id FROM staff_case_messages
+                       WHERE batch_id = :batch OR attachment_id IN (SELECT attachment_id FROM target_attachments)
+               ), owners(account_id, reader_id) AS (
+                   SELECT account_id, reader_id FROM target_batches
+                   UNION ALL SELECT account_id, reader_id FROM target_events
+                   UNION ALL SELECT account_id, reader_id FROM target_attachments
+                   UNION ALL SELECT sc.account_id, sc.reader_id FROM case_links AS links
+                       LEFT JOIN staff_cases AS sc ON sc.case_id = links.case_id WHERE links.case_id IS NOT NULL
+               )
+               SELECT 1 FROM owners WHERE (account_id, reader_id) IS NOT (:account, :reader) LIMIT 1""",
+            {
+                "account": account_id,
+                "reader": reader_id,
+                "batch": batch_id,
+                "transfer_event": transfer_event_seq,
+                "run_case": run_case_id,
+                "reclaim_since": (
+                    new_case_at - self.context_media_window_seconds
+                    if new_case_at is not None and self.context_media_window_seconds > 0 else None
+                ),
+            },
+        ).fetchone() is None
+
     def escalate_inbound_event_to_staff_case(
         self,
         seq: int,
@@ -9340,7 +9423,11 @@ class SupportStore:
                         "case_id": existing_case_id,
                         "already_existed": True,
                     }
-                batch_id = int(row["batch_id"]) if row["batch_id"] is not None else None
+                batch_id = row["batch_id"]
+                if not self._staff_takeover_owner_matches_locked(
+                    row["account_id"], row["reader_id"], batch_id, new_case_at=now_val,
+                ):
+                    return None
                 if batch_id is not None:
                     _, batch_text = self._ordered_batch_texts_locked(batch_id)
                     content = batch_text or content
@@ -9382,24 +9469,33 @@ class SupportStore:
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Create an open `staff_todo` case from a triage run and record `triage_feedback`."""
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             run_row = self._conn.execute(
-                "SELECT run_id, batch_id, staff_case_id FROM triage_runs WHERE run_id = ?",
+                "SELECT batch_id, account_id, reader_id, staff_case_id FROM triage_runs WHERE run_id = ?",
                 (int(run_id),),
             ).fetchone()
             if run_row is None:
                 return None
-            bid = int(run_row["batch_id"])
+            bid = run_row["batch_id"]
             batch_row = self._conn.execute(
-                "SELECT account_id, reader_id, merged_text, staff_case_id FROM merge_batches WHERE batch_id = ?",
+                "SELECT merged_text, staff_case_id FROM merge_batches WHERE batch_id = ?",
                 (bid,),
             ).fetchone()
             if batch_row is None:
                 return None
-            account_id = str(batch_row["account_id"] or "default")
-            reader_id = str(batch_row["reader_id"] or "").strip()
+            account_id = run_row["account_id"]
+            reader_id = run_row["reader_id"]
             merged_text = str(batch_row["merged_text"] or "").strip()
-            if not reader_id or not merged_text:
+            if not reader_id.strip() or not merged_text:
+                return None
+            run_case_id = run_row["staff_case_id"]
+            existing_case_id = run_case_id if run_case_id is not None else batch_row["staff_case_id"]
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            if not self._staff_takeover_owner_matches_locked(
+                account_id, reader_id, bid, run_case_id=run_case_id,
+                new_case_at=now_val if existing_case_id is None else None,
+            ):
                 return None
             seq_rows = self._conn.execute(
                 """
@@ -9413,69 +9509,62 @@ class SupportStore:
             target_seqs = [int(r["seq"]) for r in seq_rows if r["seq"] is not None]
             source_seq = target_seqs[-1] if target_seqs else None
 
-            existing_case_id = (
-                int(run_row["staff_case_id"])
-                if run_row["staff_case_id"] is not None
-                else (int(batch_row["staff_case_id"]) if batch_row["staff_case_id"] is not None else None)
-            )
-            now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
-            with self._conn:
-                already_existed = existing_case_id is not None
-                if existing_case_id is not None:
-                    case_id = existing_case_id
-                    self._conn.execute(
-                        """
-                        UPDATE staff_cases
-                        SET status = 'open', ignore_revision = ignore_revision + 1,
-                            closed_at_utc = NULL,
-                            closed_by = '',
-                            resolution_note = '',
-                            updated_at_epoch = ?,
-                            updated_at_utc = ?
-                        WHERE case_id = ? AND status = 'ignored'
-                        """,
-                        (now_val, now_utc, case_id),
-                    )
-                else:
-                    case_id = self._create_staff_case_locked(
-                        account_id=account_id,
-                        reader_id=reader_id,
-                        summary=merged_text[:120],
-                        latest_message=merged_text,
-                        source_batch_id=bid,
-                        source_event_seq=source_seq,
-                        case_kind="staff_todo",
-                        now_val=now_val,
-                        now_utc=now_utc,
-                    )
+            already_existed = existing_case_id is not None
+            if existing_case_id is not None:
+                case_id = existing_case_id
                 self._conn.execute(
-                    "UPDATE triage_runs SET staff_case_id = ? WHERE run_id = ?",
-                    (case_id, int(run_id)),
+                    """
+                    UPDATE staff_cases
+                    SET status = 'open', ignore_revision = ignore_revision + 1,
+                        closed_at_utc = NULL,
+                        closed_by = '',
+                        resolution_note = '',
+                        updated_at_epoch = ?,
+                        updated_at_utc = ?
+                    WHERE case_id = ? AND status = 'ignored'
+                    """,
+                    (now_val, now_utc, case_id),
                 )
-                self._conn.execute(
-                    "UPDATE merge_batches SET staff_case_id = ? WHERE batch_id = ?",
-                    (case_id, bid),
-                )
-                if target_seqs:
-                    ph = ",".join("?" for _ in target_seqs)
-                    self._conn.execute(
-                        f"""
-                        UPDATE inbound_events
-                        SET staff_case_id = ?, ignored_at_epoch = NULL, ignored_by = ''
-                        WHERE seq IN ({ph})
-                        """,
-                        (case_id, *target_seqs),
-                    )
-                fb_res = self._upsert_triage_feedback_locked(
-                    run_id=int(run_id),
-                    expected_route="staff_action",
-                    note="",
-                    operator_username=operator_username,
+            else:
+                case_id = self._create_staff_case_locked(
+                    account_id=account_id,
+                    reader_id=reader_id,
+                    summary=merged_text[:120],
+                    latest_message=merged_text,
+                    source_batch_id=bid,
+                    source_event_seq=source_seq,
+                    case_kind="staff_todo",
                     now_val=now_val,
                     now_utc=now_utc,
-                    preserve_existing_note=True,
                 )
+            self._conn.execute(
+                "UPDATE triage_runs SET staff_case_id = ? WHERE run_id = ?",
+                (case_id, int(run_id)),
+            )
+            self._conn.execute(
+                "UPDATE merge_batches SET staff_case_id = ? WHERE batch_id = ?",
+                (case_id, bid),
+            )
+            if target_seqs:
+                ph = ",".join("?" for _ in target_seqs)
+                self._conn.execute(
+                    f"""
+                    UPDATE inbound_events
+                    SET staff_case_id = ?, ignored_at_epoch = NULL, ignored_by = ''
+                    WHERE seq IN ({ph})
+                    """,
+                    (case_id, *target_seqs),
+                )
+            fb_res = self._upsert_triage_feedback_locked(
+                run_id=int(run_id),
+                expected_route="staff_action",
+                note="",
+                operator_username=operator_username,
+                now_val=now_val,
+                now_utc=now_utc,
+                preserve_existing_note=True,
+            )
             return {
                 "run_id": int(run_id),
                 "batch_id": bid,
@@ -10631,23 +10720,17 @@ class SupportStore:
     def _event_case_ids_locked(self, event_seq: int) -> list[int] | None:
         """Return linked case IDs, or None if any link has invalid ownership."""
         rows = self._conn.execute(
-            """WITH target_event AS (
-                   SELECT account_id, reader_id, batch_id, staff_case_id FROM inbound_events WHERE seq = :seq
-               ), event_batch AS (
-                   SELECT mb.staff_case_id,
-                          (mb.account_id, mb.reader_id) IS (ie.account_id, ie.reader_id) AS same_owner
-                   FROM target_event AS ie LEFT JOIN merge_batches AS mb ON mb.batch_id = ie.batch_id
-                   WHERE ie.batch_id IS NOT NULL
-               ), case_links(case_id) AS (
-                   SELECT staff_case_id FROM target_event WHERE staff_case_id IS NOT NULL
-                   UNION SELECT case_id FROM staff_cases WHERE source_event_seq = :seq
-                   UNION SELECT case_id FROM staff_case_messages WHERE event_seq = :seq
-                   UNION SELECT staff_case_id FROM event_batch WHERE staff_case_id IS NOT NULL
-               )
-               SELECT links.case_id, (sc.account_id, sc.reader_id) IS (ie.account_id, ie.reader_id) AS same_owner
-               FROM case_links AS links CROSS JOIN target_event AS ie
-               LEFT JOIN staff_cases AS sc ON sc.case_id = links.case_id
-               UNION ALL SELECT NULL, 0 FROM event_batch WHERE NOT same_owner""",
+            f"""SELECT sc.case_id, (sc.account_id, sc.reader_id) IS (ie.account_id, ie.reader_id) AS same_owner
+                FROM inbound_events ie JOIN staff_cases sc ON sc.case_id IN ({_EVENT_CASE_LINKS_SQL})
+                WHERE ie.seq = :seq
+                UNION ALL SELECT NULL, 0 FROM inbound_events ie
+                LEFT JOIN merge_batches b ON b.batch_id = ie.batch_id
+                WHERE ie.seq = :seq AND (
+                    (ie.batch_id IS NOT NULL AND (b.account_id, b.reader_id) IS NOT (ie.account_id, ie.reader_id))
+                    OR (ie.staff_case_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM staff_cases WHERE case_id = ie.staff_case_id))
+                    OR (b.staff_case_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM staff_cases WHERE case_id = b.staff_case_id)))""",
             {"seq": event_seq},
         )
         ids = []
@@ -10668,13 +10751,11 @@ class SupportStore:
             if not write:
                 return True
             ids = self._event_case_ids_locked(event_seq)
-            if ids is None:
+            if ids is None or len(ids) > 1:
                 return False
             if department is None:
                 return True
-            if not ids:
-                return department == "circulation"
-            return all(self.can_access_case(case_id, department) for case_id in ids)
+            return self.can_access_case(ids[0], department) if ids else department == "circulation"
 
     def can_access_attachment(self, attachment_id: int, department: str | None) -> bool:
         with self._lock:
@@ -10799,7 +10880,12 @@ class SupportStore:
                     or expected_version not in (None, 0)
                     or not actor.strip() or len(reason.strip()) > 500):
                     return None
-                batch_id = int(event["batch_id"]) if event["batch_id"] is not None else None
+                batch_id = event["batch_id"]
+                if not self._staff_takeover_owner_matches_locked(
+                    event["account_id"], event["reader_id"], batch_id,
+                    transfer_event_seq=event_seq, new_case_at=now_val,
+                ):
+                    return None
                 content = str(event["content"] or "").strip()
                 if batch_id is not None:
                     _, batch_text = self._ordered_batch_texts_locked(batch_id)
