@@ -399,6 +399,9 @@ CREATE INDEX IF NOT EXISTS idx_staff_cases_status_updated
 CREATE INDEX IF NOT EXISTS idx_staff_cases_created
     ON staff_cases(created_at_epoch);
 
+CREATE INDEX IF NOT EXISTS idx_staff_cases_source_event
+    ON staff_cases(source_event_seq) WHERE source_event_seq IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS merge_batches (
     batch_id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
