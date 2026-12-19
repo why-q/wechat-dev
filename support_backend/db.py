@@ -4101,7 +4101,7 @@ class SupportStore:
             params.append(now - self.retention_seconds)
         return self._conn.execute(
             f"""
-            SELECT ie.ignored_at_epoch, linked.case_id, {_IGNORE_VERSION_SQL}
+            SELECT ie.ignored_at_epoch, ie.batch_id, linked.case_id, {_IGNORE_VERSION_SQL}
             FROM inbound_events AS ie
             {_INBOX_CASE_JOIN_SQL} AND {status_sql}
             WHERE {' AND '.join(clauses)}
@@ -4133,6 +4133,7 @@ class SupportStore:
             already_ignored = row["ignored_at_epoch"] is not None
             linked_cid = row["case_id"]
             ignored_case_id: int | None = None
+            batch = None
             with self._conn:
                 if not already_ignored:
                     self._conn.execute(
@@ -4143,6 +4144,10 @@ class SupportStore:
                         """,
                         (now_val, clean_operator, int(event_seq)),
                     )
+                    if linked_cid is None:
+                        batch = self._detach_event_from_batch_locked(
+                            seq=event_seq, batch_id=row["batch_id"], now_epoch=now_val, ignored=True,
+                        )
                 if linked_cid is not None:
                     cur = self._conn.execute(
                         """
@@ -4167,6 +4172,7 @@ class SupportStore:
                 "seq": int(event_seq),
                 "already_ignored": already_ignored,
                 "ignored_case_id": ignored_case_id,
+                **(batch or {}),
             }
 
     def restore_ignored_inbox_event(
@@ -8985,14 +8991,16 @@ class SupportStore:
                     now_epoch=now_val, now_utc=now_utc,
                 )
 
-    def _detach_feedback_event_from_batch_locked(
-        self, *, seq: int, batch_id: int | None, now_epoch: float,
+    def _detach_event_from_batch_locked(
+        self, *, seq: int, batch_id: int | None, now_epoch: float, ignored: bool = False,
     ) -> dict[str, Any] | None:
         if batch_id is None:
             return None
         batch = self._conn.execute(
-            "SELECT status, route_stage, generation FROM merge_batches WHERE batch_id = ?",
-            (int(batch_id),),
+            f"""SELECT status, route_stage, generation FROM merge_batches AS mb
+                WHERE batch_id = ? AND staff_case_id IS NULL
+                  AND (NOT ? OR NOT {_BATCH_HAS_COMPLETION_RECORD_SQL})""",
+            (int(batch_id), ignored),
         ).fetchone()
         if batch is None:
             return None
@@ -9015,10 +9023,10 @@ class SupportStore:
             self._conn.execute(
                 """UPDATE merge_batches
                    SET status = 'flushed', message_count = 0, merged_text = '',
-                       flushed_at_epoch = ?, route_stage = 'feedback_only', staff_case_id = NULL,
+                       flushed_at_epoch = ?, route_stage = ?, staff_case_id = NULL,
                        generation = ?, preempt_locked = 0
                    WHERE batch_id = ?""",
-                (now_epoch, generation, int(batch_id)),
+                (now_epoch, "ignored_only" if ignored else "feedback_only", generation, int(batch_id)),
             )
             return {"batch_id": int(batch_id), "status": "flushed", "generation": generation}
 
@@ -9042,12 +9050,13 @@ class SupportStore:
             quiet_deadline = float(self._clock()) + self.quiet_seconds
             max_deadline = first_received + self.max_wait_seconds
             flush_at = min(quiet_deadline, max_deadline)
+        # A newer batch may already own the reader's active slot. Keep retries separate.
         self._conn.execute(
             """UPDATE merge_batches
                SET status = ?, first_received_at_epoch = ?, last_received_at_epoch = ?,
                    quiet_deadline_epoch = ?, max_deadline_epoch = ?, flush_at_epoch = ?,
                    message_count = ?, merged_text = ?, flushed_at_epoch = ?, route_stage = ?,
-                   staff_case_id = NULL, generation = ?, preempt_locked = 0
+                   staff_case_id = NULL, generation = ?, preempt_locked = (preempt_locked OR status = 'flushed')
                WHERE batch_id = ?""",
             (next_status, first_received, last_received, quiet_deadline, max_deadline, flush_at,
              len(event_seqs), merged_text, flushed_at, next_route, generation, int(batch_id)),
@@ -9104,7 +9113,7 @@ class SupportStore:
                         "UPDATE inbound_events SET ignored_at_epoch = NULL, ignored_by = '' WHERE seq = ?",
                         (int(seq),),
                     )
-                batch = self._detach_feedback_event_from_batch_locked(
+                batch = self._detach_event_from_batch_locked(
                     seq=int(seq), batch_id=int(row["batch_id"]) if row["batch_id"] is not None else None,
                     now_epoch=now_val,
                 )

@@ -1434,7 +1434,8 @@ class SupportPipeline:
             del self._active_tasks[batch_id]
         if self._stop_requested:
             return
-        if task.cancelled():
+        # A triage provider may finish normally after catching CancelledError.
+        if task.cancelled() or task.cancelling():
             self._defer_immediate_batches(epoch=epoch, first_id=batch_id)
         elif slots_were_full or self._immediate_backlog is not None:
             self.notify_scheduler()
@@ -2090,7 +2091,9 @@ class SupportPipeline:
                 return False
             if not handoff_won:
                 current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
-                handoff_won = current_batch is not None and current_batch.route_stage == "staff_case_appended"
+                if current_batch is None or current_batch.generation != outcome.batch.generation:
+                    return False
+                handoff_won = current_batch.route_stage == "staff_case_appended"
                 if not handoff_won:
                     handoff_won = await asyncio.to_thread(
                         self.store.has_open_explicit_handoff,

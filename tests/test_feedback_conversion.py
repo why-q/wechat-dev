@@ -1,5 +1,6 @@
 """Reader feedback corrections, durable receipts, and explicit handoff follow-ups."""
 
+import asyncio
 from contextlib import closing
 from pathlib import Path
 import sqlite3
@@ -65,6 +66,11 @@ class FeedbackConversionTests(unittest.IsolatedAsyncioTestCase):
             f"/dashboard/librarian/inbox/{event_seq}/to-feedback",
             data={"view": "inbox", "send_receipt": "yes" if receipt else "no"},
         )
+
+    async def _ignore(self, client, event_seq):
+        response = await client.post(f"/dashboard/librarian/inbox/{event_seq}/ignore", data={"view": "inbox"})
+        self.assertEqual(response.status_code, 303)
+        self.assertIn("result=inbox-ignored", response.headers["location"])
 
     async def _recover(self, pipeline):
         try:
@@ -149,6 +155,90 @@ class FeedbackConversionTests(unittest.IsolatedAsyncioTestCase):
             await self._recover(pipeline)
             self.assertEqual(seen, [((question.seq,), _QUESTION)])
             self.assertEqual(self.sent, [("reader", _ANSWER)])
+
+    async def test_ignore_during_flushed_triage_retries_before_later_batch(self):
+        await self._assert_ignore_retriages(merge_enabled=True)
+
+    async def test_ignore_during_immediate_triage_retries_remaining_question(self):
+        await self._assert_ignore_retriages(merge_enabled=False)
+
+    async def _assert_ignore_retriages(self, *, merge_enabled):
+        old_started, release_old = asyncio.Event(), asyncio.Event()
+        retry_started, release_retry = asyncio.Event(), asyncio.Event()
+        seen = []
+
+        async def triage(outcome):
+            seen.append(outcome)
+            if len(seen) == 1:
+                old_started.set()
+                try:
+                    await release_old.wait()
+                except asyncio.CancelledError:
+                    # A triage call can return a result despite cancellation.
+                    await release_old.wait()
+                return "旧批次答案"
+            retry_started.set()
+            await release_retry.wait()
+            return _ANSWER
+
+        async def commit(outcome, answer):
+            batch = outcome.batch
+            await pipeline.deliver_reply(
+                account_id=batch.account_id, reader_id=batch.reader_id, trigger_kind="preset_exact",
+                trigger_ref_id=batch.batch_id, batch_id=batch.batch_id, content=answer,
+            )
+
+        with closing(self._store(merge_enabled=merge_enabled)) as store:
+            pipeline = SupportPipeline(
+                store, triage_fn=triage, commit_handler=commit, send_text_fn=self._send,
+                auto_reply_enabled=True, stale_recovery_interval_seconds=0,
+            )
+            await pipeline.start()
+            try:
+                feedback, question = self._mixed_batch(store)
+                await pipeline.process_ingest_side_effects(question, {})
+                if merge_enabled:
+                    self.now += 20
+                    pipeline.notify_scheduler()
+                await asyncio.wait_for(old_started.wait(), timeout=2)
+                self.assertEqual(seen[0].event_seqs, (feedback.seq, question.seq))
+                if merge_enabled:
+                    later = self._message(store, "later", "请问今天几点闭馆？")
+                    self.assertNotEqual(later.batch.batch_id, question.batch.batch_id)
+                    await pipeline.process_ingest_side_effects(later, {})
+                async with self._client(store, pipeline) as client:
+                    await self._ignore(client, feedback.seq)
+                release_old.set()
+                await asyncio.wait_for(retry_started.wait(), timeout=2)
+                self.assertEqual(self.sent, [])
+                release_retry.set()
+                await pipeline.wait_for_idle(timeout=2)
+                self.assertEqual([outcome.event_seqs for outcome in seen], [(feedback.seq, question.seq), (question.seq,)])
+                old, retry = seen
+                self.assertEqual(retry.batch.merged_text, _QUESTION)
+                self.assertGreater(retry.batch.generation, old.batch.generation)
+                self.assertEqual(self.sent, [("reader", _ANSWER)])
+                self.assertEqual([(reply["content"], reply["status"]) for reply in store.list_outbound_replies()], [
+                    (_ANSWER, "sent"),
+                ])
+                if merge_enabled:
+                    self.assertEqual(store.get_batch(later.batch.batch_id).status, "open")
+            finally:
+                release_old.set()
+                release_retry.set()
+                await pipeline.stop()
+
+    async def test_ignoring_all_messages_in_open_batch_leaves_nothing_to_triage(self):
+        with closing(self._store(merge_enabled=True)) as store:
+            feedback, question = self._mixed_batch(store)
+            pipeline = SupportPipeline(store)
+            async with self._client(store, pipeline) as client:
+                await self._ignore(client, feedback.seq)
+                self.assertEqual(store.get_batch(question.batch.batch_id).merged_text, _QUESTION)
+                await self._ignore(client, question.seq)
+            self.now += 20
+            self.assertEqual(store.flush_due_batches(), [])
+            self.assertEqual(store.recover_uncommitted_flushed_batches(), [])
 
     async def test_single_conversion_leaves_nothing_for_auto_triage(self):
         with closing(self._store(merge_enabled=True)) as store:

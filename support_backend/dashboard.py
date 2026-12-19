@@ -7491,6 +7491,18 @@ def create_dashboard_router(
         )
         return _redirect_librarian("restored", **redir_kw)
 
+    def _reschedule_detached_batch(pipeline: Any, result: dict[str, Any]) -> None:
+        batch_id = result.get("batch_id")
+        if batch_id is None:
+            return
+        status = result["status"]
+        if status == "open":
+            pipeline.notify_scheduler()
+        elif status == "processing" or (status == "flushed" and not pipeline.store.merge_enabled):
+            # Emptying the active batch can unblock a queued batch for this reader.
+            pipeline._cancel_batch_task(batch_id)
+            pipeline._defer_immediate_batches(epoch=pipeline.store.maintenance_epoch, first_id=batch_id)
+
     @router.post("/dashboard/librarian/inbox/{event_seq}/ignore")
     async def ignore_inbox_from_dashboard(request: Request, event_seq: int) -> Response:
         epoch = _request_history_epoch(request)
@@ -7528,6 +7540,7 @@ def create_dashboard_router(
             return _redirect_librarian("ignore-stale", **redir_kw)
         if result is None:
             return _redirect_librarian("not-found", **redir_kw)
+        _reschedule_detached_batch(request.app.state.support_pipeline, result)
         log_info(
             "case",
             "inbox.ignored",
@@ -7650,15 +7663,7 @@ def create_dashboard_router(
             )
             if converted is None:
                 return _redirect_librarian("not-found", **redir_kw)
-            batch_id = converted.get("batch_id")
-            if batch_id is not None:
-                if converted.get("status") == "open":
-                    pipeline.notify_scheduler()
-                elif converted.get("status") == "processing":
-                    pipeline._cancel_batch_task(int(batch_id))
-                    pipeline._defer_immediate_batches(
-                        epoch=store.maintenance_epoch, first_id=int(batch_id),
-                    )
+            _reschedule_detached_batch(pipeline, converted)
             if not send_receipt:
                 return _redirect_librarian(
                     "inbox-already-feedback" if converted.get("already_existed") else "inbox-to-feedback",
