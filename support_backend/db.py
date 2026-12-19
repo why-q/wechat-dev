@@ -383,6 +383,16 @@ _INBOX_VALID_BATCH_SQL = """(ie.batch_id IS NULL OR EXISTS (
     SELECT 1 FROM merge_batches AS mb
     WHERE mb.batch_id = ie.batch_id AND mb.account_id = ie.account_id AND mb.reader_id = ie.reader_id
 ))"""
+_INBOX_VALID_CASE_LINKS_SQL = f"""({_INBOX_VALID_BATCH_SQL}
+    AND (linked.case_id IS NOT NULL OR NOT EXISTS ({_EVENT_CASE_LINKS_SQL})))"""
+_INBOX_SESSION_WRITE_FIELDS_SQL = """linked.status AS session_case_status,
+    linked.case_kind AS session_case_kind, linked.ignore_revision, linked.transfer_version,
+    linked.updated_at_epoch AS session_case_updated,
+    (SELECT MAX(item_id) FROM staff_case_messages WHERE case_id = linked.case_id) AS session_case_last_item,
+    (lower(trim(linked.case_kind)) = 'emergency' AND linked.status IN ('open', 'replied')) AS session_emergency,
+    NOT EXISTS (SELECT 1 FROM batch_messages bm WHERE bm.event_seq = ie.seq
+        AND bm.batch_id IS NOT ie.batch_id) AS valid_batch_message,
+    COALESCE((SELECT value FROM schema_meta WHERE key = 'maintenance_epoch'), '0') AS session_epoch"""
 _INBOX_REPLY_SNAPSHOT_SQL = """o.created_at_epoch >= ie.received_at_epoch
     AND (o.outbox_reader_event_seq IS NULL OR ie.seq <= o.outbox_reader_event_seq)"""
 _INBOX_GROUP_AUTO_REPLY_MATCH_SQL = f"{_INBOX_AUTO_REPLY_MATCH_SQL} AND {_INBOX_REPLY_SNAPSHOT_SQL}"
@@ -467,7 +477,7 @@ _INBOX_SESSION_SECONDS = 24 * 3600
 
 
 def _inbox_session_ctes(clauses: list[str], inbox_filter: str) -> str:
-    """Group retained reader turns for display only; never change their operation scope."""
+    """Group retained reader turns into display sessions."""
     visible: list[str] = []
     _append_inbox_filter_clauses(visible, inbox_filter, grouped=True)
     visibility = " AND ".join(visible) or "1"
@@ -4193,6 +4203,9 @@ class SupportStore:
         if len(batch_seqs) < 2 or batch_seqs[-1] != event_seq:
             return False
         now = float(self._clock() if now_epoch is None else now_epoch)
+        return self._inbox_batch_members_locked(event_seq, now) == batch_seqs
+
+    def _inbox_batch_members_locked(self, event_seq: int, now: float) -> tuple[int, ...]:
         rows = self._conn.execute(
             """
             SELECT member.seq
@@ -4221,7 +4234,134 @@ class SupportStore:
             {"seq": event_seq, "now": now,
              "cutoff": now - self.retention_seconds if self.retention_seconds > 0 else None},
         )
-        return tuple(row["seq"] for row in rows) == batch_seqs
+        return tuple(row["seq"] for row in rows)
+
+    def _retained_inbox_clauses(self, now: float) -> tuple[list[str], list[Any]]:
+        clauses = [
+            "ie.reader_id <> ''",
+            "LOWER(ie.msg_type) <> 'event'",
+            "ie.event = ''",
+            "(ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)",
+        ]
+        params: list[Any] = [now]
+        if self.retention_seconds > 0:
+            clauses.append("ie.received_at_epoch >= ?")
+            params.append(now - self.retention_seconds)
+        return clauses, params
+
+    def _inbox_session_snapshot_locked(
+        self, rows: Sequence[sqlite3.Row], department: str | None, now: float,
+    ) -> tuple[str, dict[int, str], tuple[int, ...]] | None:
+        members = sorted(rows, key=lambda row: row["seq"])
+        cases: dict[int, str] = {}
+        batches: dict[int, list[int]] = {}
+        for row in members:
+            cid = row["resolved_case_id"]
+            owner = row["resolved_department"] if cid is not None else "circulation"
+            if (not row["valid_case_links"] or not row["valid_batch_message"]
+                    or (department is not None and (not department or department != owner))):
+                return None
+            if cid is not None:
+                cases[cid] = row["session_case_status"]
+            if row["batch_id"] is not None:
+                batches.setdefault(row["batch_id"], []).append(row["seq"])
+        # Finishing a batch or changing a live case must not affect another retained session.
+        for seqs in batches.values():
+            if self._inbox_batch_members_locked(seqs[-1], now) != tuple(seqs):
+                return None
+        live_cases = tuple(cid for cid, status in cases.items() if status in ("open", "replied", "ignored"))
+        if live_cases:
+            clauses, params = self._retained_inbox_clauses(now)
+            clauses.extend([
+                "ie.account_id = ? AND ie.reader_id = ?",
+                f"ie.seq NOT IN ({','.join('?' for _ in members)})",
+                f"EXISTS (SELECT 1 FROM ({_EVENT_CASE_LINKS_SQL}) WHERE case_id IN ({','.join('?' for _ in live_cases)}))",
+            ])
+            if self._conn.execute(
+                f"SELECT 1 FROM inbound_events AS ie WHERE {' AND '.join(clauses)} LIMIT 1",
+                (*params, members[0]["account_id"], members[0]["reader_id"],
+                 *(row["seq"] for row in members), *live_cases),
+            ).fetchone() is not None:
+                return None
+        fields = (
+            "seq", "account_id", "reader_id", "batch_id", "ignored_at_epoch", "ignored_by",
+            "resolved_case_id", "resolved_department", "session_case_status", "session_case_kind",
+            "ignore_revision", "transfer_version", "session_case_updated", "session_case_last_item",
+        )
+        snapshot = (members[0]["session_epoch"], [tuple(row[field] for field in fields) for row in members])
+        version = hashlib.sha256(json.dumps(snapshot, separators=(",", ":")).encode()).hexdigest()
+        return version, cases, tuple(batches)
+
+    def set_inbox_session_ignored(
+        self, event_seq: int, *, session_version: str, ignored: bool, ignored_by: str,
+        confirmed: bool, expected_department: str | None,
+    ) -> dict[str, Any] | None:
+        """Ignore or restore one complete retained display session in a single transaction."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            now = float(self._clock())
+            clauses, params = self._retained_inbox_clauses(now)
+            clauses.append("(ie.account_id, ie.reader_id) = (SELECT account_id, reader_id FROM inbound_events WHERE seq = ?)")
+            rows = self._conn.execute(
+                f"""{_inbox_session_ctes(clauses, INBOX_FILTER_ALL)}
+                SELECT ie.seq, ie.account_id, ie.reader_id, ie.batch_id, ie.ignored_at_epoch, ie.ignored_by,
+                       linked.case_id AS resolved_case_id, linked.department AS resolved_department,
+                       {_INBOX_VALID_CASE_LINKS_SQL} AS valid_case_links, {_INBOX_SESSION_WRITE_FIELDS_SQL}
+                FROM session_members AS member JOIN inbound_events ie ON ie.seq = member.seq
+                {_INBOX_CASE_JOIN_SQL}
+                WHERE member.session_seq = (SELECT session_seq FROM session_members WHERE seq = ?)
+                ORDER BY ie.seq""",
+                (*params, event_seq, event_seq),
+            ).fetchall()
+            if not rows:
+                return None
+            snapshot = self._inbox_session_snapshot_locked(rows, expected_department, now)
+            if snapshot is None:
+                return None
+            version, cases, batch_ids = snapshot
+            if rows[-1]["seq"] != event_seq or version != session_version:
+                raise StaleIgnoreConfirmation
+            if ignored and not confirmed and any(row["session_emergency"] for row in rows):
+                raise IgnoreConfirmationRequired
+
+            seqs = tuple(row["seq"] for row in rows)
+            placeholders = ",".join("?" for _ in seqs)
+            now_utc = _utc_iso(now)
+            operator = ignored_by.strip()[:64]
+            batches = []
+            if ignored:
+                self._conn.execute(
+                    f"""UPDATE inbound_events SET ignored_at_epoch = ?, ignored_by = ?
+                        WHERE seq IN ({placeholders}) AND ignored_at_epoch IS NULL""",
+                    (now, operator, *seqs),
+                )
+                for case_id, status in cases.items():
+                    if status in ("open", "replied"):
+                        self._conn.execute(
+                            """UPDATE staff_cases SET status = 'ignored', ignore_revision = ignore_revision + 1,
+                                   closed_at_utc = ?, closed_by = ?, updated_at_epoch = ?, updated_at_utc = ?
+                               WHERE case_id = ?""",
+                            (now_utc, operator, now, now_utc, case_id),
+                        )
+                for batch_id in batch_ids:
+                    batch = self._finish_inbox_group_batch_locked(batch_id, now_epoch=now, ignored=True)
+                    if batch is not None:
+                        batches.append(batch)
+            else:
+                self._conn.execute(
+                    f"""UPDATE inbound_events SET ignored_at_epoch = NULL, ignored_by = ''
+                        WHERE seq IN ({placeholders}) AND ignored_at_epoch IS NOT NULL""",
+                    seqs,
+                )
+                for case_id, status in cases.items():
+                    if status == "ignored":
+                        self._conn.execute(
+                            """UPDATE staff_cases SET status = 'open', ignore_revision = ignore_revision + 1,
+                                   closed_at_utc = NULL, closed_by = '', resolution_note = '',
+                                   updated_at_epoch = ?, updated_at_utc = ? WHERE case_id = ?""",
+                            (now, now_utc, case_id),
+                        )
+            return {"batches": batches}
 
     def _inbox_ignore_target_locked(
         self, event_seq: int, now: float,
@@ -5033,16 +5173,7 @@ class SupportStore:
                     if cached_count is not None:
                         return cached_count
             now = float(self._clock())
-            clauses = [
-                "ie.reader_id <> ''",
-                "LOWER(ie.msg_type) <> 'event'",
-                "ie.event = ''",
-                "(ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)",
-            ]
-            params: list[Any] = [now]
-            if self.retention_seconds > 0:
-                clauses.append("ie.received_at_epoch >= ?")
-                params.append(now - self.retention_seconds)
+            clauses, params = self._retained_inbox_clauses(now)
             if through_seq is not None:
                 clauses.append("ie.seq <= ?")
                 params.append(through_seq)
@@ -5165,16 +5296,7 @@ class SupportStore:
         resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
         with self._lock:
             now = float(self._clock())
-            clauses = [
-                "ie.reader_id <> ''",
-                "LOWER(ie.msg_type) <> 'event'",
-                "ie.event = ''",
-                "(ie.expires_at_epoch IS NULL OR ie.expires_at_epoch > ?)",
-            ]
-            params: list[Any] = [now]
-            if self.retention_seconds > 0:
-                clauses.append("ie.received_at_epoch >= ?")
-                params.append(now - self.retention_seconds)
+            clauses, params = self._retained_inbox_clauses(now)
             if before is not None and not group_batches:
                 clauses.append("ie.seq < ?")
                 params.append(int(before))
@@ -5195,7 +5317,7 @@ class SupportStore:
                 )"""
                 source = """page JOIN session_members AS member ON member.session_seq = page.session_seq
                     JOIN inbound_events AS ie ON ie.seq = member.seq"""
-                group_fields = ", page.session_seq, page.activity, member.batch_seq AS group_seq"
+                group_fields = f", page.session_seq, page.activity, member.batch_seq AS group_seq, {_INBOX_SESSION_WRITE_FIELDS_SQL}"
                 tail = "ORDER BY page.activity DESC, page.session_seq DESC, member.batch_seq, ie.seq"
             elif group_batches:
                 prefix = f"""{_inbox_group_ctes(clauses, resolved_filter)}, page AS (
@@ -5234,8 +5356,7 @@ class SupportStore:
                        CASE WHEN (ie.ignored_at_epoch IS NULL AND linked.status IN ('open', 'replied'))
                          OR (ie.ignored_at_epoch IS NOT NULL AND linked.status = 'ignored')
                        THEN ({_IGNORE_VERSION_EXPR_SQL}) END AS ignore_version,
-                       ({_INBOX_VALID_BATCH_SQL} AND (linked.case_id IS NOT NULL OR NOT EXISTS ({_EVENT_CASE_LINKS_SQL})))
-                         AS valid_case_links
+                       {_INBOX_VALID_CASE_LINKS_SQL} AS valid_case_links
                        {group_fields}
                 FROM {source}
                 LEFT JOIN staff_cases AS sc ON sc.case_id = ie.staff_case_id
@@ -5393,10 +5514,16 @@ class SupportStore:
                         if profile is not None:
                             reply.update(profile)
 
-            previews = self._ignore_previews_locked({
-                r["ignore_case_id"] for r in rows
-                if r["ignore_case_id"] is not None and r["ignore_version"] and r["ignored_at_epoch"] is None
-            })
+            if group_sessions:
+                previews = self._ignore_previews_locked({
+                    r["resolved_case_id"] for r in rows if r["session_emergency"]
+                    and (department is None or department == r["resolved_department"])
+                })
+            else:
+                previews = self._ignore_previews_locked({
+                    r["ignore_case_id"] for r in rows
+                    if r["ignore_case_id"] is not None and r["ignore_version"] and r["ignored_at_epoch"] is None
+                })
             quota_cache: dict[tuple[str, str], dict[str, Any]] = {}
             results: list[dict[str, Any]] = []
             for row in rows:
@@ -5430,7 +5557,7 @@ class SupportStore:
                         "ignored": row["ignored_at_epoch"] is not None,
                         "ignored_by": str(row["ignored_by"] or ""),
                         "ignore_version": row["ignore_version"] if row["ignore_case_id"] is not None else None,
-                        "ignore_preview": previews.get(row["ignore_case_id"]),
+                        "ignore_preview": previews.get(row["resolved_case_id"] if group_sessions else row["ignore_case_id"]),
                         "resolved_case_id": row["resolved_case_id"],
                         "can_manage": bool(row["valid_case_links"]) and (
                             department is None or department == (row["resolved_department"] or "circulation")
@@ -5491,14 +5618,16 @@ class SupportStore:
                     latest["staff_replies"] = [staff_by_id[rid] for rid in sorted(staff_by_id)]
                 grouped_results.append(latest)
             if group_sessions:
-                return self._inbox_sessions_locked(rows, grouped_results, department)
+                return self._inbox_sessions_locked(rows, grouped_results, department, now)
             return grouped_results
 
     def _inbox_sessions_locked(
-        self, rows: list[sqlite3.Row], batches: list[dict[str, Any]], department: str | None,
+        self, rows: list[sqlite3.Row], batches: list[dict[str, Any]], department: str | None, now: float,
     ) -> list[dict[str, Any]]:
-        # Keep each batch intact: a session is never a valid target for a write.
         membership = {row["seq"]: row for row in rows}
+        members_by_session: dict[int, list[sqlite3.Row]] = {}
+        for row in rows:
+            members_by_session.setdefault(row["session_seq"], []).append(row)
         cases: dict[int, dict[int, dict[str, Any]]] = {}
         for case in self._conn.execute(
             f"""SELECT ie.seq, sc.case_id, sc.department, sc.status, sc.case_kind, sc.summary
@@ -5533,11 +5662,15 @@ class SupportStore:
                         if not item["staff_replied"]:
                             handled = False
             latest = turns[-1]
+            members = members_by_session[seq]
+            snapshot = self._inbox_session_snapshot_locked(members, department, now)
             latest.update(
                 session_seq=seq, session_activity=_utc_iso(membership[seq]["activity"]),
                 session_cases=list(cases.get(seq, {}).values()),
                 session_message_count=sum(t["message_count"] for t in turns),
                 session_ignored=all(t["ignored"] for t in turns),
+                session_version=snapshot[0] if snapshot is not None else None,
+                session_confirm=any(row["session_emergency"] for row in members),
                 session_auto_handled=auto_handled, session_handled=handled,
             )
             turns.pop()
