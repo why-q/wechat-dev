@@ -373,6 +373,56 @@ class DashboardChartsTests(unittest.TestCase):
         self.assertIn("暂无记录", empty_out)
         _assert_no_bad_numbers(self, empty_out)
 
+    def test_admin_consultations_distinguish_grouped_and_raw_messages(self):
+        midnight = datetime(2026, 12, 9, 16, tzinfo=timezone.utc).timestamp()
+        snapshot = midnight + 60
+        with tempfile.TemporaryDirectory() as tmp, SupportStore(
+            Path(tmp) / "support.db", clock=lambda: snapshot, merge_enabled=True,
+            quiet_seconds=10, max_wait_seconds=30, retention_seconds=3600,
+        ) as store:
+            def ingest(offset, *, account="library", reader="reader", category="question", msg_type="text"):
+                text = "测试咨询" if category == "question" else "你好"
+                return store.ingest_event(
+                    {"to_user": account, "from_user": reader, "msg_type": msg_type, "content": text},
+                    FilterDecision(category=category, reason="test", normalized_text=text),
+                    received_at_epoch=midnight + offset,
+                )
+
+            ingest(-7200, category="greeting")  # Expired; raw history remains.
+            ingest(-3, category="greeting")
+            first = ingest(-1)
+            second = ingest(1)
+            self.assertEqual(first.batch.batch_id, second.batch.batch_id)
+            self.assertIsNone(ingest(2, category="greeting").batch)
+            self.assertIsNone(ingest(3, category="greeting").batch)
+            ingest(4, reader="another")
+            ingest(5, account="other")
+            # A corrupted foreign-account batch link must not merge distinct messages.
+            foreign = [ingest(offset, account="other", category="greeting").seq for offset in (6, 7)]
+            with store._conn:
+                store._conn.executemany(
+                    "UPDATE inbound_events SET batch_id = ? WHERE seq = ?",
+                    [(first.batch.batch_id, seq) for seq in foreign],
+                )
+            ingest(8, category="unsupported", msg_type="event")
+
+            analytics = store.dashboard_admin_analytics()
+            self.assertEqual(analytics["inbound_7d_total"], 10)
+            self.assertEqual(analytics["inbound_today_total"], 7)
+            self.assertEqual(analytics["consultations_7d_total"], 8)
+            self.assertEqual(analytics["consultations_today_total"], 7)
+            self.assertEqual(analytics["menu_events_7d"], 1)
+
+            self.assertEqual(store.purge_expired_events(now_epoch=snapshot), 1)
+            after_purge = store.dashboard_admin_analytics()
+            for key in ("inbound_7d_total", "consultations_7d_total", "consultations_today_total"):
+                self.assertEqual(after_purge[key], analytics[key])
+
+        overview = render_admin_overview(analytics, reply_mode_text="")
+        self.assertIn("近 7 日原始消息", overview)
+        self.assertIn("留存咨询 8 次（今日 7 次）", overview)
+        self.assertIn("原始消息分类分布", overview)
+
     def test_stage_route_buckets(self):
         midnight_utc8 = datetime(2026, 12, 9, 16, tzinfo=timezone.utc).timestamp()
         now = midnight_utc8 - 120

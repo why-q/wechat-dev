@@ -7702,29 +7702,53 @@ class SupportStore:
             total_non_gray = 0
             menu_events_7d = 0
             menu_events_today = 0
+            consultation_batches_7d: set[int] = set()
+            consultation_batches_today: set[int] = set()
+            single_consultations_7d = 0
+            single_consultations_today = 0
+            consultation_start_epoch = (
+                max(day0_epoch, now_val - self.retention_seconds) if self.retention_seconds > 0 else day0_epoch
+            )
 
-            inbound_7d_rows = self._conn.execute(
+            for row in self._conn.execute(
                 """
-                SELECT received_at_epoch, filter_category, msg_type, event
-                FROM inbound_events
-                WHERE received_at_epoch >= ? AND received_at_epoch < ?
+                SELECT ie.received_at_epoch, ie.filter_category, ie.msg_type, ie.event,
+                       ie.reader_id <> '' AS has_reader, ie.expires_at_epoch, mb.batch_id
+                FROM inbound_events AS ie
+                LEFT JOIN merge_batches AS mb ON mb.batch_id = ie.batch_id
+                    AND mb.account_id = ie.account_id AND mb.reader_id = ie.reader_id
+                WHERE ie.received_at_epoch >= ? AND ie.received_at_epoch < ?
                 """,
                 (day0_epoch, tomorrow_start_epoch),
-            ).fetchall()
-            for row in inbound_7d_rows:
+            ):
                 rec_epoch = float(row["received_at_epoch"])
                 msg_type = str(row["msg_type"] or "").strip().lower()
                 event_name = str(row["event"] or "").strip()
+                is_today = today_start_epoch <= rec_epoch < tomorrow_start_epoch
                 if msg_type == "event" or event_name:
                     menu_events_7d += 1
-                    if today_start_epoch <= rec_epoch < tomorrow_start_epoch:
+                    if is_today:
                         menu_events_today += 1
                     continue
+                # Unlike historical raw totals, group counts use only retained inbox messages.
+                if (
+                    row["has_reader"] and rec_epoch >= consultation_start_epoch
+                    and (row["expires_at_epoch"] is None or row["expires_at_epoch"] > now_val)
+                ):
+                    batch_id = row["batch_id"]
+                    if batch_id is None:
+                        single_consultations_7d += 1
+                        if is_today:
+                            single_consultations_today += 1
+                    else:
+                        consultation_batches_7d.add(batch_id)
+                        if is_today:
+                            consultation_batches_today.add(batch_id)
                 rec_dt = _epoch_to_utc8(rec_epoch)
                 day_key = rec_dt.strftime("%Y-%m-%d")
                 if day_key in day_counts:
                     day_counts[day_key] += 1
-                if today_start_epoch <= rec_epoch < tomorrow_start_epoch:
+                if is_today:
                     hour_counts[rec_dt.hour] = hour_counts.get(rec_dt.hour, 0) + 1
                 cat = str(row["filter_category"])
                 if cat in filter_counts:
@@ -8163,6 +8187,8 @@ class SupportStore:
                 "inbound_7d_avg": inbound_7d_avg,
                 "inbound_today_total": inbound_today_total,
                 "inbound_all_total": inbound_all_total,
+                "consultations_7d_total": single_consultations_7d + len(consultation_batches_7d),
+                "consultations_today_total": single_consultations_today + len(consultation_batches_today),
                 "inbound_delta_pct": inbound_delta_pct,
                 "menu_events_7d": menu_events_7d,
                 "menu_events_today": menu_events_today,

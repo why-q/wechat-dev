@@ -431,7 +431,7 @@ def render_daily_trend_chart(daily_inbound: list[dict[str, Any]], *, avg: float)
         )
         legend = (
             '<div class="chart-legend">'
-            '<span class="legend-item"><span class="swatch c-green"></span>每日入站</span>'
+            '<span class="legend-item"><span class="swatch c-green"></span>每日原始消息</span>'
             '<span class="legend-item"><span class="swatch swatch--line"></span>7日均值 0.0</span>'
             "</div>"
         )
@@ -552,7 +552,7 @@ def render_daily_trend_chart(daily_inbound: list[dict[str, Any]], *, avg: float)
     )
 
     legend_items = [
-        '<span class="legend-item"><span class="swatch c-green"></span>每日入站</span>',
+        '<span class="legend-item"><span class="swatch c-green"></span>每日原始消息</span>',
         f'<span class="legend-item"><span class="swatch swatch--line"></span>7日均值 {avg_val:.1f}</span>',
     ]
     if peak_idx >= 0:
@@ -1254,6 +1254,8 @@ def render_admin_overview(
     inbound_7d_avg = _nonneg_float(data.get("inbound_7d_avg", 0.0))
     inbound_today_total = _nonneg_int(data.get("inbound_today_total", 0))
     inbound_all_total = _nonneg_int(data.get("inbound_all_total", 0))
+    consultations_7d_total = _nonneg_int(data.get("consultations_7d_total", 0))
+    consultations_today_total = _nonneg_int(data.get("consultations_today_total", 0))
 
     replies_today = _dict(data, "replies_today")
     today_counts = {key: _nonneg_int(replies_today.get(key, 0)) for key, _, _ in _REPLY_OUTCOMES}
@@ -1315,14 +1317,15 @@ def render_admin_overview(
     kpi1_html = (
         '<article class="metric">'
         '<div class="metric-top">'
-        '<h2 class="metric-label">近 7 日入站</h2>'
+        '<h2 class="metric-label">近 7 日原始消息</h2>'
         f'<span class="metric-delta">{kpi1_delta}</span>'
         "</div>"
         '<div class="metric-mid">'
         f'<p class="metric-value">{_fmt_count(inbound_7d_total)}<span class="metric-unit">条</span></p>'
         f"{render_sparkline(spark_values)}"
         "</div>"
-        f'<p class="metric-note"><span>日均 {inbound_7d_avg:.1f}</span> <span>累计 {_fmt_count(inbound_all_total)}</span></p>'
+        f'<p class="metric-note"><span>日均 {inbound_7d_avg:.1f} 条</span> <span>累计 {_fmt_count(inbound_all_total)} 条</span>'
+        f'<span>留存咨询 {_fmt_count(consultations_7d_total)} 次（今日 {_fmt_count(consultations_today_total)} 次）</span></p>'
         "</article>"
     )
 
@@ -1390,9 +1393,10 @@ def render_admin_overview(
         '<section class="panel panel--span-5 panel--trend-wide" aria-labelledby="traffic-title">'
         '<div class="panel-head">'
         '<h2 id="traffic-title">近 7 日入站趋势</h2>'
-        f'<span class="period-chip">合计 {_fmt_count(inbound_7d_total)} · 均 {inbound_7d_avg:.1f}/日</span>'
+        f'<span class="period-chip">合计 {_fmt_count(inbound_7d_total)} 条 · 均 {inbound_7d_avg:.1f}/日</span>'
         "</div>"
         f"{render_daily_trend_chart(daily_inbound, avg=inbound_7d_avg)}"
+        '<p class="panel-footnote">趋势按原始消息计数；留存咨询按批次计一次，未合批消息各计一次。</p>'
         "</section>"
     )
 
@@ -1408,7 +1412,7 @@ def render_admin_overview(
     panel_hourly = (
         '<section class="panel panel--span-4" aria-labelledby="hourly-title">'
         '<div class="panel-head">'
-        '<h2 id="hourly-title">今日分时入站</h2>'
+        '<h2 id="hourly-title">今日分时原始消息</h2>'
         f'<span class="period-chip">{hourly_chip}</span>'
         "</div>"
         f"{render_hourly_bar_chart(hourly_inbound)}"
@@ -1467,7 +1471,7 @@ def render_admin_overview(
         ("人工请求", "c-ochre", f_human),
     ]
     filter_aria = (
-        f"近7日Filter分类：问答{_fmt_count(f_question)}条，意见反馈{_fmt_count(f_feedback)}条，"
+        f"近7日原始消息分类：问答{_fmt_count(f_question)}条，意见反馈{_fmt_count(f_feedback)}条，"
         f"问候{_fmt_count(f_greeting)}条，无效输入{_fmt_count(f_invalid)}条，"
         f"不支持{_fmt_count(f_unsupported)}条，紧急情况{_fmt_count(f_emergency)}条，人工请求{_fmt_count(f_human)}条"
     )
@@ -1480,7 +1484,7 @@ def render_admin_overview(
     panel_categories = (
         '<section class="panel panel--span-4" aria-labelledby="categories-title">'
         '<div class="panel-head">'
-        '<h2 id="categories-title">咨询分类分布</h2>'
+        '<h2 id="categories-title">原始消息分类分布</h2>'
         f'<span class="period-chip">7 日 · {_fmt_count(f_total)} 条</span>'
         "</div>"
         f"{render_stack_hbar_list(filter_items, denominator=f_total, wide_label=False, show_stack_bar=True, aria_label=filter_aria)}"
@@ -1504,7 +1508,7 @@ def render_admin_overview(
         if r_total > 0
         else '<span class="badge muted">暂无问答</span>'
     )
-    routing_aria = f"近7日{_fmt_count(r_total)}条问答分流：" + "，".join(
+    routing_aria = f"近7日{_fmt_count(r_total)}条问答分流记录：" + "，".join(
         f"{label.replace(' ', '')}{_fmt_count(count)}条" for label, _, count in routing_items
     )
     panel_routing = (
@@ -1514,7 +1518,7 @@ def render_admin_overview(
         f"{routing_badge}"
         "</div>"
         f"{render_stack_hbar_list(routing_items, denominator=r_total, wide_label=True, show_stack_bar=True, aria_label=routing_aria)}"
-        f'<p class="panel-footnote">统计口径：近 7 日共 {_fmt_count(r_total)} 条咨询</p>'
+        f'<p class="panel-footnote">统计口径：近 7 日共 {_fmt_count(r_total)} 条分流记录</p>'
         "</section>"
     )
 
