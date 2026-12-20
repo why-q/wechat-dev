@@ -211,7 +211,8 @@ class SessionRowTests(unittest.TestCase):
 
     def test_to_staff_uses_latest_eligible_unlinked_batch(self) -> None:
         earliest = self.new_batch("早先的问题")
-        first = self.ingest("借阅机怎么用？")
+        selected_time = datetime.fromtimestamp(self.now, timezone(timedelta(hours=8))).strftime("%m-%d %H:%M")
+        first = self.ingest("借阅机怎么用？<原文>")
         second = self.ingest("可以自助续借吗？")
         self.assertEqual(first.batch.batch_id, second.batch.batch_id)
         self.store.flush_batch(first.batch.batch_id)
@@ -225,7 +226,16 @@ class SessionRowTests(unittest.TestCase):
             f"/dashboard/librarian/inbox/{latest.seq}/ignore",
             f"/dashboard/librarian/inbox/{second.seq}/to-staff",
         ])
-        self.assertIn(f'name="batch_seqs" value="{first.seq},{second.seq}"', forms[f"/dashboard/librarian/inbox/{second.seq}/to-staff"])
+        confirmation = forms[f"/dashboard/librarian/inbox/{second.seq}/to-staff"]
+        self.assertIn(f'name="batch_seqs" value="{first.seq},{second.seq}"', confirmation)
+        self.assertIn("以下 2 条私信", confirmation)
+        self.assertEqual(re.findall(r"<time\b[^>]*>([^<]*)</time>", confirmation), [selected_time, selected_time])
+        self.assertIn("借阅机怎么用？&lt;原文&gt;", confirmation)
+        self.assertIn("可以自助续借吗？", confirmation)
+        self.assertNotIn("<原文>", confirmation)
+        self.assertNotIn("早先的问题", confirmation)
+        self.assertNotIn("已建立人工工单的问题", confirmation)
+        self.assertNotRegex(confirmation, r"<a\b|data-inbox-history-seq")
         self.assertNotIn(f"/dashboard/librarian/inbox/{earliest.seq}/to-staff", html)
         self.assertNotIn("/to-staff", render_inbox(self.store, can_ignore=True, department="technology"))
 

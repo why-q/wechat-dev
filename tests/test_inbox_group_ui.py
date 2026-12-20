@@ -76,7 +76,8 @@ class InboxGroupUITests(unittest.TestCase):
         self.assertEqual(group.count("data-history-reply"), 1)
         self.assertEqual(group.count("充电位置参考草稿"), 1)
         self.assertNotIn("data-batch-seqs", single)
-        self.assertEqual(single.count('<time class="inbox-time"'), 1)
+        self.assertEqual(single.partition('<dialog')[0].count('<time class="inbox-time"'), 1)
+        self.assertIn('<time class="inbox-time"', dict(_forms(single))[f'/dashboard/librarian/inbox/{standalone.seq}/to-staff'])
         self.assertNotIn('name="batch_seqs"', single)
 
         base = f"/dashboard/librarian/inbox/{latest.seq}"

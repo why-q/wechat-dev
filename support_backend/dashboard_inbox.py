@@ -1091,11 +1091,17 @@ def _render_inbox_staff_control(
     seq = int(row["seq"])
     batch_seqs = _batch_seqs(row)
     state_inputs = _inbox_form_state_inputs(**page_state, batch_seqs=batch_seqs)
-    note = "将本批私信合并为一条人工工单，供馆员跟进。" if batch_seqs else "创建一条人工工单，供馆员跟进。"
+    note = f"将以下 {len(members)} 条私信转为一条人工工单，供馆员跟进。"
+    preview = "".join(
+        '<div class="inbox-row-message">'
+        f'<p class="inbox-text">{escape_html(str(member["content"] or "").strip() or "[空消息]")}</p>'
+        f'{_render_inbox_message_time(member)}</div>'
+        for member in members
+    )
     return _inbox_operation(
         seq, "to-staff", "转人工工单",
         f'<form class="inbox-operation-form" method="post" action="/dashboard/librarian/inbox/{seq}/to-staff">'
-        f'{state_inputs}<p class="panel-note">{note}</p>'
+        f'{state_inputs}<p class="panel-note">{note}</p>{preview}'
         '<button class="button button--xs" type="submit">确认转人工工单</button></form>',
     )
 
@@ -1218,9 +1224,11 @@ def _render_inbox_message(row: Mapping[str, Any], seq: int, *, show_time: bool =
     else:
         text_html = f'<p class="inbox-text" title="{escape_html(title)}">{inner_html}</p>'
 
-    if not show_time:
-        return f'<div class="inbox-row-message">{text_html}</div>'
+    time_html = _render_inbox_message_time(row) if show_time else ""
+    return f'<div class="inbox-row-message">{text_html}{time_html}</div>'
 
+
+def _render_inbox_message_time(row: Mapping[str, Any]) -> str:
     raw_received = str(row.get("received_at_utc") or "").strip()
     try:
         stamp = datetime.fromisoformat(raw_received.replace("Z", "+00:00"))
@@ -1236,9 +1244,8 @@ def _render_inbox_message(row: Mapping[str, Any], seq: int, *, show_time: bool =
         full_time = local.strftime("%Y-%m-%d %H:%M")
         iso_time = local.isoformat(timespec="minutes")
     return (
-        f'<div class="inbox-row-message">{text_html}'
         f'<time class="inbox-time" datetime="{escape_html(iso_time)}" title="{escape_html(full_time)}">'
-        f'{escape_html(short_time)}</time></div>'
+        f'{escape_html(short_time)}</time>'
     )
 
 
