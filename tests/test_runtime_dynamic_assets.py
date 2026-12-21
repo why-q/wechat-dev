@@ -398,6 +398,31 @@ class DynamicFilterRulesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(res_before.filter_decision.category, "question")
 
+                # Triage the same uncommitted follow-up on both sides of the reload.
+                original = pipeline.ingest_sync(
+                    _make_payload(reader_id="r_follow", content="借的书丢了怎么赔", msg_id="m-follow-1")
+                )
+                assert original.batch is not None
+                store.commit_batch_generation(
+                    original.batch.batch_id, original.batch.generation, route_stage="ready_for_triage",
+                )
+                open_case = store.create_staff_case(
+                    account_id="gh_lib", reader_id="r_follow", summary="图书遗失赔偿",
+                    latest_message="借的书丢了怎么赔", source_batch_id=original.batch.batch_id,
+                    source_event_seq=original.seq,
+                )
+                store.mark_staff_case_replied(open_case.case_id, "请携带校园卡到总服务台办理")
+                marker = "接着上回说的"
+                followup = pipeline.ingest_sync(
+                    _make_payload(reader_id="r_follow", content=marker, msg_id="m-follow-2")
+                )
+                assert followup.batch is not None
+                outcome = store.prepare_immediate_generation(followup.batch.batch_id, followup.batch.generation)
+                assert outcome is not None
+                before = await responder.triage(outcome)
+                self.assertTrue(before.create_staff_todo)
+                self.assertFalse(before.append_to_staff_case)
+
                 # Add 5 custom filter rules on disk:
                 # 1) custom greeting word
                 ok, _, _ = save_filter_rule_markdown(
@@ -467,7 +492,7 @@ class DynamicFilterRulesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                         category="same_case_fallback",
                         reason="custom_followup_marker",
                         priority=95,
-                        strong_markers=("继续追问刚才那个",),
+                        strong_markers=(marker,),
                     ),
                 )
                 self.assertTrue(ok)
@@ -517,34 +542,6 @@ class DynamicFilterRulesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(updated_case["status"], "closed")
 
                 # Verify custom same_case_fallback marker in SupportResponder fallback path
-                open_case = store.create_staff_case(
-                    account_id="gh_lib",
-                    reader_id="r_follow",
-                    summary="图书遗失赔偿",
-                    latest_message="借的书丢了怎么赔",
-                )
-                store.mark_staff_case_replied(open_case.case_id, "请携带校园卡到总服务台办理")
-                now = store.now()
-                outcome = FlushOutcome(
-                    batch=BatchSnapshot(
-                        batch_id=99,
-                        account_id="gh_lib",
-                        reader_id="r_follow",
-                        status="flushed",
-                        first_received_at_epoch=now,
-                        last_received_at_epoch=now,
-                        quiet_deadline_epoch=now,
-                        max_deadline_epoch=now,
-                        flush_at_epoch=now,
-                        message_count=1,
-                        merged_text="继续追问刚才那个",
-                        flushed_at_epoch=now,
-                        route_stage="ready_for_triage",
-                        staff_case_id=None,
-                    ),
-                    event_seqs=(99,),
-                    route_stage="ready_for_triage",
-                )
                 plan = await responder.triage(outcome)
                 self.assertEqual(plan.stage_path, "fallback_case_followup")
                 self.assertEqual(plan.target_staff_case_id, open_case.case_id)
@@ -561,7 +558,7 @@ class DynamicFilterRulesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 matched_closed = store.find_recent_closed_matching_case(
                     account_id="gh_lib",
                     reader_id="r_closed_same",
-                    merged_text="继续追问刚才那个",
+                    merged_text=marker,
                 )
                 self.assertIsNotNone(matched_closed)
                 assert matched_closed is not None
