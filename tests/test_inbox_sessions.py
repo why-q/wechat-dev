@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 from support_backend import SupportStore, classify_message
+from support_backend.responder import TriagePlan
 
 
 class InboxSessionTests(unittest.TestCase):
@@ -25,6 +26,19 @@ class InboxSessionTests(unittest.TestCase):
             trigger_ref_id=event.seq, content='您好！', status=status,
             delivery_mode='shadow' if status == 'shadow' else 'direct_https',
         )
+
+    def commit_decision_greeting(self, event):
+        outcome = self.store.flush_batch(event.batch.batch_id)
+        plan = TriagePlan(
+            stage_path='decision_greeting', clarified_already=False,
+            combined_question=outcome.batch.merged_text, reply_text='模型问候',
+            trigger_kind='greeting', decision_route='greeting',
+        )
+        return self.store.commit_triage_plan(
+            outcome=outcome, plan=plan, expected_maintenance_epoch=event.maintenance_epoch,
+            stage_path=plan.stage_path, reply_preview=plan.reply_text, closed_reopen_window_seconds=0,
+            persist_outbound=True, shadow_reasons={},
+        )['run_id']
 
     def sessions(self, **kwargs):
         return self.store.list_librarian_inbox(group_sessions=True, **kwargs)
@@ -102,6 +116,99 @@ class InboxSessionTests(unittest.TestCase):
         self.assertEqual([r['content'] for r in session['auto_replies']], ['问候草稿'])
         self.assertIsNone(self.store.get_inbox_shadow_reply_target(hello.seq, draft))
         self.assertEqual(self.store.get_inbox_shadow_reply_target(question.seq, draft)['event_seq'], question.seq)
+
+        latest = self.receive('周六开馆吗？')
+        members = (question.seq, latest.seq)
+        self.assertIsNone(self.store.get_inbox_shadow_reply_target(latest.seq, draft))
+        self.assertEqual(self.store.claim_shadow_reply(
+            draft, expected_epoch=question.maintenance_epoch, event_seq=latest.seq, batch_seqs=members,
+        ), (True, 'sending', None))
+        self.assertTrue(self.store.mark_shadow_reply_sent(
+            draft, delivery_mode='direct_https', expected_epoch=question.maintenance_epoch, batch_seqs=members,
+        ))
+        [row] = self.sessions(inbox_filter='hide_replied')
+        self.assertEqual(row['seq'], latest.seq)
+        self.assertEqual([(item['seq'], item['auto_replied']) for item in row['messages']], [
+            (question.seq, True), (latest.seq, False),
+        ])
+
+    def test_decision_and_direct_greetings_only_mark_their_own_messages_on_id_collision(self):
+        direct = self.receive('你好')
+        model = self.receive('哈喽呀同学')
+        self.assertEqual(model.filter_decision.category, 'question')
+        self.assertEqual(model.batch.batch_id, direct.seq)
+
+        run_id = self.commit_decision_greeting(model)
+        reply_id = self.store.claim_triage_reply(run_id, model.maintenance_epoch, recovering=False, shadow=False)
+        self.assertTrue(self.store.finish_outbound_reply(reply_id, status='sent'))
+        [row] = self.sessions(inbox_filter='hide_replied')
+        self.assertTrue(row['auto_replied'])
+        self.assertFalse(row['session_handled'])
+        [previous] = row['previous_batches']
+        self.assertFalse(previous['auto_replied'])
+        self.assertEqual(previous['auto_replies'], [])
+
+        reply_id = self.store.record_outbound_reply(
+            account_id='library', reader_id='reader', trigger_kind='greeting', trigger_ref_id=direct.seq,
+            content='前置问候', status='sending', delivery_mode='direct_https', consume_inbound_event_seq=direct.seq,
+        )
+        self.assertTrue(self.store.finish_outbound_reply(reply_id, status='sent'))
+        [row] = self.sessions()
+        self.assertTrue(row['session_auto_handled'])
+        self.assertTrue(row['session_handled'])
+        self.assertEqual([r['content'] for r in row['auto_replies']], ['模型问候'])
+        self.assertEqual([r['content'] for r in row['previous_batches'][0]['auto_replies']], ['前置问候'])
+        for mode in ('unreplied', 'hide_replied'):
+            self.assertEqual(self.sessions(inbox_filter=mode), [])
+            self.assertEqual(self.store.count_librarian_inbox(group_sessions=True, inbox_filter=mode), 0)
+
+    def test_decision_greeting_does_not_answer_earlier_or_inflight_questions(self):
+        older = self.receive('借书卡异常怎么办？')
+        self.store.flush_batch(older.batch.batch_id)
+        self.now += 60
+        earlier = self.receive('知网校外无法登录怎么办？')
+        model = self.receive('哈喽呀同学')
+        self.assertEqual(earlier.batch.batch_id, model.batch.batch_id)
+        run_id = self.commit_decision_greeting(model)
+        reply_id = self.store.claim_triage_reply(run_id, model.maintenance_epoch, recovering=False, shadow=False)
+        latest = self.receive('周六开馆吗？')
+        self.assertTrue(self.store.finish_outbound_reply(reply_id, status='sent'))
+
+        for mode in ('unreplied', 'hide_replied'):
+            [row] = self.sessions(inbox_filter=mode)
+            self.assertEqual(row['seq'], latest.seq)
+            self.assertFalse(row['auto_replied'])
+            self.assertFalse(row['session_handled'])
+            first, mixed = row['previous_batches']
+            self.assertEqual((first['seq'], first['auto_replied']), (older.seq, False))
+            self.assertEqual([(item['seq'], item['auto_replied']) for item in mixed['messages']], [
+                (earlier.seq, False), (model.seq, True),
+            ])
+            self.assertEqual([r['seq'] for r in self.store.list_librarian_inbox(inbox_filter=mode)], [
+                latest.seq, earlier.seq, older.seq,
+            ])
+            self.assertEqual([r['seq'] for r in self.store.list_librarian_inbox(group_batches=True, inbox_filter=mode)], [
+                latest.seq, model.seq, older.seq,
+            ])
+
+    def test_non_sent_decision_greetings_stay_unreplied(self):
+        expected = []
+        for status in ('pending', 'shadow', 'sending', 'failed', 'unknown'):
+            event = self.receive('哈喽呀同学', reader=status)
+            run_id = self.commit_decision_greeting(event)
+            if status != 'pending':
+                reply_id = self.store.claim_triage_reply(
+                    run_id, event.maintenance_epoch, recovering=False, shadow=status == 'shadow',
+                )
+                self.assertGreater(reply_id, 0)
+                if status in ('failed', 'unknown'):
+                    self.assertTrue(self.store.finish_outbound_reply(reply_id, status=status))
+            expected.append((event.seq, status))
+
+        for mode in ('unreplied', 'hide_replied'):
+            self.assertCountEqual([
+                (row['seq'], row['auto_replies'][0]['status']) for row in self.sessions(inbox_filter=mode)
+            ], expected)
 
     def test_window_slides_at_exact_boundary_across_days_but_non_sent_replies_do_not_extend_it(self):
         first = self.receive('借书卡异常')

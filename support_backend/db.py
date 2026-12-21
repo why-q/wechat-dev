@@ -343,30 +343,40 @@ _STAFF_REPLY_VISIBLE_SQL = f"""(
 )"""
 
 
-# Legacy greetings lack a run ID. As in the flow view, the first matching reply
-# belongs to the direct greeting, not to a later batch with the same numeric ID.
-_INBOX_DIRECT_GREETING_SQL = """(o.outbox_run_id IS NULL AND NOT EXISTS (
+# For colliding legacy references, the first matching reply belongs to the direct greeting.
+_INBOX_DIRECT_GREETING_SQL = """(o.outbox_run_id IS NULL AND EXISTS (
+    SELECT 1 FROM inbound_events g WHERE g.seq = o.trigger_ref_id AND g.account_id = o.account_id
+      AND g.reader_id = o.reader_id AND g.batch_id IS NULL AND g.filter_category = 'greeting'
+) AND NOT EXISTS (
     SELECT 1 FROM outbound_replies prior
     WHERE prior.trigger_kind = 'greeting' AND prior.trigger_ref_id = o.trigger_ref_id
       AND prior.account_id = o.account_id AND prior.reader_id = o.reader_id
       AND prior.outbox_run_id IS NULL AND prior.reply_id < o.reply_id
+      AND (prior.outbox_event_seq IS NULL OR prior.outbox_event_seq = o.trigger_ref_id)
 ))"""
 _INBOX_REPLY_SNAPSHOT_SQL = """o.created_at_epoch >= ie.received_at_epoch
     AND (o.outbox_reader_event_seq IS NULL OR ie.seq <= o.outbox_reader_event_seq)"""
+_INBOX_GREETING_REPLY_MATCH_SQL = f"""{_INBOX_REPLY_SNAPSHOT_SQL}
+    AND ie.seq = COALESCE(o.outbox_event_seq, CASE
+        WHEN {_INBOX_DIRECT_GREETING_SQL} THEN o.trigger_ref_id
+        WHEN ie.batch_id = o.trigger_ref_id THEN (
+            SELECT MAX(ie.seq) FROM inbound_events AS ie
+            WHERE ie.batch_id = o.trigger_ref_id AND ie.account_id = o.account_id
+              AND ie.reader_id = o.reader_id AND {_INBOX_REPLY_SNAPSHOT_SQL}
+        )
+    END)"""
 _INBOX_AUTO_REPLY_MATCH_SQL = (
     "o.account_id = ie.account_id "
     "AND o.reader_id = ie.reader_id "
     "AND o.trigger_kind NOT IN ('staff_dashboard_reply', 'staff_case_reply', 'staff_feedback_receipt') "
     "AND ("
-    f"(ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id "
-    f"AND (o.trigger_kind <> 'greeting' OR NOT {_INBOX_DIRECT_GREETING_SQL} OR NOT EXISTS ("
-    "SELECT 1 FROM inbound_events g WHERE g.seq = o.trigger_ref_id AND g.account_id = o.account_id "
-    "AND g.reader_id = o.reader_id AND g.batch_id IS NULL AND g.filter_category = 'greeting'))) "
+    f"(ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_BATCH_TRIGGER_KINDS_SQL}) "
+    "AND o.trigger_kind <> 'greeting' AND o.trigger_ref_id = ie.batch_id) "
     f"OR (ie.staff_case_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.staff_case_id AND o.created_at_epoch >= ie.received_at_epoch) "
     f"OR (ie.staff_case_id IS NULL AND ie.batch_id IS NOT NULL AND o.trigger_kind IN ({_AUTO_REPLY_FALLBACK_BATCH_TRIGGER_KINDS_SQL}) AND o.trigger_ref_id = ie.batch_id AND o.created_at_epoch >= ie.received_at_epoch AND NOT EXISTS (SELECT 1 FROM staff_cases sc WHERE sc.case_id = o.trigger_ref_id AND sc.account_id = o.account_id AND sc.reader_id = o.reader_id AND sc.created_at_epoch <= o.created_at_epoch AND sc.updated_at_epoch >= ie.received_at_epoch)) "
     "OR (ie.feedback_id IS NOT NULL AND o.trigger_kind = 'feedback' AND o.trigger_ref_id = ie.feedback_id) "
     "OR (o.trigger_kind = 'gray_enroll' AND o.trigger_ref_id = ie.seq)"
-    f"OR (o.trigger_kind = 'greeting' AND ie.batch_id IS NULL AND o.trigger_ref_id = ie.seq AND {_INBOX_DIRECT_GREETING_SQL})"
+    f"OR (o.trigger_kind = 'greeting' AND {_INBOX_GREETING_REPLY_MATCH_SQL})"
     ")"
 )
 _EFFECTIVE_HISTORY_SCOPE_SQL = """
@@ -573,10 +583,9 @@ def _inbox_session_ctes(clauses: list[str], inbox_filter: str) -> str:
                (sm.seq <= COALESCE(answer.auto_through, 0) OR EXISTS (
                    SELECT 1 FROM sent s WHERE s.account_id = ie.account_id AND s.reader_id = ie.reader_id AND (
                        (s.seq = sm.seq AND (
-                           (s.trigger_kind = 'greeting' AND ie.filter_category = 'greeting')
+                           s.trigger_kind IN ('greeting', 'case_ack_close')
                            OR (s.trigger_kind = 'feedback' AND ie.filter_category = 'feedback')
                            OR (s.trigger_kind = 'gray_enroll' AND ie.filter_category = 'gray_enroll')
-                           OR s.trigger_kind = 'case_ack_close'
                        )) OR (s.trigger_kind = 'feedback' AND s.trigger_ref_id = ie.feedback_id
                               AND sm.seq <= s.reader_event_snapshot)
                    )
