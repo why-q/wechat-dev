@@ -7,11 +7,12 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo
 
 from fastapi import FastAPI
 
@@ -150,6 +151,17 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 303, response.text)
         return {key: values[0] for key, values in parse_qs(urlsplit(response.headers["location"]).query).items()}
 
+    def _export_archived_history(self, msg_id: str) -> Path:
+        db = self.root / msg_id / "support.sqlite"
+        with SupportStore(db) as source:
+            source.ingest_event(
+                {"to_user": "library", "from_user": "reader", "msg_id": msg_id,
+                 "msg_type": "text", "content": "Archived consultation"},
+                FilterDecision(category="question", reason="test", normalized_text="Archived consultation"),
+            )
+            source.export_sqlite_backup(db)
+        return db
+
     def _assert_live_work(self, epoch: int) -> None:
         actual_epoch, pending = self.store.pending_inbound_replies()
         self.assertEqual(actual_epoch, epoch)
@@ -214,6 +226,74 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
         self._assert_live_work(self.epoch)
         self.relay.recover_pending(pipeline)
         self.assertIn("pending-relay", [event["msg_id"] for event in self.store.list_events()])
+
+    def test_legacy_asset_errors_only_block_restore_when_assets_selected(self) -> None:
+        runtime = self.store.db_path.parent
+        corpus = runtime / "corpus"
+        corpus.mkdir()
+        seed_state = runtime / ".seed-state.json"
+        live_assets = {corpus / _CORPUS_FILE: b"# Live\n", seed_state: b"{}\n"}
+        for path, content in live_assets.items():
+            path.write_bytes(content)
+
+        def read_assets() -> dict[Path, bytes]:
+            return {path: path.read_bytes() for path in (*corpus.iterdir(), seed_state)}
+
+        corpus_entry = f"assets/corpus/{_CORPUS_FILE}"
+        with patch.object(dashboard_module.dashboard_backup, "MAX_UPLOAD_FILE_BYTES", len(_ARCHIVE_CORPUS)):
+            for case, member, content in (
+                ("bad-utf8", corpus_entry, b"\xff"),
+                ("bad-seed-state", "assets/.seed-state.json", b"{"),
+                ("oversized-asset", corpus_entry, _ARCHIVE_CORPUS + b"\n"),
+                ("unknown-layout", "assets/legacy/guide.md", _ARCHIVE_CORPUS),
+            ):
+                with self.subTest(case=case):
+                    archived_id = f"archived-{case}"
+                    db = self._export_archived_history(archived_id)
+                    stream = io.BytesIO()
+                    with ZipFile(stream, "w") as archive:
+                        archive.write(db, "support.sqlite")
+                        for name, raw in {corpus_entry: _ARCHIVE_CORPUS, member: content}.items():
+                            archive.writestr(name, raw)
+                    payload = stream.getvalue()
+                    self._ingest(f"live-{case}", "greeting")
+                    live_events = self.store.list_events()
+
+                    result = self._restore("legacy.zip", payload, restore_assets=True)
+                    self.assertEqual(result["result"], "history-restore-corrupt")
+                    self.assertEqual(self.store.list_events(), live_events)
+                    self.assertEqual(read_assets(), live_assets)
+
+                    result = self._restore("legacy.zip", payload)
+                    self.assertEqual(result["result"], "history-restored")
+                    self.assertEqual(
+                        [(event["msg_id"], event["content"]) for event in self.store.list_events()],
+                        [(archived_id, "Archived consultation")],
+                    )
+                    self.assertEqual(read_assets(), live_assets)
+
+    def test_legacy_unsafe_zip_entries_block_history_only_restore(self) -> None:
+        db = self._export_archived_history("archived-unsafe-zip")
+        corpus = self.store.db_path.parent / "corpus"
+        corpus.mkdir()
+        live_asset = corpus / _CORPUS_FILE
+        live_asset.write_bytes(b"# Live\n")
+        live_events = self.store.list_events()
+        link = ZipInfo(f"assets/corpus/{_CORPUS_FILE}")
+        link.create_system = 3
+        link.external_attr = stat.S_IFLNK << 16
+
+        for case, member in (("unsafe-path", "assets/corpus/../escape.md"), ("symlink", link)):
+            with self.subTest(case=case):
+                stream = io.BytesIO()
+                with ZipFile(stream, "w") as archive:
+                    archive.write(db, "support.sqlite")
+                    archive.writestr(member, b"another-guide.md")
+
+                result = self._restore("legacy.zip", stream.getvalue())
+                self.assertEqual(result["result"], "history-restore-corrupt")
+                self.assertEqual(self.store.list_events(), live_events)
+                self.assertEqual({path: path.read_bytes() for path in corpus.iterdir()}, {live_asset: b"# Live\n"})
 
     def test_restore_rejects_live_asset_bytes_and_count_over_rollback_budget(self) -> None:
         archive, _ = self._archive(with_log=True, with_assets=True)

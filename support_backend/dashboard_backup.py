@@ -405,7 +405,7 @@ def extract_backup_upload(
                     if parts[1] in media_infos:
                         raise ValueError("duplicate_media_zip_entry")
                     media_infos[parts[1]] = info
-                elif name.startswith("assets/"):
+                elif name.startswith("assets/") and extracted_assets is not None:
                     parts = PurePosixPath(name).parts
                     if len(parts) == 2 and parts[0] == "assets" and parts[1] == SEED_STATE_FILENAME:
                         rel_key = SEED_STATE_FILENAME
@@ -439,7 +439,7 @@ def extract_backup_upload(
                 empty = _validate_asset_manifest(raw_manifest, asset_infos)
                 if empty_categories is not None:
                     empty_categories.update(empty)
-            elif extracted_assets is not None and asset_infos:
+            elif asset_infos:
                 raise ValueError("incomplete_backup_assets")
             sqlite_bytes = _read_zip_member_bounded(zf, sqlite_info, max_bytes=MAX_BACKUP_SQLITE_BYTES)
             if not sqlite_bytes.startswith(_SQLITE_MAGIC):
