@@ -37,7 +37,7 @@ from support_backend.db import (
     SupportStore,
 )
 from support_backend.filters import classify_message
-from support_backend.schema import SCHEMA_VERSION
+from support_backend.schema import SCHEMA_VERSION, StaffCaseSnapshot
 
 _UTC8 = timezone(timedelta(hours=8))
 
@@ -969,6 +969,22 @@ class Step5StoreTests(unittest.TestCase):
         finally:
             store.close()
 
+    def _send_staff_case_reply(
+        self, store: SupportStore, case: StaffCaseSnapshot, content: str, *, operator_username: str
+    ) -> None:
+        reply_id = store.record_outbound_reply(
+            account_id=case.account_id,
+            reader_id=case.reader_id,
+            trigger_kind="staff_case_reply",
+            trigger_ref_id=case.case_id,
+            content=content,
+            delivery_mode="direct_https",
+            status="sending",
+            operator_username=operator_username,
+            outbox_case_id=case.case_id,
+        )
+        self.assertTrue(store.finish_outbound_reply(reply_id, status="sent"))
+
     def test_reopen_recent_closed_staff_case_preserves_continuity_without_hijacking_new_topics(self):
         now = [1_800_000_000.0]
         store = SupportStore(self.db_path, clock=lambda: now[0])
@@ -979,10 +995,15 @@ class Step5StoreTests(unittest.TestCase):
                 summary="静音舱怎么预约",
                 latest_message="静音舱怎么预约？",
             )
-            store.append_staff_case_reply(
-                case.case_id,
+            assert case is not None
+            self._send_staff_case_reply(
+                store,
+                case,
                 "静音舱可以通过图书馆微信小程序提前一天预约，每次最多2小时。",
                 operator_username="test_lib",
+            )
+            self.assertTrue(
+                store.append_staff_case_reply(case.case_id, "银杏服务台", operator_username="test_lib")
             )
             store.close_staff_case(case.case_id, resolution_note="已在工作台回复", closed_by="test_lib")
             self.assertEqual(len(store.list_staff_cases(status="open")), 0)
@@ -996,6 +1017,15 @@ class Step5StoreTests(unittest.TestCase):
             )
             self.assertIsNone(unrelated)
             self.assertEqual(len(store.list_staff_cases(status="open")), 0)
+
+            # Enough topic overlap to reopen if the internal-only note were used for matching.
+            self.assertIsNone(
+                store.reopen_recent_closed_staff_case_if_matching(
+                    account_id="gh_lib",
+                    reader_id="o_reader_cont",
+                    merged_text="银杏服务台在哪里？",
+                )
+            )
 
             # Follow-up referencing term from the librarian's reply ("小程序") reopens the SAME case!
             reopened = store.reopen_recent_closed_staff_case_if_matching(
@@ -1068,19 +1098,19 @@ class Step5StoreTests(unittest.TestCase):
         now = [1_800_000_000.0]
         store = SupportStore(self.db_path, clock=lambda: now[0], merge_enabled=True)
         try:
-            # 1) Create case -> mark_staff_case_replied -> follow-up flips replied -> open
+            # 1) Create case -> send reply -> follow-up flips replied -> open
             case1 = store.create_staff_case(
                 account_id="gh_lib",
                 reader_id="o_reader_lifecycle_1",
                 summary="静音舱怎么预约",
                 latest_message="静音舱怎么预约？",
             )
-            self.assertTrue(
-                store.mark_staff_case_replied(
-                    case1.case_id,
-                    "静音舱可以通过图书馆微信小程序提前一天预约。",
-                    operator_username="lib_a",
-                )
+            assert case1 is not None
+            self._send_staff_case_reply(
+                store,
+                case1,
+                "静音舱可以通过图书馆微信小程序提前一天预约。",
+                operator_username="lib_a",
             )
             self.assertEqual(len(store.list_staff_cases(status="open")), 0)
             self.assertEqual(len(store.list_staff_cases(status="replied")), 1)
@@ -1110,8 +1140,9 @@ class Step5StoreTests(unittest.TestCase):
 
             # 2) Reply again -> reader says "好的谢谢老师" -> auto-closes without creating triage batch
             now[0] += 60.0
-            store.mark_staff_case_replied(
-                case1.case_id,
+            self._send_staff_case_reply(
+                store,
+                case1,
                 "微信搜索汕头大学图书馆微服务小程序即可预约。",
                 operator_username="lib_a",
             )
@@ -1143,8 +1174,10 @@ class Step5StoreTests(unittest.TestCase):
                 summary="研习室插座问题",
                 latest_message="三楼研习室插座没电了",
             )
-            store.mark_staff_case_replied(
-                case2.case_id,
+            assert case2 is not None
+            self._send_staff_case_reply(
+                store,
+                case2,
                 "已安排电工老师前往三楼研习室检查处理。",
                 operator_username="lib_b",
             )
