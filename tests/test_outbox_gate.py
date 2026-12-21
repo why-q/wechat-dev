@@ -368,15 +368,21 @@ class OutboxGateTests(unittest.IsolatedAsyncioTestCase):
             )
             if not static_member:
                 store.enroll_allowlist(account_id=ACCOUNT, reader_id=READER)
+            kwargs = {"account_id": ACCOUNT, "reader_id": READER, "trigger_kind": "preset_exact"}
+            baseline = pipeline.ingest_sync(message("baseline", "请问图书馆晚上几点闭馆？"))
+            store.flush_batch(baseline.batch.batch_id)
+            baseline_answer = "图书馆晚上十点闭馆。"
+            await pipeline.deliver_reply(
+                **kwargs, trigger_ref_id=baseline.batch.batch_id, seq=baseline.seq, content=baseline_answer,
+            )
+            send.assert_called_once_with(READER, baseline_answer)
+
             inbound = pipeline.ingest_sync(message("question"))
-            run_id = pending_answer(store, inbound) if use_outbox else None
-            kwargs = {
-                "account_id": ACCOUNT, "reader_id": READER, "trigger_kind": "preset_exact",
-                "trigger_ref_id": inbound.batch.batch_id, "seq": inbound.seq,
-            }
-            await pipeline.deliver_reply(**kwargs, content="名单正常时的自动回复。")
-            send.assert_called_once_with(READER, "名单正常时的自动回复。")
-            send.reset_mock()
+            self.assertNotEqual(inbound.batch.batch_id, baseline.batch.batch_id)
+            run_id = pending_id = None
+            if use_outbox:
+                run_id = pending_answer(store, inbound)
+                pending_id = next(row["reply_id"] for row in store.list_outbound_replies() if row["status"] == "pending")
 
             gate_passed = asyncio.Event()
             opt_out_done = Event()
@@ -385,6 +391,7 @@ class OutboxGateTests(unittest.IsolatedAsyncioTestCase):
 
             def pause_after_gate(*args, **options):
                 quota = get_quota(*args, **options)
+                self.assertTrue(quota["can_reply"])
                 loop.call_soon_threadsafe(gate_passed.set)
                 if not opt_out_done.wait(2):
                     raise TimeoutError("opt out did not commit before claim")
@@ -392,7 +399,10 @@ class OutboxGateTests(unittest.IsolatedAsyncioTestCase):
 
             leave = message("leave", GRAY_KEYWORD)
             with patch.object(store, "get_reader_reply_quota", side_effect=pause_after_gate):
-                task = asyncio.create_task(pipeline.deliver_reply(**kwargs, content=ANSWER, outbox_run_id=run_id))
+                task = asyncio.create_task(pipeline.deliver_reply(
+                    **kwargs, trigger_ref_id=inbound.batch.batch_id, seq=inbound.seq,
+                    content=ANSWER, outbox_run_id=run_id,
+                ))
                 try:
                     await asyncio.wait_for(gate_passed.wait(), 2)
                     result = pipeline.ingest_sync(leave)
@@ -403,7 +413,15 @@ class OutboxGateTests(unittest.IsolatedAsyncioTestCase):
 
             await pipeline.process_ingest_side_effects(result, leave)
             rows = store.list_outbound_replies()
-            draft = next(row for row in rows if row["content"] == ANSWER)
-            self.assertEqual((draft["reply_id"], draft["status"], draft["delivery_mode"]), (reply_id, "shadow", "shadow"))
-            self.assertEqual((rows[0]["trigger_kind"], rows[0]["status"]), ("gray_enroll", "sent"))
-            send.assert_called_once_with(READER, GRAY_ENROLL_REMOVED_REPLY)
+            self.assertCountEqual(
+                [(row["trigger_kind"], row["content"], row["status"]) for row in rows],
+                [("preset_exact", baseline_answer, "sent"), ("preset_exact", ANSWER, "shadow"),
+                 ("gray_enroll", GRAY_ENROLL_REMOVED_REPLY, "sent")],
+            )
+            draft = next(row for row in rows if row["reply_id"] == reply_id)
+            self.assertEqual((draft["trigger_ref_id"], draft["delivery_mode"]), (inbound.batch.batch_id, "shadow"))
+            if use_outbox:
+                self.assertEqual(reply_id, pending_id)
+            self.assertEqual([call.args for call in send.call_args_list], [
+                (READER, baseline_answer), (READER, GRAY_ENROLL_REMOVED_REPLY),
+            ])
