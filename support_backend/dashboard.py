@@ -1610,11 +1610,10 @@ _LIBRARIAN_TABS_SCRIPT = (
       const notice=mkEl('span','inbox-history-summary');
       notice.setAttribute('role','status');
       const jump=mkEl('button','button button--quiet button--xs','查看新消息');
-      const include=mkEl('button','button button--xs','纳入本次回复');
-      jump.type=include.type='button';
-      bar.appendChild(notice);bar.appendChild(jump);bar.appendChild(include);
+      jump.type='button';
+      bar.appendChild(notice);bar.appendChild(jump);
       bar.hidden=true;header.appendChild(bar);
-      let cursor=Number(snapshot.value), count=0, timer, stopped=false;
+      let count=0, timer, stopped=false;
       const pending=new Map();
       const controller=new AbortController();
       function stop(){
@@ -1630,18 +1629,14 @@ _LIBRARIAN_TABS_SCRIPT = (
         const label=count?'收到 '+count+' 条新消息':'';
         const text=[label,error].filter(Boolean).join('。');
         if(notice.textContent!==text)notice.textContent=text;
-        bar.hidden=!text;jump.hidden=include.hidden=!count;
+        bar.hidden=!text;jump.hidden=!count;
       }
       jump.addEventListener('click',()=>list.lastElementChild.scrollIntoView({block:'nearest'}));
-      include.addEventListener('click',()=>{
-        if(histReplying)return;
-        snapshot.value=String(cursor);count=0;status();
-        form.querySelector('textarea').focus();
-      });
       function append(update){
         anchor=update.anchor;
         const atEnd=body.scrollHeight-body.clientHeight-body.scrollTop<32;
-        const previous=cursor;
+        const previous=Number(snapshot.value);
+        let latest=previous;
         for(const item of update.items){
           const old=pending.get(item.seq);
           const loading=item.attachment&&item.attachment.fetch_status==='pending';
@@ -1654,21 +1649,23 @@ _LIBRARIAN_TABS_SCRIPT = (
             pending.delete(item.seq);
           }else{
             list.appendChild(row);count++;
-            cursor=Math.max(cursor,item.seq);
+            latest=Math.max(latest,item.seq);
             if(loading)pending.set(item.seq,row);
           }
         }
-        if(data&&count){
+        status();
+        if(latest===previous)return;
+        snapshot.value=String(latest);
+        if(data){
           const summary=histMeta.querySelector('.inbox-history-summary');
           if(summary)summary.textContent='共 '+list.querySelectorAll('.inbox-history-item--reader').length+' 条读者消息 · '+list.children.length+' 条记录';
         }
-        status();
         if(atEnd)body.scrollTop=body.scrollHeight;
       }
       async function poll(){
         if(stopped||!dlg.open||!form.isConnected){stop();return;}
         if(!document.hidden&&!histReplying){
-          let after=cursor;
+          let after=Number(snapshot.value);
           for(const seq of pending.keys())after=Math.min(after,seq-1);
           const url='/dashboard/librarian/reply-updates?event_seq='+anchor+'&after_seq='+after+(caseId?'&case_id='+caseId:'');
           try{

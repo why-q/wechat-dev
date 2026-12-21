@@ -261,12 +261,11 @@ function assertFeedbackActions(dlg, seqs) {
   assert.equal(document.activeElement, text);
   assert.equal(text.value, '输入中的回复');
   assert.deepEqual(dlg.querySelectorAll('.inbox-history-item-body').map(el => el.textContent).slice(3), ['手机呢？', '校外可以吗？']);
-  await submit(dlg);
-  assert.equal(posts[3].fields.reader_event_snapshot, String(latest));
-  dlg.querySelector('.reply-updates').querySelectorAll('button')[1].dispatch('click', {});
   updates.push({role: 'reader', seq: 32, content: '还有一个问题'});
+  await submit(dlg);
+  assert.equal(posts[3].fields.reader_event_snapshot, '31');
   await tick(); await submit(dlg);
-  assert.equal(posts[4].fields.reader_event_snapshot, '31');
+  assert.equal(posts[4].fields.reader_event_snapshot, '32');
   assert.equal(posts[4].fields.batch_seqs, batchSeqs);
 })().catch(err => {console.error(err); process.exitCode = 1;});
 """
