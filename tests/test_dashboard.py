@@ -1264,7 +1264,8 @@ class DashboardRouteTests(unittest.TestCase):
         with mock.patch.object(self.pipeline, "send_text_fn", return_value={"ok": True}) as send_text:
             case_reply = self.client.request(
                 "POST", f"/dashboard/librarian/cases/{case.case_id}/reply",
-                headers={**headers, "accept": "application/json"}, body=b"reply_text=case+followup",
+                headers={**headers, "accept": "application/json"},
+                body=urlencode({"reply_text": "case followup", "reader_event_snapshot": event["seq"]}).encode(),
             )
             closed_before_inbox_reply = self.store.get_staff_case_with_messages(case.case_id)
             inbox_reply = self.client.request(
@@ -1514,7 +1515,7 @@ class DashboardRouteTests(unittest.TestCase):
         reply_res = self.client.request(
             "POST",
             f"/dashboard/librarian/cases/{seeded_cases[1].case_id}/reply?inbox_filter=unreplied&cases_page=2&closed_page=2",
-            body=urlencode({"reply_text": "你好", "view": "all"}).encode(),
+            body=urlencode({"reply_text": "你好", "view": "all", "reader_event_snapshot": 0}).encode(),
             headers={**base_post, **lib_auth},
         )
         self.assertEqual(reply_res.status_code, 303)

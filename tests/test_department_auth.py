@@ -310,7 +310,8 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.pipeline, "send_text_fn", return_value={"ok": True, "errcode": 0}):
             reply = await self.request(
                 "circulation_user", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply",
-                data={"reply_text": "synthetic reply"}, headers={"accept": "application/json"},
+                data={"reply_text": "synthetic reply", "reader_event_snapshot": str(self.event.seq)},
+                headers={"accept": "application/json"},
             )
             self.assertEqual(reply.status_code, 200)
             self.assertTrue(reply.json()["ok"])
@@ -324,23 +325,27 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(inbox_reply.json()["result"], "replied")
             self.assertNotIn("仍待校区确认", inbox_reply.json()["message"])
             self.assertEqual(self.store.get_staff_case_with_messages(self.case.case_id), before)
-            self.store.ingest_event(
+            followup = self.store.ingest_event(
                 {"to_user": "library", "from_user": "reader-1", "msg_type": "text", "msg_id": "campus-answer", "content": "东海岸"},
                 FilterDecision(category="question", reason="test", normalized_text="东海岸"),
             )
             resolved = await self.request(
                 "circulation_user", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply",
-                data={"reply_text": "confirmed"}, headers={"accept": "application/json"},
+                data={"reply_text": "confirmed", "reader_event_snapshot": str(followup.seq)},
+                headers={"accept": "application/json"},
             )
             self.assertEqual(resolved.json()["result"], "replied")
             self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["status"], "replied")
 
     async def test_unconfirmed_reply_keeps_case_open_and_requests_manual_check(self):
-        for target in (f"cases/{self.case.case_id}", f"inbox/{self.event.seq}"):
+        for target, data in (
+            (f"cases/{self.case.case_id}", {"reply_text": "正在确认", "reader_event_snapshot": str(self.event.seq)}),
+            (f"inbox/{self.event.seq}", {"reply_text": "正在确认"}),
+        ):
             with self.subTest(target=target), patch.object(self.pipeline, "send_text_fn", side_effect=TimeoutError) as send:
                 response = await self.request(
                     "circulation_user", "POST", f"/dashboard/librarian/{target}/reply",
-                    data={"reply_text": "正在确认"}, headers={"accept": "application/json"},
+                    data=data, headers={"accept": "application/json"},
                 )
                 self.assertEqual(response.status_code, 502)
                 self.assertEqual(response.json()["result"], "send-unknown")
@@ -629,7 +634,7 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         with patch("support_backend.dashboard._auto_scan_preset_draft_sync", scan):
             reply = asyncio.create_task(self.request(
                 "admin", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply",
-                data={"reply_text": "synthetic staff reply"},
+                data={"reply_text": "synthetic staff reply", "reader_event_snapshot": str(self.event.seq)},
             ))
             try:
                 await asyncio.wait_for(started.wait(), 2)
@@ -751,7 +756,10 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             return {"ok": True}
 
         with patch.object(self.pipeline, "deliver_staff_reply", new=AsyncMock(side_effect=send)):
-            reply = asyncio.create_task(self.request("circulation_user", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply", data={"reply_text": "synthetic reply"}))
+            reply = asyncio.create_task(self.request(
+                "circulation_user", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply",
+                data={"reply_text": "synthetic reply", "reader_event_snapshot": str(self.event.seq)},
+            ))
             await asyncio.wait_for(started.wait(), 5)
             transfer = asyncio.create_task(self.transfer("circulation_user", self.department))
             await asyncio.sleep(0.1)

@@ -25,6 +25,7 @@ class StaffSendOrderTests(unittest.IsolatedAsyncioTestCase):
         self.store = self.enterContext(SupportStore(root / "support.sqlite", clock=lambda: 1_800_000_000.0))
         self.pipeline = SupportPipeline(self.store)
         initial = self.pipeline.ingest_sync(_text_payload("人工", msg_id="initial"))
+        self.initial_event_seq = initial.seq
         self.case_id = initial.staff_case_id
         self.assertIsNotNone(self.case_id)
         self.target = {
@@ -74,7 +75,8 @@ class StaffSendOrderTests(unittest.IsolatedAsyncioTestCase):
             auth=("admin", "test-admin-password"), headers={"origin": "https://example.test"},
         ) as client:
             reply = asyncio.create_task(client.post(
-                f"/dashboard/librarian/cases/{self.case_id}/reply", data={"reply_text": "旧回复"},
+                f"/dashboard/librarian/cases/{self.case_id}/reply",
+                data={"reply_text": "旧回复", "reader_event_snapshot": str(self.initial_event_seq)},
             ))
             transfer = None
             try:
@@ -172,7 +174,8 @@ class StaffSendOrderTests(unittest.IsolatedAsyncioTestCase):
         ) as client:
             campus = await client.post(
                 f"/dashboard/librarian/cases/{campus_case.case_id}/reply",
-                data={"reply_text": "请问具体校区"}, headers={"accept": "application/json"},
+                data={"reply_text": "请问具体校区", "reader_event_snapshot": str(inbound.seq)},
+                headers={"accept": "application/json"},
             )
             self.assertEqual(campus.json()["result"], "replied-campus-pending")
             self.assertEqual(campus.json()["message"], "微信回复已发送，工单仍待校区确认。")
@@ -180,7 +183,8 @@ class StaffSendOrderTests(unittest.IsolatedAsyncioTestCase):
             started, release, self.pipeline.send_text_fn = self._blocked_sender()
             reply = asyncio.create_task(client.post(
                 f"/dashboard/librarian/cases/{self.case_id}/reply",
-                data={"reply_text": "旧回复"}, headers={"accept": "application/json"},
+                data={"reply_text": "旧回复", "reader_event_snapshot": str(self.initial_event_seq)},
+                headers={"accept": "application/json"},
             ))
             try:
                 await asyncio.wait_for(started.wait(), 2)

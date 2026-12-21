@@ -327,13 +327,13 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
                 self.assertNotIn(token, msg, f"jargon {token!r} found in notice {key!r}: {msg!r}")
 
     def test_case_reply_pure_text_urlencoded_and_multipart(self) -> None:
-        case_id, _seq = self._seed_reader_case_and_event("o_case_text")
+        case_id, seq = self._seed_reader_case_and_event("o_case_text")
         with mock.patch.object(dashboard_module, "_auto_scan_preset_draft_sync") as scan_mock:
             # 1) Traditional urlencoded text reply -> 1 quota consumed
             r1 = self.client.request(
                 "POST",
                 f"/dashboard/librarian/cases/{case_id}/reply",
-                body=urlencode({"reply_text": "请前往一楼总服务台办理补卡。"}).encode("utf-8"),
+                body=urlencode({"reply_text": "请前往一楼总服务台办理补卡。", "reader_event_snapshot": str(seq)}).encode("utf-8"),
                 headers=self._headers(
                     same_origin=True,
                     content_type="application/x-www-form-urlencoded",
@@ -351,7 +351,7 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
 
             # 2) Multipart text reply with empty reply_image file input -> treated as pure text
             mp_body, mp_ctype = _multipart_body(
-                {"reply_text": "请携带校园卡或身份证。"},
+                {"reply_text": "请携带校园卡或身份证。", "reader_event_snapshot": str(seq)},
                 files=[("reply_image", "", b"", "application/octet-stream")],
             )
             r2 = self.client.request(
@@ -368,7 +368,7 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
             self.assertEqual(scan_mock.call_count, 2)
 
     def test_case_reply_pure_image_consumes_one_quota_and_skips_preset_scan(self) -> None:
-        case_id, _seq = self._seed_reader_case_and_event("o_case_img_only")
+        case_id, seq = self._seed_reader_case_and_event("o_case_img_only")
         with mock.patch.object(dashboard_module, "_auto_scan_preset_draft_sync") as scan_mock:
             for idx, (fname, payload, mime) in enumerate(
                 [
@@ -379,7 +379,7 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
                 start=1,
             ):
                 mp_body, mp_ctype = _multipart_body(
-                    {"reply_text": ""},
+                    {"reply_text": "", "reader_event_snapshot": str(seq)},
                     files=[("reply_image", fname, payload, mime)],
                 )
                 resp = self.client.request(
@@ -413,6 +413,23 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
             # Stored attachment is immediately servable via GET /dashboard/media/{id}
             m_resp = self.client.request("GET", msg["attachment"]["url"], headers=self._headers())
             self.assertEqual(m_resp.status_code, 200)
+
+    def test_case_reply_pure_image_without_snapshot_is_stale(self) -> None:
+        case_id, _seq = self._seed_reader_case_and_event("o_case_legacy_img")
+        case_before = self.store.get_staff_case_with_messages(case_id)
+        self.assertIsNotNone(case_before)
+        body, content_type = _multipart_body({}, files=[("reply_image", "guide.png", _PNG_BYTES, "image/png")])
+        resp = self.client.request(
+            "POST",
+            f"/dashboard/librarian/cases/{case_id}/reply",
+            body=body,
+            headers=self._headers(same_origin=True, accept="application/json", content_type=content_type),
+        )
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(json.loads(resp.text)["result"], "reply-stale")
+        self.assertEqual(self.sent_texts, [])
+        self.assertEqual(self.sent_images, [])
+        self.assertEqual(self.store.get_staff_case_with_messages(case_id), case_before)
 
     def test_case_and_inbox_multi_image_reply_quota_validation_and_partial_sent(self) -> None:
         case_id, seq = self._seed_reader_case_and_event("o_multi_img_reader")
@@ -452,12 +469,13 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         self.assertEqual(len(self.sent_images), 0)
 
         # 3) Send 1 text + 2 images in one submission -> consumes 3 quota (remaining = 2)
+        multi3_fields = {"reply_text": "请依次参考这两张步骤图"}
+        multi3_files = [
+            ("reply_image", "step1.png", _PNG_BYTES, "image/png"),
+            ("reply_image", "step2.jpg", _JPG_BYTES, "image/jpeg"),
+        ]
         multi3_body, multi3_ctype = _multipart_body(
-            {"reply_text": "请依次参考这两张步骤图"},
-            files=[
-                ("reply_image", "step1.png", _PNG_BYTES, "image/png"),
-                ("reply_image", "step2.jpg", _JPG_BYTES, "image/jpeg"),
-            ],
+            {**multi3_fields, "reader_event_snapshot": str(seq)}, files=multi3_files,
         )
         r_ok3 = self.client.request(
             "POST",
@@ -482,11 +500,12 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         self.assertIsNotNone(staff_msgs[2]["attachment"])
 
         # 4) Remaining quota is 2; attempting 1 text + 2 images (=3) via inbox -> 409 quota-insufficient
+        inbox_body, inbox_ctype = _multipart_body(multi3_fields, files=multi3_files)
         r_insuff = self.client.request(
             "POST",
             f"/dashboard/librarian/inbox/{seq}/reply",
-            body=multi3_body,
-            headers=self._headers(same_origin=True, accept="application/json", content_type=multi3_ctype),
+            body=inbox_body,
+            headers=self._headers(same_origin=True, accept="application/json", content_type=inbox_ctype),
         )
         self.assertEqual(r_insuff.status_code, 409)
         insuff_data = json.loads(r_insuff.text)
@@ -596,11 +615,12 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
             self.assertEqual(json.loads(r_huge.text)["result"], "image-too-large")
 
         # 4) Dual reply (text + image) succeeds when remaining_quota == 5 -> consumes 2 quota
+        dual_fields = {"reply_text": "请按附图路线前往服务台。"}
+        dual_files = [("reply_image", "route.png", _PNG_BYTES, "image/png")]
+        mp_dual, mp_dual_ctype = _multipart_body(
+            {**dual_fields, "reader_event_snapshot": str(seq)}, files=dual_files,
+        )
         with mock.patch.object(dashboard_module, "_auto_scan_preset_draft_sync") as scan_mock:
-            mp_dual, mp_dual_ctype = _multipart_body(
-                {"reply_text": "请按附图路线前往服务台。"},
-                files=[("reply_image", "route.png", _PNG_BYTES, "image/png")],
-            )
             r_dual = self.client.request(
                 "POST",
                 f"/dashboard/librarian/cases/{case_id}/reply",
@@ -662,15 +682,16 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         # 7) With only 1 quota left, dual text+image is rejected with 409 quota-insufficient on BOTH endpoints!
         before_text_cnt = len(self.sent_texts)
         before_img_cnt = len(self.sent_images)
-        for url in (
-            f"/dashboard/librarian/cases/{case_id}/reply",
-            f"/dashboard/librarian/inbox/{seq}/reply",
+        inbox_dual, inbox_dual_ctype = _multipart_body(dual_fields, files=dual_files)
+        for url, body, content_type in (
+            (f"/dashboard/librarian/cases/{case_id}/reply", mp_dual, mp_dual_ctype),
+            (f"/dashboard/librarian/inbox/{seq}/reply", inbox_dual, inbox_dual_ctype),
         ):
             r_insuff = self.client.request(
                 "POST",
                 url,
-                body=mp_dual,
-                headers=self._headers(same_origin=True, accept="application/json", content_type=mp_dual_ctype),
+                body=body,
+                headers=self._headers(same_origin=True, accept="application/json", content_type=content_type),
             )
             self.assertEqual(r_insuff.status_code, 409)
             insuff_data = json.loads(r_insuff.text)
@@ -704,7 +725,7 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         )
         jpg_with_nul_crlf = _JPG_BYTES[:-2] + b"\x00\r\n\xfe\x00\r\n" + _JPG_BYTES[-2:]
         rfc2231_jpg_name = quote("图书馆入口.jpg", safe="")
-        raw_body = (
+        truncated_body = (
             b"preamble ignored\r\n"
             + f"--{boundary}  \t\r\n".encode("ascii")
             + b'Content-Disposition: form-data; name="reply_text"\r\n\r\n'
@@ -725,6 +746,11 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
             + b"Content-Type: image/jpeg\r\n\r\n"
             + jpg_with_nul_crlf
             + b"\r\n"
+        )
+        raw_body = (
+            truncated_body
+            + f"--{boundary}\r\n".encode("ascii")
+            + f'Content-Disposition: form-data; name="reader_event_snapshot"\r\n\r\n{seq}\r\n'.encode("ascii")
             + f"--{boundary}--  \r\n".encode("ascii")
             + b"epilogue ignored"
         )
@@ -745,7 +771,6 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         self.assertEqual(self.sent_images[1][2], "图书馆入口.jpg")
 
         # Truncated multipart (missing closing --boundary--) must be rejected cleanly with 400
-        truncated_body = raw_body.rsplit(f"\r\n--{boundary}--".encode("ascii"), 1)[0] + b"\r\n"
         bad_resp = self.client.request(
             "POST",
             f"/dashboard/librarian/inbox/{seq}/reply",

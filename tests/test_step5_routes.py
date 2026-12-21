@@ -499,7 +499,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         fail_resp = self.client.request(
             "POST",
             f"/dashboard/librarian/cases/{case.case_id}/reply",
-            body=urlencode({"reply_text": "先回复试试"}).encode(),
+            body=urlencode({"reply_text": "先回复试试", "reader_event_snapshot": ev.seq}).encode(),
             headers={**self.same_origin, "cookie": bob_cookie},
         )
         self.assertEqual(fail_resp.status_code, 303)
@@ -514,6 +514,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
             body=urlencode(
                 {
                     "reply_text": "同学您好，静音舱可以通过预约系统提前一天预约，每次两小时。",
+                    "reader_event_snapshot": ev.seq,
                 }
             ).encode(),
             headers={**self.same_origin, "cookie": bob_cookie},
@@ -539,7 +540,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         followup = self.client.request(
             "POST",
             f"/dashboard/librarian/cases/{case.case_id}/reply",
-            body=urlencode({"reply_text": "补充说明：请提前10分钟签到。", "show": "all"}).encode(),
+            body=urlencode({"reply_text": "补充说明：请提前10分钟签到。", "show": "all", "reader_event_snapshot": ev.seq}).encode(),
             headers={**self.same_origin, "cookie": bob_cookie},
         )
         self.assertEqual(followup.status_code, 303)
@@ -644,7 +645,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         expired = self.client.request(
             "POST",
             f"/dashboard/librarian/cases/{case.case_id}/reply",
-            body=urlencode({"reply_text": "超时回复"}).encode(),
+            body=urlencode({"reply_text": "超时回复", "reader_event_snapshot": ev.seq}).encode(),
             headers={**self.same_origin, "cookie": bob_cookie},
         )
         self.assertEqual(expired.status_code, 303)
@@ -943,7 +944,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         case_reply = client2.request(
             "POST",
             f"/dashboard/librarian/cases/{case.case_id}/reply",
-            body=urlencode({"reply_text": "通宵自习室从一楼东侧刷校园卡进入。"}).encode(),
+            body=urlencode({"reply_text": "通宵自习室从一楼东侧刷校园卡进入。", "reader_event_snapshot": ev.seq}).encode(),
             headers={**self.same_origin, "cookie": cookie2},
         )
         self.assertEqual(case_reply.status_code, 303)
@@ -1983,7 +1984,7 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         r_case = self.client.request(
             "POST",
             f"/dashboard/librarian/cases/{case.case_id}/reply",
-            body=urlencode({"reply_text": "自习室可通过公众号预约系统提前预约。"}).encode(),
+            body=urlencode({"reply_text": "自习室可通过公众号预约系统提前预约。", "reader_event_snapshot": ev.seq}).encode(),
             headers={**self.same_origin, "cookie": staff_cookie},
         )
         self.assertEqual(r_case.status_code, 303)
@@ -2644,8 +2645,8 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         )
         admin_cookie = _extract_cookie(login_resp.set_cookies, "library_dashboard_session")
 
-        async def _post_async(path: str, reply_text: str) -> tuple[int, dict[str, str]]:
-            body = urlencode({"reply_text": reply_text}).encode()
+        async def _post_async(path: str, reply_text: str, seq: int) -> tuple[int, dict[str, str]]:
+            body = urlencode({"reply_text": reply_text, "reader_event_snapshot": seq}).encode()
             raw_headers = [
                 (b"host", b"dashboard.example"),
                 *[
@@ -2692,23 +2693,24 @@ class Step5EndToEndRouteTests(unittest.TestCase):
         async def _scenario():
             # Launch first reply to reader A (case route) and wait until it enters send_text_fn
             t_a1 = asyncio.create_task(
-                _post_async(f"/dashboard/librarian/cases/{case_a.case_id}/reply", "回复A-1")
+                _post_async(f"/dashboard/librarian/cases/{case_a.case_id}/reply", "回复A-1", ev_a.seq)
             )
             entered = await asyncio.to_thread(reader_a_entered.wait, 3.0)
             self.assertTrue(entered)
 
             # Concurrently launch inbox reply + second case reply for the SAME reader A
             t_a2 = asyncio.create_task(
-                _post_async(f"/dashboard/librarian/inbox/{ev_a.seq}/reply", "回复A-2")
+                _post_async(f"/dashboard/librarian/inbox/{ev_a.seq}/reply", "回复A-2", ev_a.seq)
             )
             t_a3 = asyncio.create_task(
-                _post_async(f"/dashboard/librarian/cases/{case_a.case_id}/reply", "回复A-3")
+                _post_async(f"/dashboard/librarian/cases/{case_a.case_id}/reply", "回复A-3", ev_a.seq)
             )
 
             # Reply to reader B MUST complete immediately even while reader A's lock is held
             status_b, hdrs_b = await _post_async(
                 f"/dashboard/librarian/cases/{case_b.case_id}/reply",
                 "回复B-1",
+                ev_b.seq,
             )
             self.assertEqual(status_b, 303)
             self.assertIn("result=replied", hdrs_b.get("location", ""))

@@ -1360,7 +1360,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                         app,
                         "POST",
                         f"/dashboard/librarian/cases/{case_a.case_id}/reply",
-                        body=urlencode({"reply_text": "回复A的工单内容"}).encode("utf-8"),
+                        body=urlencode({"reply_text": "回复A的工单内容", "reader_event_snapshot": ev_a.seq}).encode("utf-8"),
                         headers=post_headers,
                         scheme="https",
                     )

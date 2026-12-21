@@ -1755,7 +1755,9 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
                 try:
                     await asyncio.wait_for(restored.wait(), 2)
                     request = asyncio.create_task(asyncio.to_thread(
-                        self.client.request, "POST", path, body=b"reply_text=stale", headers=headers,
+                        self.client.request, "POST", path,
+                        body=urlencode({"reply_text": "stale", "reader_event_snapshot": event.seq}).encode(),
+                        headers=headers,
                     ))
                     await asyncio.wait_for(parsed.wait(), 2)
                     finish_restore.set()
@@ -1769,7 +1771,9 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
                 self.assertEqual(sends, [])
 
             fresh = await asyncio.to_thread(
-                self.client.request, "POST", path, body=b"reply_text=fresh", headers=headers,
+                self.client.request, "POST", path,
+                body=urlencode({"reply_text": "fresh", "reader_event_snapshot": event.seq}).encode(),
+                headers=headers,
             )
             self.assertEqual(fresh.status_code, 200, fresh.text)
             self.assertEqual(sends, ["fresh"])
@@ -1800,7 +1804,11 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
 
         self.pipeline.send_text_fn = send_text
         routes = (
-            (f"cases/{case.case_id}/reply", {"reply_text": "case reply"}, "_parse_librarian_reply_submission"),
+            (
+                f"cases/{case.case_id}/reply",
+                {"reply_text": "case reply", "reader_event_snapshot": event.seq},
+                "_parse_librarian_reply_submission",
+            ),
             (f"inbox/{event.seq}/reply", {"reply_text": "inbox reply"}, "_parse_librarian_reply_submission"),
             (f"inbox/{event.seq}/shadow/{reply_id}/send", {"confirm": "yes"}, "_read_form"),
             (f"inbox/{event.seq}/to-feedback", {"send_receipt": "yes"}, "_read_form"),
@@ -1844,7 +1852,8 @@ class HistoryMaintenanceRouteTests(unittest.TestCase):
 
             fresh = await asyncio.to_thread(
                 self.client.request, "POST", f"/dashboard/librarian/cases/{case.case_id}/reply",
-                body=b"reply_text=fresh+reply", headers=headers,
+                body=urlencode({"reply_text": "fresh reply", "reader_event_snapshot": event.seq}).encode(),
+                headers=headers,
             )
             self.assertEqual(fresh.status_code, 200, fresh.text)
             self.assertEqual(sends, [("reader", "fresh reply")])

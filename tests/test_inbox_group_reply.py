@@ -277,6 +277,47 @@ class InboxGroupReplyTests(unittest.IsolatedAsyncioTestCase):
             (first.seq, True), (visible.seq, True),
         ])
 
+    async def test_legacy_case_form_must_refresh_before_replying_to_a_new_followup(self):
+        first = self.ingest("校园卡无法进馆")
+        case = self.store.create_staff_case(
+            account_id="library", reader_id="reader", summary="进馆问题", source_event_seq=first.seq,
+        )
+        latest = self.ingest("现在还在门口")
+        self.store.append_followup_to_staff_case(case.case_id, merged_text="现在还在门口", source_event_seq=latest.seq)
+        url = f"/dashboard/librarian/cases/{case.case_id}/reply"
+        data = {"reply_text": "请到服务台。"}
+        before = self.store.get_staff_case_with_messages(case.case_id)
+        response = await self.client.post(url, data=data, headers={"accept": "application/json"})
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("刷新页面", response.json()["message"])
+        redirect = await self.client.post(url, data=data)
+        self.assertEqual(redirect.status_code, 303)
+        self.assertIn("result=reply-stale", redirect.headers["location"])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.store.get_staff_case_with_messages(case.case_id), before)
+        self.assertEqual(self.store.get_reader_reply_quota("library", "reader")["sent_in_window"], 0)
+        [row] = self.store.list_librarian_inbox(group_sessions=True, inbox_filter="hide_replied")
+        self.assertEqual(row["seq"], latest.seq)
+
+        data["reader_event_snapshot"] = await self.compose_snapshot(first)
+        sent = await self.client.post(url, data=data, headers={"accept": "application/json"})
+        self.assertEqual(sent.json()["result"], "replied")
+        self.assertEqual(self.sent, [("reader", "请到服务台。")])
+        self.assertEqual(self.store.list_librarian_inbox(group_sessions=True, inbox_filter="hide_replied"), [])
+
+    async def test_case_only_snapshot_zero_does_not_cover_first_unseen_message(self):
+        case = self.store.create_staff_case(account_id="library", reader_id="reader", summary="进馆问题")
+        latest = self.ingest("正在闸机旁边等")
+        self.store.append_followup_to_staff_case(case.case_id, merged_text="正在闸机旁边等", source_event_seq=latest.seq)
+        response = await self.client.post(
+            f"/dashboard/librarian/cases/{case.case_id}/reply",
+            data={"reader_event_snapshot": "0", "reply_text": "请出示校园卡。"}, headers={"accept": "application/json"},
+        )
+        self.assertEqual(response.json()["result"], "reply-sent-followup")
+        self.assertEqual(self.sent, [("reader", "请出示校园卡。")])
+        [row] = self.store.list_librarian_inbox(group_sessions=True, inbox_filter="hide_replied")
+        self.assertEqual(row["seq"], latest.seq)
+
     async def test_case_reply_covers_seen_messages_but_updates_only_its_ticket(self):
         first = self.ingest("借书证问题")
         self.store.flush_batch(first.batch.batch_id)

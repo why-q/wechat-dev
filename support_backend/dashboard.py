@@ -4161,6 +4161,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "inbox-already-staff": ("该条私信已关联人工工单（若原工单已忽略则已恢复）。", "info"),
     "replied": ("微信回复已发送。", "info"),
     "replied-campus-pending": ("微信回复已发送，工单仍待校区确认。", "info"),
+    "reply-stale": ("回复未发送。请刷新页面，核对读者的最新留言后再发送。", "error"),
     "reply-sent-followup": ("微信回复已发送；读者有新消息，工单仍待跟进。", "info"),
     "reply-sent-closed": ("微信回复已发送，工单仍为「已结案」。", "info"),
     "shadow-sent": ("已将智能客服的参考回复通过微信发送给读者。", "info"),
@@ -4181,6 +4182,7 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
 _LIBRARIAN_REPLY_JSON_STATUS_MAP: dict[str, int] = {
     "replied": 200,
     "replied-campus-pending": 200,
+    "reply-stale": 409,
     "reply-sent-followup": 200,
     "reply-sent-closed": 200,
     "invalid": 400,
@@ -6890,9 +6892,9 @@ def create_dashboard_router(
                 return _reply_result("not-found")
             if not principal.is_admin and not store.can_access_case(case_id, principal.department or ""):
                 return _plain_error(404, "not found")
-            if reader_event_snapshot is not None and reader_event_snapshot > store.latest_reader_event_seq(
-                target["account_id"], target["reader_id"],
-            ):
+            if reader_event_snapshot is None:
+                return _reply_result("reply-stale")
+            if reader_event_snapshot > store.latest_reader_event_seq(target["account_id"], target["reader_id"]):
                 return _reply_result("invalid")
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
             if not quota.get("can_reply"):
