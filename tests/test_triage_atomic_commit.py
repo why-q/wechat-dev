@@ -243,19 +243,27 @@ class TriageAtomicCommitTests(unittest.IsolatedAsyncioTestCase):
                     store.ignore_staff_case(target.case_id)
                     if discard == "ignore":
                         store.ignore_inbox_event(outcome.event_seqs[-1])
-                    else:
-                        with closing(sqlite3.connect(store.db_path)) as conn:
-                            conn.execute("UPDATE inbound_events SET expires_at_epoch = ? WHERE seq = ?",
-                                         (store.now(), outcome.event_seqs[-1]))
-                            conn.commit()
                     return plan
 
+                commit = store.commit_triage_plan
+
+                def commit_then_expire(**kwargs):
+                    try:
+                        return commit(**kwargs)
+                    finally:
+                        if discard == "expire" and kwargs["plan"].target_staff_case_id == target.case_id:
+                            with closing(sqlite3.connect(store.db_path)) as conn:
+                                conn.execute("UPDATE inbound_events SET expires_at_epoch = ? WHERE seq = ?",
+                                             (store.now(), attempts[0][-1]))
+                                conn.commit()
+
                 pipeline = self.triage_pipeline(store, triage)
-                try:
-                    await pipeline.start()
-                    await pipeline.wait_for_idle(timeout=2)
-                finally:
-                    await pipeline.stop()
+                with patch.object(store, "commit_triage_plan", side_effect=commit_then_expire):
+                    try:
+                        await pipeline.start()
+                        await pipeline.wait_for_idle(timeout=2)
+                    finally:
+                        await pipeline.stop()
                 self.assertEqual(len(attempts), 1)
                 self.assertEqual(store.list_triage_runs(), [])
                 self.assertEqual(store.list_outbound_replies(), [])
