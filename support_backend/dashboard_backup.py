@@ -13,7 +13,7 @@ import tempfile
 from typing import Any
 import zipfile
 
-from .asset_restore import is_backup_asset_file as _is_backup_asset_file
+from .asset_restore import is_backup_asset_file as _is_backup_asset_file, matches_asset_pattern
 from .assets_migration import (
     ASSET_CATEGORIES,
     EVAL_CASES_FILENAME,
@@ -69,6 +69,9 @@ def _collect_backup_asset_entries(
     static = asset_dirs.get("static_corpus")
     dynamic = asset_dirs.get("corpus")
     root = asset_dirs.get("runtime_root")
+    state = root / SEED_STATE_FILENAME if root is not None else None
+    if state is not None and state.is_symlink():
+        raise ValueError("unsafe_backup_asset")
 
     def add_entry(name: str, path: Path) -> None:
         if name not in entries and len(entries) >= _MAX_BACKUP_ASSET_FILES:
@@ -80,7 +83,9 @@ def _collect_backup_asset_entries(
         if cat == "eval":
             if directory is not None:
                 path = resolve_active_eval_cases_path(DEFAULT_EVAL_CASES_PATH, directory, runtime_root=root)
-                if not path.is_symlink() and path.is_file():
+                if path.is_symlink():
+                    raise ValueError("unsafe_backup_asset")
+                if path.is_file():
                     add_entry(f"assets/eval/{EVAL_CASES_FILENAME}", path)
             continue
         if cat == "corpus" and static is not None:
@@ -94,15 +99,15 @@ def _collect_backup_asset_entries(
             if source is None or not source.is_dir():
                 continue
             for path in source.iterdir():
-                if (not path.name.startswith(".") and not path.is_symlink() and path.is_file()
-                        and _is_backup_asset_file(cat, path.name)):
-                    add_entry(f"assets/{cat}/{path.name}", path)
+                if _is_backup_asset_file(cat, path.name) and not path.is_symlink():
+                    if path.is_file():
+                        add_entry(f"assets/{cat}/{path.name}", path)
+                elif matches_asset_pattern(cat, path.name):
+                    raise ValueError("unsafe_backup_asset")
         if len(entries) == before and directory is not None and directory.is_dir():
             empty_categories.append(cat)
-    if root is not None:
-        state = root / SEED_STATE_FILENAME
-        if not state.is_symlink() and state.is_file():
-            add_entry(f"assets/{SEED_STATE_FILENAME}", state)
+    if state is not None and state.is_file():
+        add_entry(f"assets/{SEED_STATE_FILENAME}", state)
     return entries, empty_categories
 
 
@@ -413,9 +418,6 @@ def extract_backup_upload(
                         len(parts) == 3
                         and parts[0] == "assets"
                         and parts[1] in _BACKUP_ASSET_CATEGORIES
-                        and parts[2]
-                        and not parts[2].startswith(".")
-                        and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in parts[2])
                         and _is_backup_asset_file(parts[1], parts[2])
                     ):
                         cat, leaf = parts[1], parts[2]

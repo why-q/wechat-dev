@@ -1805,6 +1805,56 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         ):
             dashboard_backup._collect_backup_asset_entries(asset_dirs)
 
+    def _backup_assets(self):
+        return self.client.https_request(
+            "POST", "/dashboard/admin/history/backup", body=b"include_assets=yes",
+            headers=self.admin_post_headers,
+        )
+
+    def test_hidden_template_blocks_incomplete_backup_and_survives_older_restore(self) -> None:
+        original = self._backup_assets()
+        self.assertEqual(original.status_code, 200)
+        hidden = self.templates_dir / ".custom-reply.md"
+        content = render_template_markdown(
+            template_id="custom_reply", title="临时通知", slot="custom", required=False,
+            enabled=True, body="周五闭馆。",
+        ).encode()
+        hidden.write_bytes(content)
+        self.assertEqual(self.responder.reload_templates().get_reply("custom_reply"), "周五闭馆。")
+        rejected = self._backup_assets()
+        self.assertEqual(rejected.status_code, 409)
+        self.assertNotIn("content-disposition", rejected.headers)
+
+        self.assertIn("result=history-restored", self._restore_backup(original.body))
+        self.assertEqual(hidden.read_bytes(), content)
+        self.assertEqual(self.responder.template_catalog.get_reply("custom_reply"), "周五闭馆。")
+
+    def test_restore_does_not_replace_a_local_symlink(self) -> None:
+        original = self._backup_assets()
+        self.assertEqual(original.status_code, 200)
+        template = self.templates_dir / "greeting.md"
+        target = self.root / "local.md"
+        template.rename(target)
+        template.symlink_to(target)
+        epoch = self.store.maintenance_epoch
+        self.assertIn("result=history-restore-corrupt", self._restore_backup(original.body))
+        self.assertEqual(self.store.maintenance_epoch, epoch)
+        self.assertEqual(template.readlink(), target)
+
+    def test_backup_rejects_unrestorable_runtime_asset_names_and_links(self) -> None:
+        from support_backend.dashboard_backup import _collect_backup_asset_entries
+
+        for name in ("0. guide.txt", "0. bad\\name.md", "9. line\nbreak.md", "0. link.md"):
+            with self.subTest(name=name):
+                path = self.dynamic_corpus_dir / name
+                if name == "0. link.md":
+                    path.symlink_to(self.dynamic_corpus_dir / "0. 常见问题.md")
+                else:
+                    path.write_text("内容", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unsafe_backup_asset"):
+                    _collect_backup_asset_entries({"corpus": self.dynamic_corpus_dir})
+                path.unlink()
+
     def test_history_backup_rejects_excess_asset_file_count(self) -> None:
         from support_backend import dashboard_backup
 

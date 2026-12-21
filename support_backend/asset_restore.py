@@ -26,9 +26,11 @@ from .assets_migration import (
 from .shared import atomic_write_text
 
 
-def is_backup_asset_file(cat: str, filename: str) -> bool:
+def matches_asset_pattern(cat: str, filename: str) -> bool:
     if cat == "eval":
         return filename == EVAL_CASES_FILENAME
+    if cat == "corpus" and filename.startswith("0.") and filename.lower().endswith(".txt"):
+        return True
     if not filename.lower().endswith(".md"):
         return False
     if cat == "corpus":
@@ -36,6 +38,17 @@ def is_backup_asset_file(cat: str, filename: str) -> bool:
     if cat == "presets":
         return filename.startswith("1.")
     return True
+
+
+def is_backup_asset_file(cat: str, filename: str) -> bool:
+    """Only files accepted on upload may be removed by a restore."""
+    return (
+        matches_asset_pattern(cat, filename)
+        and not filename.lower().endswith(".txt")
+        and not filename.startswith(".")
+        and "/" not in filename and "\\" not in filename
+        and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in filename)
+    )
 
 
 def fsync_asset_directory(path: Path) -> None:
@@ -370,6 +383,8 @@ def stage_asset_restore(
                             for entry in entries:
                                 if entry.name != SEED_STATE_FILENAME and not is_backup_asset_file(cat, entry.name):
                                     continue
+                                if entry.is_symlink() and entry.name in by_category[cat]:
+                                    raise ValueError("unsafe_assets_zip_path")
                                 if entry.is_file(follow_symlinks=False):
                                     snapshot_file(Path(entry.path), f"previous/{cat}/{len(names)}")
                                     names.append(entry.name)
@@ -416,9 +431,11 @@ def finish_asset_restore(stage: Path) -> None:
 
 
 def _staged_asset_members(snapshot: str, category: str, names: list[str]) -> Iterator[tuple[str, str]]:
+    # Older rollback journals may contain hidden Markdown from the original directory.
+    matches = matches_asset_pattern if snapshot == "previous" else is_backup_asset_file
     for index, name in enumerate(names):
         if Path(name).name != name or not (
-            (snapshot == "previous" and name == SEED_STATE_FILENAME) or is_backup_asset_file(category, name)
+            (snapshot == "previous" and name == SEED_STATE_FILENAME) or matches(category, name)
         ):
             raise OSError("invalid_history_asset_restore_journal")
         yield name, f"{snapshot}/{category}/{index}"

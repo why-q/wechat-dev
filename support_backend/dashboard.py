@@ -8028,6 +8028,8 @@ def create_dashboard_router(
                     asset_stats=asset_stats,
                 )
         except ValueError as exc:
+            if str(exc) == "unsafe_backup_asset":
+                return _plain_error(409, "资产中有隐藏文件、符号链接或不支持的文件名。请先整理资产或离线完整备份。")
             if str(exc) != "backup_too_large":
                 raise
             return _plain_error(413, "数据超过在线恢复上限，请另行完整备份后再清空历史。")
