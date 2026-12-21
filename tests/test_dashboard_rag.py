@@ -1093,7 +1093,7 @@ class DashboardRagTests(unittest.TestCase):
 
         self.app.state.support_responder.reload_presets = _reload_presets
 
-        # 1) Default list page is read-only (no textarea) and renders the Edit button.
+        # 1) The list links to the editor but does not expose the preset body for editing.
         list_resp = self.client.https_request(
             "GET",
             "/dashboard/admin/rag",
@@ -1101,7 +1101,7 @@ class DashboardRagTests(unittest.TestCase):
             headers=self.admin_auth,
         )
         self.assertEqual(list_resp.status_code, 200)
-        self.assertNotIn("<textarea", list_resp.text)
+        self.assertNotIn('name="markdown_content"', list_resp.text)
         self.assertIn(
             "/dashboard/admin/rag/presets/edit?preset_id=opening-hours&tab=presets",
             list_resp.text,
@@ -1124,7 +1124,7 @@ class DashboardRagTests(unittest.TestCase):
             headers=self.admin_auth,
         )
         self.assertEqual(edit_get.status_code, 200)
-        self.assertIn("<textarea", edit_get.text)
+        self.assertIn('name="markdown_content"', edit_get.text)
         self.assertIn("每天 8:00-22:30 开放。", edit_get.text)
 
         # 4) Missing Origin header fails CSRF check.
