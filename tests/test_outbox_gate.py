@@ -288,40 +288,49 @@ class OutboxGateTests(unittest.IsolatedAsyncioTestCase):
                         (READER, STAFF_ANSWER), *([(READER, ANSWER)] if newer_question else []),
                     ])
 
-    async def test_recovery_limits_staff_reply_to_its_source_batch(self):
-        send = Mock(return_value={"ok": True})
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "support.sqlite"
-            with closing(SupportStore(path, merge_enabled=True)) as store:
-                pipeline = SupportPipeline(store, auto_reply_enabled=True, send_text_fn=send)
-                first = pipeline.ingest_sync(message("first"))
-                latest = pipeline.ingest_sync(message("latest"))
-                self.assertEqual(first.batch.batch_id, latest.batch.batch_id)
-                pending_answer(store, latest)
-                new = pipeline.ingest_sync(message("new"))
-                pending_answer(store, new, "新消息的答案。")
-                other = pipeline.ingest_sync(message("other", reader="other-reader"))
-                pending_answer(store, other, "另一位读者的答案。")
-                delivery = await pipeline.deliver_staff_multimodal_reply(
-                    account_id=ACCOUNT, reader_id=READER, trigger_ref_id=first.seq,
-                    text=STAFF_ANSWER, operator_username="librarian", seq=first.seq,
-                )
-                self.assertTrue(delivery["ok"])
+    async def test_recovery_skips_only_answers_covered_by_the_staff_session_snapshot(self):
+        next_answer = "新消息的答案。"
+        other_answer = "另一位读者的答案。"
+        for displayed, expected_auto in ((1, [ANSWER, next_answer]), (2, [next_answer]), (3, [])):
+            with self.subTest(displayed=displayed), TemporaryDirectory() as folder:
+                path = Path(folder) / "support.sqlite"
+                send = Mock(return_value={"ok": True})
+                with closing(SupportStore(path, merge_enabled=True)) as store:
+                    pipeline = SupportPipeline(store, auto_reply_enabled=True, send_text_fn=send)
+                    first = pipeline.ingest_sync(message("first"))
+                    latest = pipeline.ingest_sync(message("latest", "我问的是今天。"))
+                    self.assertEqual(first.batch.batch_id, latest.batch.batch_id)
+                    pending_answer(store, latest)
+                    new = pipeline.ingest_sync(message("new", "周末也一样吗？"))
+                    self.assertNotEqual(latest.batch.batch_id, new.batch.batch_id)
+                    pending_answer(store, new, next_answer)
+                    other = pipeline.ingest_sync(message("other", reader=OTHER_READER))
+                    pending_answer(store, other, other_answer)
+                    # The reply target stays fixed while the dialog appends reader messages.
+                    snapshot = (first, latest, new)[displayed - 1].seq
+                    delivery = await pipeline.deliver_staff_multimodal_reply(
+                        account_id=ACCOUNT, reader_id=READER, trigger_ref_id=first.seq,
+                        text=STAFF_ANSWER, operator_username="librarian", seq=first.seq,
+                        reader_event_snapshot=snapshot,
+                    )
+                    self.assertTrue(delivery["ok"])
 
-            with closing(SupportStore(path, merge_enabled=True)) as store:
-                pipeline = SupportPipeline(store, auto_reply_enabled=True, send_text_fn=send)
-                try:
-                    await pipeline.start(wait_for_recovery=False)
-                    await pipeline.wait_for_idle()
-                finally:
-                    await pipeline.stop()
-                self.assertCountEqual([call.args for call in send.call_args_list], [
-                    (READER, STAFF_ANSWER), (READER, "新消息的答案。"), ("other-reader", "另一位读者的答案。"),
-                ])
-                self.assertEqual(
-                    {row["content"]: row["status"] for row in store.list_outbound_replies()},
-                    {ANSWER: "cancelled", STAFF_ANSWER: "sent", "新消息的答案。": "sent", "另一位读者的答案。": "sent"},
-                )
+                with closing(SupportStore(path, merge_enabled=True)) as store:
+                    pipeline = SupportPipeline(store, auto_reply_enabled=True, send_text_fn=send)
+                    try:
+                        await pipeline.start(wait_for_recovery=False)
+                        await pipeline.wait_for_idle()
+                    finally:
+                        await pipeline.stop()
+                    self.assertCountEqual([call.args for call in send.call_args_list], [
+                        (READER, STAFF_ANSWER), (OTHER_READER, other_answer),
+                        *((READER, answer) for answer in expected_auto),
+                    ])
+                    self.assertEqual(
+                        {row["content"]: row["status"] for row in store.list_outbound_replies()},
+                        {ANSWER: "sent" if displayed == 1 else "cancelled", STAFF_ANSWER: "sent",
+                         next_answer: "sent" if displayed < 3 else "cancelled", other_answer: "sent"},
+                    )
 
     async def test_receipt_for_attached_link_keeps_followup_answer(self):
         send = Mock(return_value={"ok": True})
