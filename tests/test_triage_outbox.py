@@ -191,6 +191,42 @@ class TriageOutboxTests(unittest.IsolatedAsyncioTestCase):
                 )
                 send.assert_called_once_with("reader", answer)
 
+    def test_remediation_cannot_change_new_members_of_preempted_batch(self):
+        for action, field in (("convert_triage_run_to_feedback", "feedback_id"),
+                              ("escalate_triage_run_to_staff_case", "staff_case_id")):
+            with self.subTest(action=action), SupportStore(Path(":memory:"), merge_enabled=False, max_preempts=None) as store:
+                def incoming(key, text):
+                    return store.ingest_event({
+                        "to_user": "library", "from_user": "reader", "msg_type": "text",
+                        "msg_id": key, "content": text,
+                    }, classify_message("text", text))
+
+                def record(event):
+                    batch = event.batch
+                    store.commit_batch_generation(batch.batch_id, batch.generation, route_stage="ready_for_triage")
+                    return store.record_triage_run(
+                        batch_id=batch.batch_id, account_id="library", reader_id="reader", generation=batch.generation,
+                        clarified_already=False, stage_path="tier2_short", reply_preview="请看数据库导航。",
+                        outbound=("tier2_short", batch.batch_id, event.seq),
+                    )
+
+                first = incoming("first", "知网怎么访问？")
+                old_run = record(first)
+                latest = incoming("next", "在校外也可以吗？")
+                self.assertEqual(first.batch.batch_id, latest.batch.batch_id)
+                remediate = getattr(store, action)
+                self.assertIsNone(remediate(old_run))
+                current_run = record(latest)
+                self.assertIsNone(remediate(old_run))
+                self.assertIsNone(store.get_triage_run(old_run)["audit_feedback"])
+                self.assertIsNone(store._conn.execute(
+                    "SELECT 1 FROM inbound_events WHERE feedback_id IS NOT NULL OR staff_case_id IS NOT NULL"
+                ).fetchone())
+                result = remediate(current_run)
+                expected = result["case_id" if field == "staff_case_id" else field]
+                linked = store._conn.execute(f"SELECT seq FROM inbound_events WHERE {field} = ? ORDER BY seq", (expected,))
+                self.assertEqual([r[0] for r in linked], [first.seq, latest.seq])
+
     async def test_restart_sends_committed_reply_once(self):
         reader = "reader"
         question = "请问图书馆几点开门？"

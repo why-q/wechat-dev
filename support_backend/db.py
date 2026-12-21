@@ -10174,6 +10174,17 @@ class SupportStore:
             )
             return {**dict(row), "status": "sending"} if cursor.rowcount == 1 else None
 
+    def _current_triage_batch_locked(self, run_id: int) -> sqlite3.Row | None:
+        # A new inbound message can reuse the batch ID before the reply is claimed.
+        return self._conn.execute(
+            """SELECT mb.batch_id, mb.account_id, mb.reader_id, mb.merged_text,
+                      mb.staff_case_id, tr.staff_case_id AS run_case_id
+               FROM triage_runs AS tr
+               JOIN merge_batches AS mb USING (batch_id, generation, account_id, reader_id)
+               WHERE tr.run_id = ?""",
+            (int(run_id),),
+        ).fetchone()
+
     def convert_triage_run_to_feedback(
         self,
         run_id: int,
@@ -10182,20 +10193,12 @@ class SupportStore:
         now_epoch: float | None = None,
     ) -> dict[str, Any] | None:
         """Convert a triage run into a `feedback_records` entry and record `triage_feedback`."""
-        with self._lock:
-            run_row = self._conn.execute(
-                "SELECT run_id, batch_id FROM triage_runs WHERE run_id = ?",
-                (int(run_id),),
-            ).fetchone()
-            if run_row is None:
-                return None
-            bid = int(run_row["batch_id"])
-            batch_row = self._conn.execute(
-                "SELECT account_id, reader_id, merged_text FROM merge_batches WHERE batch_id = ?",
-                (bid,),
-            ).fetchone()
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            batch_row = self._current_triage_batch_locked(run_id)
             if batch_row is None:
                 return None
+            bid = batch_row["batch_id"]
             account_id = str(batch_row["account_id"] or "default")
             reader_id = str(batch_row["reader_id"] or "").strip()
             merged_text = str(batch_row["merged_text"] or "").strip()
@@ -10223,39 +10226,38 @@ class SupportStore:
 
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
-            with self._conn:
-                already_existed = existing_fb is not None
-                if existing_fb is not None:
-                    feedback_id = existing_fb
-                else:
-                    fb_cursor = self._conn.execute(
-                        """
-                        INSERT INTO feedback_records(
-                            account_id, reader_id, event_seq, created_at_epoch, created_at_utc, content
-                        ) VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        (account_id, reader_id, source_seq, now_val, now_utc, merged_text),
-                    )
-                    feedback_id = int(fb_cursor.lastrowid)
-                if target_seqs:
-                    ph = ",".join("?" for _ in target_seqs)
-                    self._conn.execute(
-                        f"""
-                        UPDATE inbound_events
-                        SET feedback_id = ?, ignored_at_epoch = NULL, ignored_by = ''
-                        WHERE seq IN ({ph})
-                        """,
-                        (feedback_id, *target_seqs),
-                    )
-                fb_res = self._upsert_triage_feedback_locked(
-                    run_id=int(run_id),
-                    expected_route="feedback",
-                    note="",
-                    operator_username=operator_username,
-                    now_val=now_val,
-                    now_utc=now_utc,
-                    preserve_existing_note=True,
+            already_existed = existing_fb is not None
+            if existing_fb is not None:
+                feedback_id = existing_fb
+            else:
+                fb_cursor = self._conn.execute(
+                    """
+                    INSERT INTO feedback_records(
+                        account_id, reader_id, event_seq, created_at_epoch, created_at_utc, content
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (account_id, reader_id, source_seq, now_val, now_utc, merged_text),
                 )
+                feedback_id = int(fb_cursor.lastrowid)
+            if target_seqs:
+                ph = ",".join("?" for _ in target_seqs)
+                self._conn.execute(
+                    f"""
+                    UPDATE inbound_events
+                    SET feedback_id = ?, ignored_at_epoch = NULL, ignored_by = ''
+                    WHERE seq IN ({ph})
+                    """,
+                    (feedback_id, *target_seqs),
+                )
+            fb_res = self._upsert_triage_feedback_locked(
+                run_id=int(run_id),
+                expected_route="feedback",
+                note="",
+                operator_username=operator_username,
+                now_val=now_val,
+                now_utc=now_utc,
+                preserve_existing_note=True,
+            )
             return {
                 "run_id": int(run_id),
                 "batch_id": bid,
@@ -10464,25 +10466,16 @@ class SupportStore:
         """Create an open `staff_todo` case from a triage run and record `triage_feedback`."""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            run_row = self._conn.execute(
-                "SELECT batch_id, account_id, reader_id, staff_case_id FROM triage_runs WHERE run_id = ?",
-                (int(run_id),),
-            ).fetchone()
-            if run_row is None:
-                return None
-            bid = run_row["batch_id"]
-            batch_row = self._conn.execute(
-                "SELECT merged_text, staff_case_id FROM merge_batches WHERE batch_id = ?",
-                (bid,),
-            ).fetchone()
+            batch_row = self._current_triage_batch_locked(run_id)
             if batch_row is None:
                 return None
-            account_id = run_row["account_id"]
-            reader_id = run_row["reader_id"]
+            bid = batch_row["batch_id"]
+            account_id = batch_row["account_id"]
+            reader_id = batch_row["reader_id"]
             merged_text = str(batch_row["merged_text"] or "").strip()
             if not reader_id.strip() or not merged_text:
                 return None
-            run_case_id = run_row["staff_case_id"]
+            run_case_id = batch_row["run_case_id"]
             existing_case_id = run_case_id if run_case_id is not None else batch_row["staff_case_id"]
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             if not self._staff_takeover_owner_matches_locked(
