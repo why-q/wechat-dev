@@ -159,6 +159,7 @@ class DynamicTemplatesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     store,
                     send_text_fn=fake_send_text,
                     auto_reply_enabled=True,
+                    auto_reply_allowlist=("r_auto",),
                     gray_enroll_keyword="灰度暗号",
                     triage_fn=responder.triage,
                     responder=responder,
@@ -216,7 +217,7 @@ class DynamicTemplatesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(reply_feedback, custom_bodies["feedback"])
 
-                reply_greeting = await ingest_and_process("r_gray", "你好", "m-gr-1")
+                reply_greeting = await ingest_and_process("r_auto", "你好", "m-gr-1")
                 self.assertEqual(reply_greeting, custom_bodies["greeting"])
 
                 # 6-10: Triage-stage templates via SupportResponder:
@@ -320,7 +321,7 @@ class DynamicTemplatesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 sent_replies.clear()
                 esc_ingest = pipeline.ingest_sync(
                     _make_payload(
-                        reader_id="r_gray",
+                        reader_id="r_auto",
                         content="触发异常兜底",
                         msg_id="m-esc-1",
                     )
@@ -331,7 +332,7 @@ class DynamicTemplatesRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 )
                 assert esc_outcome is not None
                 await pipeline._escalate_failed_batch(esc_outcome)
-                self.assertEqual(sent_replies[-1][1], custom_bodies["fallback"])
+                self.assertEqual(sent_replies, [("r_auto", custom_bodies["fallback"])])
             finally:
                 store.close()
 
