@@ -71,11 +71,10 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         return outcome
 
     def load(self, event):
-        history, _ = self.store.get_effective_message_history(
+        return self.store.get_effective_message_history(
             ACCOUNT, READER, batch_id=event.batch.batch_id, source_seq=event.seq,
             received_at_epoch=event.received_at_epoch,
         )
-        return history
 
     def test_history_window_order_scope_and_no_round_cap(self):
         old = self.message("超过窗口的来信")
@@ -139,6 +138,8 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         ])
 
     async def test_followup_uses_relevant_history_for_routing_and_rag_only(self):
+        old = self.message("想办理图书预约。")
+        self.reply("clarify", old.batch.batch_id, "请问要预约哪本书？")
         prior = self.message("图书馆可以访问知网吗？")
         self.reply("tier2_short", prior.batch.batch_id, "可以通过图书馆的知网入口访问。")
         self.message("图书馆周日几点开门？")
@@ -146,7 +147,7 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         decision = Mock(spec=SystemOneClient)
         knowledge = Mock(spec=Tier2KnowledgeResponder)
         knowledge.query.side_effect = lambda question, **_: Tier2Result(
-            outcome="answered" if "知网" in question and "周日" not in question else "unsupported",
+            outcome="answered" if "知网" in question and "周日" not in question and "预约" not in question else "unsupported",
             reply_text="手机可打开数据库入口。",
         )
 
@@ -166,24 +167,24 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(plan.reply_text, "手机可打开数据库入口。")
         self.assertEqual(plan.combined_question, "手机也可以吗？")
+        self.assertFalse(plan.clarified_already)
         self.assertIn("手机也可以吗？", knowledge.query.call_args.args[0])
+        self.assertTrue(knowledge.query.call_args.kwargs["allow_clarify"])
         self.assertEqual(decision.evaluate.call_count, 1)
 
         self.commit(current)
-        self.store.set_active_clarification(
-            account_id=ACCOUNT, reader_id=READER, original_batch_id=prior.batch.batch_id,
-            original_question="图书馆可以访问知网吗？", clarify_prompt="您要在校外访问吗？",
-        )
-        self.reply("clarify", prior.batch.batch_id, "您要在校外访问吗？")
         unrelated = self.message("怎样预约研讨室？", finish=False)
         decision.evaluate.return_value = ({"route": DecisionAnswer(choice="public_qa", confidence=0.95),
                                            "message_context": DecisionAnswer(choice="new_topic", confidence=0.95)}, 1)
         decision.evaluate.side_effect = None
+        knowledge.query.side_effect = None
+        knowledge.query.return_value = Tier2Result(outcome="answered", reply_text="请使用研讨室预约系统。")
         plan = await responder.triage(self.prepare(unrelated))
         self.assertIn("new_topic", decision.evaluate.call_args.kwargs["questions"]["message_context"]["criteria"])
-        self.assertEqual(knowledge.query.call_args.args[0], "怎样预约研讨室？")
-        self.assertEqual(knowledge.query.call_args.kwargs["clarification_context"], "")
+        knowledge.query.assert_called_with("怎样预约研讨室？", clarification_context="", allow_clarify=True)
         self.assertEqual(plan.combined_question, "怎样预约研讨室？")
+        self.assertEqual(plan.reply_text, "请使用研讨室预约系统。")
+        self.assertFalse(plan.clarified_already)
 
     async def test_standalone_public_question_wins_over_conflicting_old_ticket_match(self):
         old = self.message("我的静音舱预约页面打不开")
@@ -249,17 +250,101 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         flushed = self.store.flush_batch(legacy.batch.batch_id)
         self.assertEqual((await responder.triage(flushed)).stage_path, "decision_clarify")
 
-    async def test_unconfirmed_clarification_prompt_reaches_neither_model(self):
-        original = self.message("我想办理图书预约。")
-        prompt = "只留下了草稿的澄清问题"
-        self.store.set_active_clarification(
-            account_id=ACCOUNT, reader_id=READER, original_batch_id=original.batch.batch_id,
-            original_question="我想办理图书预约。", clarify_prompt=prompt,
+    async def test_confirmed_clarification_after_thirty_minutes_can_still_be_answered(self):
+        original_text = "如何访问知网？"
+        original = self.message(original_text)
+        prompt = "请问是在校内还是校外访问？"
+        self.reply("clarify", original.batch.batch_id, prompt)
+        other = self.message("我想办理图书预约。")
+        self.reply("clarify", other.batch.batch_id, "请问要预约哪本书？")
+        self.now += 31 * 60
+        current = self.message("在校外。", finish=False)
+        decision = Mock(spec=SystemOneClient)
+        knowledge = Mock(spec=Tier2KnowledgeResponder)
+
+        def decide(*, state, questions):
+            ref = next(key for key, turn in state["conversation_history"].items()
+                       if turn["content"] == original_text and key in questions["clarification_ref"]["criteria"])
+            return ({"route": DecisionAnswer(choice="public_qa", confidence=0.95),
+                     "message_context": DecisionAnswer(choice="clarified", confidence=0.95),
+                     "clarification_ref": DecisionAnswer(choice=ref, confidence=0.95)}, 1)
+
+        decision.evaluate.side_effect = decide
+        knowledge.query.return_value = Tier2Result(outcome="answered", reply_text="校外可用远程访问服务。")
+        responder = SupportResponder(
+            store=self.store, preset_catalog=PresetCatalog([]), decision_client=decision, knowledge_responder=knowledge,
         )
+
+        plan = await responder.triage(self.prepare(current))
+
+        decision.evaluate.assert_called_once()
+        call = decision.evaluate.call_args.kwargs
+        self.assertEqual(call["state"]["question"], "在校外。")
+        self.assertIn({"role": "assistant", "kind": "clarify", "content": prompt},
+                      call["state"]["conversation_history"].values())
+        self.assertIn("clarified", call["questions"]["message_context"]["criteria"])
+        knowledge.query.assert_called_once_with("在校外。", clarification_context=original_text, allow_clarify=False)
+        self.assertTrue(plan.clarified_already)
+        self.assertEqual(plan.combined_question, "在校外。")
+        self.assertEqual(plan.reply_text, "校外可用远程访问服务。")
+
+    async def test_confirmed_clarification_still_ambiguous_goes_to_staff(self):
+        original = self.message("我想办预约。")
+        prompt = "您想预约图书还是研讨室？"
+        self.reply("clarify", original.batch.batch_id, prompt)
+        current = self.prepare(self.message("就是之前那个。", finish=False))
+        decision = Mock(spec=SystemOneClient)
+        knowledge = Mock(spec=Tier2KnowledgeResponder)
+        knowledge.query.return_value = Tier2Result(outcome="need_clarify", clarify_question=prompt)
+        responder = SupportResponder(
+            store=self.store, preset_catalog=PresetCatalog([]), decision_client=decision, knowledge_responder=knowledge,
+        )
+
+        for route, stage in (("clarify", "clarify_limit_fallback"), ("public_qa", "tier2_fallback")):
+            with self.subTest(route=route):
+                decision.evaluate.return_value = ({"route": DecisionAnswer(choice=route, confidence=0.95),
+                                                   "message_context": DecisionAnswer(choice="clarified", confidence=0.95)}, 1)
+                plan = await responder.triage(current)
+                self.assertEqual(plan.stage_path, stage)
+                self.assertTrue(plan.clarified_already)
+                self.assertTrue(plan.create_staff_todo)
+                self.assertNotIn(prompt, plan.reply_text)
+        knowledge.query.assert_called_once_with("就是之前那个。", clarification_context="", allow_clarify=False)
+
+    async def test_no_decision_model_does_not_repeat_a_sent_clarification(self):
+        original = self.message("我想办预约。")
+        prompt = "您想预约图书还是研讨室？"
+        self.reply("clarify", original.batch.batch_id, prompt)
+        current = self.message("就是之前那个。", finish=False)
+        knowledge = Mock(spec=Tier2KnowledgeResponder)
+        knowledge.query.return_value = Tier2Result(outcome="need_clarify", clarify_question=prompt)
+        responder = SupportResponder(store=self.store, preset_catalog=PresetCatalog([]), knowledge_responder=knowledge)
+
+        plan = await responder.triage(self.prepare(current))
+
+        knowledge.query.assert_called_once_with("就是之前那个。", clarification_context="", allow_clarify=False)
+        self.assertTrue(plan.create_staff_todo)
+        self.assertFalse(plan.clarified_already)
+        self.assertNotIn(prompt, plan.reply_text)
+
+        self.commit(current)
+        self.now += DAY
+        later = self.message("怎么预约？", finish=False)
+        plan = await responder.triage(self.prepare(later))
+
+        knowledge.query.assert_called_with("怎么预约？", clarification_context="", allow_clarify=True)
+        self.assertEqual(plan.trigger_kind, "clarify")
+        self.assertEqual(plan.reply_text, prompt)
+
+    async def test_unconfirmed_clarification_prompt_reaches_neither_model(self):
+        original_text = "我想办理图书预约。"
+        original = self.message(original_text)
+        prompt = "只留下了草稿的澄清问题"
         self.reply("clarify", original.batch.batch_id, prompt, status="unknown")
         current = self.message("是已借出的书。", finish=False)
         decision = Mock(spec=SystemOneClient)
-        decision.evaluate.return_value = ({"route": DecisionAnswer(choice="public_qa", confidence=0.95)}, 1)
+        decision.evaluate.return_value = ({"route": DecisionAnswer(choice="public_qa", confidence=0.95),
+                                           "message_context": DecisionAnswer(choice="clarified", confidence=0.95)}, 1)
         knowledge = Mock(spec=Tier2KnowledgeResponder)
         knowledge.query.return_value = Tier2Result(outcome="answered", reply_text="可在读者中心预约。")
         responder = SupportResponder(
@@ -268,10 +353,15 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
 
         plan = await responder.triage(self.prepare(current))
 
-        state = decision.evaluate.call_args.kwargs["state"]
-        self.assertNotIn(prompt, json.dumps(state, ensure_ascii=False))
-        self.assertIn("图书预约", state["clarification_history"]["original_question"])
-        self.assertNotIn(prompt, knowledge.query.call_args.kwargs["clarification_context"])
+        call = decision.evaluate.call_args.kwargs
+        self.assertNotIn(prompt, json.dumps(call["state"], ensure_ascii=False))
+        self.assertEqual(list(call["state"]["conversation_history"].values()), [
+            {"role": "reader", "content": original_text},
+        ])
+        self.assertNotIn("clarified", call["questions"]["message_context"]["criteria"])
+        self.assertNotIn("clarification_ref", call["questions"])
+        knowledge.query.assert_called_once_with("是已借出的书。", clarification_context="", allow_clarify=True)
+        self.assertFalse(plan.clarified_already)
         self.assertEqual(plan.reply_text, "可在读者中心预约。")
 
     async def test_ignored_clarification_fragment_stays_out_of_both_models(self):
@@ -279,13 +369,8 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         ignored_text = "请勿继续使用这一部分。"
         second = self.message(ignored_text)
         self.assertEqual(first.batch.batch_id, second.batch.batch_id)
-        original_batch_id = second.batch.batch_id
         prompt = "您咨询的是图书预约吗？"
-        self.store.set_active_clarification(
-            account_id=ACCOUNT, reader_id=READER, original_batch_id=original_batch_id,
-            original_question=f"请问如何办理预约？\n{ignored_text}", clarify_prompt=prompt,
-        )
-        self.reply("clarify", original_batch_id, prompt)
+        self.reply("clarify", second.batch.batch_id, prompt, outbox_event_seq=second.seq)
         self.assertIsNotNone(self.store.ignore_inbox_event(second.seq))
         current = self.message("图书馆有研讨室吗？", finish=False)
         decision = Mock(spec=SystemOneClient)
@@ -298,10 +383,10 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
 
         plan = await responder.triage(self.prepare(current))
 
-        state = decision.evaluate.call_args.kwargs["state"]
-        self.assertNotIn(ignored_text, json.dumps(state, ensure_ascii=False))
-        self.assertIsNone(state["clarification_history"])
-        self.assertEqual(knowledge.query.call_args.args[0], "图书馆有研讨室吗？")
+        state = json.dumps(decision.evaluate.call_args.kwargs["state"], ensure_ascii=False)
+        self.assertNotIn(ignored_text, state)
+        self.assertNotIn(prompt, state)
+        knowledge.query.assert_called_once_with("图书馆有研讨室吗？", clarification_context="", allow_clarify=True)
         self.assertEqual(plan.combined_question, "图书馆有研讨室吗？")
 
     async def test_exact_answer_and_greeting_skip_decision(self):

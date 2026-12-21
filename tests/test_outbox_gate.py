@@ -65,12 +65,9 @@ class OutboxGateTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(trigger=plan.trigger_kind, allowlist=allowlist):
                     await self.check_committed_delivery(plan, status, allowlist=allowlist)
 
-    async def test_shadowed_clarification_does_not_wait_for_reader(self):
+    async def test_only_sent_clarification_enters_message_history(self):
         prompt = "您想问哪个校区的图书馆？"
-        plan = TriagePlan(
-            "decision_clarify", False, QUESTION, reply_text=prompt, trigger_kind="clarify",
-            set_clarification_prompt=prompt,
-        )
+        plan = TriagePlan("decision_clarify", False, QUESTION, reply_text=prompt, trigger_kind="clarify")
         for level, allowlist, status in (
             ("", (READER,), "sent"),
             ("templates", (OTHER_READER,), "shadow"),
@@ -115,12 +112,16 @@ class OutboxGateTests(unittest.IsolatedAsyncioTestCase):
             else:
                 send.assert_not_called()
                 self.assertEqual(row["delivery_mode"], "shadow")
-            if plan.set_clarification_prompt:
-                pending = store.get_active_clarification(ACCOUNT, READER)
-                if status == "sent":
-                    self.assertIsNotNone(pending)
-                else:
-                    self.assertIsNone(pending)
+            if plan.trigger_kind == "clarify":
+                followup = pipeline.ingest_sync(message("followup", "我想查东海岸校区。"))
+                history = store.get_effective_message_history(
+                    ACCOUNT, READER, batch_id=followup.batch.batch_id,
+                    source_seq=followup.seq, received_at_epoch=followup.received_at_epoch,
+                )
+                self.assertEqual(
+                    [(turn["content"], turn.get("kind")) for turn in history if turn["role"] == "assistant"],
+                    [(content, "clarify")] if status == "sent" else [],
+                )
             if plan.create_staff_todo:
                 self.assertIsNotNone(store.get_inbox_event_target(event.seq)["staff_case_id"])
 

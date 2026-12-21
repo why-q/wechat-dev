@@ -228,40 +228,6 @@ class MediaAttachmentSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
-class ClarificationSnapshot:
-    """Active or historical single-turn clarification record for a reader."""
-
-    clarify_id: int
-    account_id: str
-    reader_id: str
-    status: str
-    original_batch_id: int | None
-    original_question: str
-    clarify_prompt: str
-    attempt_count: int
-    asked_at_epoch: float
-    asked_at_utc: str
-    expires_at_epoch: float
-    consumed_at_utc: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "clarify_id": self.clarify_id,
-            "account_id": self.account_id,
-            "reader_id": self.reader_id,
-            "status": self.status,
-            "original_batch_id": self.original_batch_id,
-            "original_question": self.original_question,
-            "clarify_prompt": self.clarify_prompt,
-            "attempt_count": self.attempt_count,
-            "asked_at_epoch": self.asked_at_epoch,
-            "asked_at_utc": self.asked_at_utc,
-            "expires_at_epoch": self.expires_at_epoch,
-            "consumed_at_utc": self.consumed_at_utc,
-        }
-
-
-@dataclass(frozen=True, slots=True)
 class ServiceHealthCheckSnapshot:
     """Recorded result of a single built-in service or API health probe."""
 
@@ -594,25 +560,6 @@ CREATE INDEX IF NOT EXISTS idx_outbound_trigger
 CREATE INDEX IF NOT EXISTS idx_outbound_status_created
     ON outbound_replies(status, created_at_epoch DESC);
 
-CREATE TABLE IF NOT EXISTS clarification_states (
-    clarify_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    account_id TEXT NOT NULL,
-    reader_id TEXT NOT NULL,
-    status TEXT NOT NULL,
-    original_batch_id INTEGER REFERENCES merge_batches(batch_id),
-    original_question TEXT NOT NULL,
-    clarify_prompt TEXT NOT NULL,
-    attempt_count INTEGER NOT NULL DEFAULT 1,  -- exposed on ClarificationSnapshot; kept for prod DB compatibility
-    asked_at_epoch REAL NOT NULL,
-    asked_at_utc TEXT NOT NULL,
-    expires_at_epoch REAL NOT NULL,
-    consumed_at_utc TEXT
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_clarify_active_reader
-    ON clarification_states(account_id, reader_id)
-    WHERE status = 'awaiting_reply';
-
 CREATE TABLE IF NOT EXISTS triage_runs (
     run_id INTEGER PRIMARY KEY AUTOINCREMENT,
     batch_id INTEGER NOT NULL REFERENCES merge_batches(batch_id),
@@ -631,7 +578,6 @@ CREATE TABLE IF NOT EXISTS triage_runs (
     reply_preview TEXT NOT NULL DEFAULT '',
     staff_case_id INTEGER REFERENCES staff_cases(case_id),
     learned_rule_id INTEGER,
-    consumed_clarify_id INTEGER,
     created_at_epoch REAL NOT NULL,
     created_at_utc TEXT NOT NULL
 );

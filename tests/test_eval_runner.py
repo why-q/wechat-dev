@@ -760,8 +760,8 @@ class TestE2EEval(unittest.TestCase):
             q = state["question"]
             if state.get("active_staff_case"):
                 seen_active_cases[q] = state["active_staff_case"]
-            if state.get("clarification_history"):
-                seen_clarify_histories[q] = state["clarification_history"]
+            if state.get("conversation_history"):
+                seen_clarify_histories[q] = state["conversation_history"]
 
             if "约上了" in q:
                 assert "case_relation" in questions
@@ -813,6 +813,8 @@ class TestE2EEval(unittest.TestCase):
                 return (
                     {
                         "route": DecisionAnswer(choice="clarify", confidence=0.88),
+                        **({"message_context": DecisionAnswer(choice="clarified", confidence=0.97)}
+                           if "clarified" in questions.get("message_context", {}).get("criteria", {}) else {}),
                         "preset_id": DecisionAnswer(choice="none", confidence=0.95),
                     },
                     95,
@@ -857,7 +859,7 @@ class TestE2EEval(unittest.TestCase):
         self.assertFalse(report["incomplete"])
         self.assertEqual(report["total_cases"], len(cases))
         self.assertEqual(report["evaluated"], len(cases))
-        self.assertEqual(report["passed_cases"], len(cases))
+        self.assertEqual(report["passed_cases"], len(cases), [c for c in report["cases"] if c.get("reasons")])
         self.assertEqual(report["infra_errors"], 0)
         self.assertEqual(report["answer_pass_rate"], 1.0)
         self.assertEqual(report["non_answer_pass_rate"], 1.0)
@@ -875,10 +877,9 @@ class TestE2EEval(unittest.TestCase):
         self.assertEqual(seen_active_cases["约上了，谢谢老师！"]["status"], "replied")
         self.assertEqual(len(seen_active_cases["约上了，谢谢老师！"]["recent_messages"]), 2)
         self.assertEqual(seen_active_cases["补充一下，我昨天在食堂还能正常刷这张一卡通"]["status"], "open")
-        self.assertEqual(
-            seen_clarify_histories["预约\n补充说明：就是想预约一下呀"]["already_clarified"],
-            True,
-        )
+        history = seen_clarify_histories["就是想预约一下呀"]
+        self.assertEqual(history["1"]["content"], "预约")
+        self.assertEqual(history["2"]["kind"], "clarify")
 
         # Judge ran ONLY on the 5 expected_action==answer & actual_action==answer cases
         self.assertEqual(report["judge_summary"]["checked"], 5)

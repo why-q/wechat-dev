@@ -222,8 +222,8 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.message("本部图书怎么预约？")
         self.assertEqual(len(self.sent), 1)
         self.assertIsNone(self.cases()[0]["campus"])
+        self.assertTrue(self.cases()[0]["needs_campus"])
         self.assertEqual(self.cases()[1]["latest_message"], "本部图书怎么预约？")
-        self.assertIsNone(self.store.get_active_clarification("library", "reader"))
 
     async def test_independent_campus_questions_without_model_reach_triage(self):
         questions = []

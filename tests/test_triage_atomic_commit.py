@@ -46,7 +46,7 @@ class TriageAtomicCommitTests(unittest.IsolatedAsyncioTestCase):
     def fallback(outcome):
         return TriagePlan(
             stage_path="decision_staff", clarified_already=False, combined_question=outcome.batch.merged_text,
-            create_staff_todo=True, allow_closed_case_reopen=False, consume_clarification=True,
+            create_staff_todo=True, allow_closed_case_reopen=False,
             reply_text="已登记馆员跟进", trigger_kind="fallback_staff",
         )
 
@@ -100,37 +100,48 @@ class TriageAtomicCommitTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
 
-    async def test_preempted_answer_recovers_only_its_original_clarification(self):
+    async def test_preempted_answer_leaves_only_the_sent_clarification_in_history(self):
         store = self.new_store()
         store.max_preempts = None
-        original = store.set_active_clarification(
-            account_id="library", reader_id="reader", original_batch_id=None,
-            original_question="借书", clarify_prompt="哪个校区？",
+        question = self.ingest(store, "loan", "请问怎么借书？")
+        original = question.batch
+        store.commit_batch_generation(original.batch_id, original.generation, route_stage="ready_for_triage")
+        prompt = "请问您想在哪个校区借书？"
+        store.record_triage_run(
+            batch_id=original.batch_id, account_id="library", reader_id="reader", generation=original.generation,
+            clarified_already=False, stage_path="decision_clarify", reply_preview=prompt,
         )
-        outcome = self.flushed(store, "campus")
+        store.record_outbound_reply(
+            account_id="library", reader_id="reader", trigger_kind="clarify", trigger_ref_id=original.batch_id,
+            content=prompt, delivery_mode="direct_https", status="sent",
+        )
+        response = self.ingest(store, "campus", "东海岸校区")
+        batch = response.batch
+        outcome, _ = store.commit_batch_generation(batch.batch_id, batch.generation, route_stage="ready_for_triage")
         plan = TriagePlan(stage_path="tier2_short", clarified_already=True,
-                          combined_question="如何借书", consume_clarification=True,
-                          reply_text="请带校园卡", trigger_kind="tier2_short")
+                          combined_question=outcome.batch.merged_text, reply_text="请带校园卡", trigger_kind="tier2_short")
         committed = store.commit_triage_plan(
             outcome=outcome, plan=plan, expected_maintenance_epoch=store.maintenance_epoch,
-            stage_path=plan.stage_path, reply_preview=plan.reply_text, clarify_ttl_seconds=60,
+            stage_path=plan.stage_path, reply_preview=plan.reply_text,
             closed_reopen_window_seconds=3600, persist_outbound=True, shadow_reasons={},
         )
-        self.assertEqual(committed['outbound_status'], 'pending')
-        self.assertIsNone(store.get_active_clarification('library', 'reader'))
-        self.ingest(store, 'followup', '校友也可以吗')
-        self.assertEqual(store.get_active_clarification('library', 'reader').clarify_id, original)
-        self.assertEqual(store.list_outbound_replies()[0]['status'], 'cancelled')
+        self.assertEqual(committed["outbound_status"], "pending")
+        followup = self.ingest(store, "followup", "校友也可以吗")
+        history = store.get_effective_message_history(
+            "library", "reader", batch_id=followup.batch.batch_id,
+            source_seq=followup.seq, received_at_epoch=followup.received_at_epoch,
+        )
+        self.assertEqual(
+            [(turn["content"], turn.get("kind")) for turn in history if turn["role"] == "assistant"],
+            [(prompt, "clarify")],
+        )
+        self.assertEqual(store.list_outbound_replies()[0]["status"], "cancelled")
 
-    async def test_reply_insert_failure_rolls_back_case_clarification_and_audit(self):
+    async def test_reply_insert_failure_rolls_back_case_and_audit(self):
         for mode in ("pending", "shadow"):
             with self.subTest(mode=mode):
                 store = self.new_store()
                 outcome = self.flushed(store, "fault")
-                store.set_active_clarification(
-                    account_id="library", reader_id="reader", original_batch_id=outcome.batch.batch_id,
-                    original_question="预约", clarify_prompt="预约哪项服务？", ttl_seconds=60,
-                )
                 responder = self.responder(store)
                 sent = []
                 pipeline = SupportPipeline(
@@ -149,7 +160,6 @@ class TriageAtomicCommitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(store.list_triage_runs(), [])
                 self.assertEqual(store.list_outbound_replies(), [])
                 self.assertIsNone(store.get_batch(outcome.batch.batch_id).staff_case_id)
-                self.assertIsNotNone(store.get_active_clarification("library", "reader"))
                 self.assertEqual(sent, [])
 
                 with closing(sqlite3.connect(store.db_path)) as conn:
@@ -163,7 +173,6 @@ class TriageAtomicCommitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(reply["trigger_ref_id"], case["case_id"])
                 self.assertEqual(reply["status"], "sent" if mode == "pending" else "shadow")
                 self.assertEqual(sent, [("reader", "已登记馆员跟进")] if mode == "pending" else [])
-                self.assertIsNone(store.get_active_clarification("library", "reader"))
 
     async def test_repeated_commit_does_not_duplicate_audit_or_outbound(self):
         store = self.new_store()

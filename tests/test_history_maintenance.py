@@ -83,13 +83,6 @@ def _seed_full_store(store: SupportStore) -> dict[str, int]:
     )
     assert fb_res.feedback_id is not None
 
-    store.set_active_clarification(
-        account_id="official-acct",
-        reader_id="openid-secret-reader-1",
-        original_batch_id=batch_id,
-        original_question="续借失败怎么办",
-        clarify_prompt="请问提示什么错误？",
-    )
     run_id = store.record_triage_run(
         batch_id=batch_id,
         account_id="official-acct",

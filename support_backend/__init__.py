@@ -46,7 +46,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "verify_password": (".auth", "verify_password"),
     # db
     "DEFAULT_AUTO_CLOSE_REPLIED_SECONDS": (".db", "DEFAULT_AUTO_CLOSE_REPLIED_SECONDS"),
-    "DEFAULT_CLARIFICATION_TTL_SECONDS": (".db", "DEFAULT_CLARIFICATION_TTL_SECONDS"),
     "DEFAULT_MAX_PREEMPTS": (".db", "DEFAULT_MAX_PREEMPTS"),
     "DEFAULT_MAX_WAIT_SECONDS": (".db", "DEFAULT_MAX_WAIT_SECONDS"),
     "DEFAULT_MERGE_ENABLED": (".db", "DEFAULT_MERGE_ENABLED"),
@@ -57,7 +56,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # schema
     "SCHEMA_VERSION": (".schema", "SCHEMA_VERSION"),
     "BatchSnapshot": (".schema", "BatchSnapshot"),
-    "ClarificationSnapshot": (".schema", "ClarificationSnapshot"),
     "FlushOutcome": (".schema", "FlushOutcome"),
     "IngestResult": (".schema", "IngestResult"),
     "MediaAttachmentSnapshot": (".schema", "MediaAttachmentSnapshot"),

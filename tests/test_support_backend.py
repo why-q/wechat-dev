@@ -1362,13 +1362,6 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                         summary="读者储物柜故障",
                         latest_message="储物柜打不开",
                     )
-                    store1.set_active_clarification(
-                        account_id="gh_lib",
-                        reader_id="o_guest",
-                        original_batch_id=None,
-                        original_question="预约",
-                        clarify_prompt="请问预约什么？",
-                    )
 
                     for mid, reader, content in [
                         ("g2", "o_guest", f"「{test_kw}」"),
@@ -1391,10 +1384,9 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                         await pipeline1.process_ingest_side_effects(res, payload)
                     await pipeline1.wait_for_idle(timeout=2.0)
 
-                    # Backdoor command must neither append to open staff case nor consume active clarification.
+                    # Enrollment commands must not append to the open staff case.
                     open_cases = store1.list_staff_cases(status="open")
                     self.assertEqual(len(open_cases[0]["messages"]), 1)
-                    self.assertIsNotNone(store1.get_active_clarification("gh_lib", "o_guest"))
                     store1.close_staff_case(open_cases[0]["case_id"], resolution_note="测试结案")
 
                     for mid, reader, content in [

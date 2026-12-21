@@ -2414,14 +2414,6 @@ class InboxProjectionTests(unittest.TestCase):
                 assert c1.batch is not None
                 now[0] += 4
                 store.flush_due_batches()
-                store.set_active_clarification(
-                    account_id="library",
-                    reader_id=reader,
-                    original_batch_id=c1.batch.batch_id,
-                    original_question="预约",
-                    clarify_prompt="请问您想预约图书还是研讨室？",
-                    now_epoch=now[0],
-                )
                 store.record_outbound_reply(
                     account_id="library",
                     reader_id=reader,
@@ -2433,7 +2425,17 @@ class InboxProjectionTests(unittest.TestCase):
                     now_epoch=now[0] + 0.5,
                 )
 
-                now[0] += 30
+                now[0] += 10
+                other_text = "请问今天几点闭馆？"
+                other = store.ingest_event(
+                    {"to_user": "library", "from_user": reader, "msg_type": "text", "msg_id": "cl-other",
+                     "content": other_text},
+                    classify_message("text", other_text),
+                )
+                assert other.batch is not None
+                store.flush_batch(other.batch.batch_id)
+
+                now[0] += 20
                 c2 = store.ingest_event(
                     {
                         "transport": "cloud",
@@ -2451,7 +2453,6 @@ class InboxProjectionTests(unittest.TestCase):
                 assert c2.batch is not None
                 now[0] += 4
                 store.flush_due_batches()
-                store.consume_active_clarification("library", reader, now_epoch=now[0])
                 store.record_triage_run(
                     batch_id=c2.batch.batch_id,
                     account_id="library",
@@ -2488,7 +2489,11 @@ class InboxProjectionTests(unittest.TestCase):
                     )
                     self.assertEqual([it["seq"] for it in h_cl["items"] if it["is_current"]], [clicked])
 
-                # 2) Clarification -> escalated staff case -> follow-up (full transitive chain)
+                h_other = format_inbox_history_payload(store.get_inbox_message_history(other.seq))  # type: ignore[arg-type]
+                self.assertTrue(h_other["is_new_topic"])
+                self.assertEqual([(it["role"], it["content"]) for it in h_other["items"]], [("reader", other_text)])
+
+                # 2) A clarification followed by escalation remains visible in the case history.
                 now[0] += 200
                 e1 = store.ingest_event(
                     {
@@ -2507,14 +2512,6 @@ class InboxProjectionTests(unittest.TestCase):
                 assert e1.batch is not None
                 now[0] += 4
                 store.flush_due_batches()
-                store.set_active_clarification(
-                    account_id="library",
-                    reader_id=reader,
-                    original_batch_id=e1.batch.batch_id,
-                    original_question="那个刷不开",
-                    clarify_prompt="请问是闸机还是储物柜刷不开？",
-                    now_epoch=now[0],
-                )
                 store.record_outbound_reply(
                     account_id="library",
                     reader_id=reader,
@@ -2544,12 +2541,11 @@ class InboxProjectionTests(unittest.TestCase):
                 assert e2.batch is not None
                 now[0] += 4
                 store.flush_due_batches()
-                store.consume_active_clarification("library", reader, now_epoch=now[0])
                 esc_case = store.create_staff_case(
                     account_id="library",
                     reader_id=reader,
                     summary="闸机刷卡异常",
-                    latest_message="那个刷不开\n补充说明：二楼东侧闸机刷不开校园卡",
+                    latest_message="二楼东侧闸机刷不开校园卡",
                     source_batch_id=e2.batch.batch_id,
                     source_event_seq=e2.seq,
                     now_epoch=now[0] + 0.2,
@@ -3077,7 +3073,7 @@ eval(src);
                 )
                 self.assertIn("alice 确认发送", h1_after["items"][1]["role_label"])
 
-                # 2) Shadow clarify must NOT be re-injected via clarification_states fallback
+                # 2) A shadow clarification draft is not part of the conversation.
                 now[0] += 60
                 m2 = store.ingest_event(
                     {
@@ -3099,14 +3095,6 @@ eval(src);
                     m2.batch.generation,
                     route_stage="ready_for_triage",
                     now_epoch=now[0] + 0.5,
-                )
-                store.set_active_clarification(
-                    account_id="library",
-                    reader_id=reader,
-                    original_batch_id=m2.batch.batch_id,
-                    original_question="预约",
-                    clarify_prompt="影子追问不应出现在历史记录",
-                    now_epoch=now[0] + 1,
                 )
                 store.record_outbound_reply(
                     account_id="library",

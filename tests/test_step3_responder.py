@@ -17,7 +17,6 @@ os.environ.setdefault("WECHAT_TOKEN", "test-only-token")
 
 import relay_receiver
 from support_backend import (
-    DEFAULT_CLARIFY_QUESTION,
     DecisionAnswer,
     DecisionClientError,
     FALLBACK_TEMPLATE_REPLY,
@@ -529,87 +528,70 @@ class Step3OrchestrationTests(unittest.TestCase):
         finally:
             verify_store.close()
 
-    def test_single_clarification_limit_and_preemption_do_not_consume_early(self):
-        class ClarifyDecisionClient:
-            def __init__(self) -> None:
-                self.calls = 0
+    def test_sent_clarification_limits_only_the_same_topic(self):
+        initial, split, unrelated, followup = "预约", "静音舱\n东海岸", "请问那个刷不开", "就是那个"
+        prompts = {initial: "请问您想预约图书还是研讨室？", unrelated: "请问是闸机还是储物柜刷不开？"}
+        answer = "东海岸静音舱请通过图书馆空间预约系统办理。"
+        sent = []
+        now = [1_800_000_000.0]
 
-            def evaluate(self, *, state, questions):
-                from support_backend import DecisionAnswer
-                self.calls += 1
-                q_text = state["question"]
-                if "静音舱" in q_text and "东海岸" in q_text:
-                    return ({"route": DecisionAnswer(choice="public_qa"), "preset_id": DecisionAnswer(choice="none", confidence=0.1)}, 10)
-                return ({"route": DecisionAnswer(choice="clarify", confidence=0.9), "preset_id": DecisionAnswer(choice="none", confidence=0.1)}, 12)
+        def decide(*, state, questions):
+            question = state["question"]
+            context = {split: "clarified", unrelated: "new_topic", followup: "clarified"}.get(question, "standalone")
+            self.assertIn(context, questions["message_context"]["criteria"])
+            return {
+                "route": DecisionAnswer(choice="public_qa" if question == split else "clarify", confidence=0.95),
+                "message_context": DecisionAnswer(choice=context, confidence=0.95),
+            }, 12
 
-        async def slow_tier2_handler_wrap(outcome):
-            return await responder.triage(outcome)
+        decision = Mock(spec=SystemOneClient)
+        decision.evaluate.side_effect = decide
+        knowledge = FakeTier2Responder(lambda q, ctx, allow: Tier2Result(outcome="answered", reply_text=answer))
+        with SupportStore(self.db_path, merge_enabled=False, clock=lambda: now[0]) as store:
+            responder = SupportResponder(
+                store=store, preset_catalog=PresetCatalog([]), decision_client=decision,
+                knowledge_responder=knowledge, clarify_generator=lambda question, _: prompts[question],
+            )
+            pipeline = SupportPipeline(
+                store, auto_reply_enabled=True, auto_reply_allowlist=("reader",), triage_fn=responder.triage,
+                send_text_fn=lambda reader, content: sent.append(content) or {"ok": True},
+            )
+            pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
+                outcome, plan, deliver_reply_fn=pipeline.deliver_reply,
+            )
 
-        class SlowTier2:
-            def query(self, question: str, *, clarification_context: str = "", allow_clarify: bool = True):
-                if "静音舱" in question and "东海岸" in question:
-                    return Tier2Result(
-                        outcome="answered",
-                        reply_text="东海岸静音舱请通过图书馆空间预约系统办理。",
-                        source_url="https://www.lib.stu.edu.cn/article-11.html",
-                        section_title="空间预约",
-                    )
-                return Tier2Result(outcome="need_clarify", clarify_question="请问需要哪方面的详情？")
+            async def run():
+                await pipeline.start()
+                try:
+                    for index, bubbles in enumerate(((initial,), ("静音舱", "东海岸"), (unrelated,), (followup,))):
+                        incoming = [
+                            self._run_question(pipeline, f"c{index}-{part}", "reader", text)
+                            for part, text in enumerate(bubbles)
+                        ]
+                        for event, payload in incoming:
+                            await pipeline.process_ingest_side_effects(event, payload)
+                        await pipeline.wait_for_idle(timeout=2.0)
+                        now[0] += 31 * 60
+                finally:
+                    await pipeline.stop()
 
-        decision = ClarifyDecisionClient()
-        store = SupportStore(self.db_path, merge_enabled=False, max_preempts=2)
-        responder = SupportResponder(
-            store=store,
-            preset_catalog=self.catalog,
-            decision_client=decision,
-            knowledge_responder=SlowTier2(),
-            clarify_generator=lambda q, sys_p: "请问您想预约图书，还是预约静音舱/研讨室等空间？",
-        )
-        pipeline = SupportPipeline(store, auto_reply_enabled=False, triage_fn=slow_tier2_handler_wrap)
-        pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
-            outcome, plan, deliver_reply_fn=pipeline.deliver_reply
-        )
-
-        async def run():
-            await pipeline.start()
-            try:
-                # User 1: asks ambiguous "预约" -> single clarification prompt stored.
-                res1, p1 = self._run_question(pipeline, "c1", "o_c1", "预约")
-                await pipeline.process_ingest_side_effects(res1, p1)
-                await pipeline.wait_for_idle(timeout=2.0)
-                self.assertEqual(store.overview_metrics()["active_clarifications"], 1)
-
-                # User 1 replies with two quick split bubbles ("静音舱" then "东海岸"), exercising preemption.
-                res2, p2 = self._run_question(pipeline, "c2", "o_c1", "静音舱")
-                await pipeline.process_ingest_side_effects(res2, p2)
-                res3, p3 = self._run_question(pipeline, "c3", "o_c1", "东海岸")
-                await pipeline.process_ingest_side_effects(res3, p3)
-                await pipeline.wait_for_idle(timeout=2.0)
-
-                self.assertEqual(store.overview_metrics()["active_clarifications"], 0)
-
-                # User 2: hits clarify ONCE, replies ambiguously again -> hits 1-clarification limit -> Fallback + staff_todo!
-                res4, p4 = self._run_question(pipeline, "c4", "o_c2", "请问一下那个")
-                await pipeline.process_ingest_side_effects(res4, p4)
-                await pipeline.wait_for_idle(timeout=2.0)
-
-                res5, p5 = self._run_question(pipeline, "c5", "o_c2", "就是那个")
-                await pipeline.process_ingest_side_effects(res5, p5)
-                await pipeline.wait_for_idle(timeout=2.0)
-            finally:
-                await pipeline.stop()
-
-        asyncio.run(run())
-        try:
-            runs = list(reversed(store.list_triage_runs(limit=10)))
-            self.assertEqual(runs[0]["stage_path"], "decision_clarify")
-            self.assertEqual(runs[1]["stage_path"], "tier2_short")
-            self.assertIn("东海岸", runs[1]["reply_preview"])
-            self.assertEqual(runs[2]["stage_path"], "decision_clarify")
-            self.assertEqual(runs[3]["stage_path"], "clarify_limit_fallback")
-            self.assertEqual(store.overview_metrics()["open_staff_cases"], 1)
-        finally:
-            store.close()
+            asyncio.run(run())
+            states = [call.kwargs["state"] for call in decision.evaluate.call_args_list]
+            self.assertEqual([state["question"] for state in states], [initial, split, unrelated, followup])
+            self.assertEqual(
+                [turn["content"] for turn in states[-1]["conversation_history"].values() if turn.get("kind") == "clarify"],
+                [prompts[initial], prompts[unrelated]],
+            )
+            self.assertEqual(knowledge.calls, [{"question": split, "clarification_context": "", "allow_clarify": False}])
+            self.assertEqual(
+                [(run["stage_path"], run["clarified_already"]) for run in reversed(store.list_triage_runs())],
+                [("decision_clarify", False), ("tier2_short", True), ("decision_clarify", False), ("clarify_limit_fallback", True)],
+            )
+            first_prompt, grounded_reply, second_prompt, fallback = sent
+            self.assertEqual((first_prompt, second_prompt, fallback), (prompts[initial], prompts[unrelated], FALLBACK_TEMPLATE_REPLY))
+            self.assertIn(answer, grounded_reply)
+            case, = store.list_staff_cases(status="open")
+            self.assertEqual(case["latest_message"], followup)
 
     def test_http_endpoints_triage_runs_and_presets(self):
         token = "step3-http-tok"
@@ -1496,64 +1478,6 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
 
         asyncio.run(scenario())
 
-    def test_get_active_clarification_read_only_when_empty_and_expires_when_due(self):
-        now = [1_764_500_000.0]
-        store = SupportStore(Path(self.tmpdir.name) / "clarify_ro.db", clock=lambda: now[0])
-        try:
-            traced: list[str] = []
-            store._conn.set_trace_callback(traced.append)
-
-            # Empty lookup must NOT execute any write statement.
-            traced.clear()
-            self.assertIsNone(store.get_active_clarification("gh_lib", "o_no_clarify"))
-            self.assertFalse(
-                any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "BEGIN")) for sql in traced),
-                f"unexpected write statements on empty clarification lookup: {traced}",
-            )
-
-            # Active unexpired clarification also avoids writes on read.
-            store.set_active_clarification(
-                account_id="gh_lib",
-                reader_id="o_clarify_1",
-                original_batch_id=None,
-                original_question="怎么预约？",
-                clarify_prompt="请问您想预约座位还是研习室？",
-                ttl_seconds=600.0,
-            )
-            traced.clear()
-            active = store.get_active_clarification("gh_lib", "o_clarify_1")
-            self.assertIsNotNone(active)
-            assert active is not None
-            self.assertEqual(active.status, "awaiting_reply")
-            self.assertFalse(
-                any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "BEGIN")) for sql in traced),
-                f"unexpected write statements on unexpired clarification lookup: {traced}",
-            )
-
-            # Once expired, lookup expires the stale row and returns None.
-            now[0] += 601.0
-            traced.clear()
-            self.assertIsNone(store.get_active_clarification("gh_lib", "o_clarify_1"))
-            self.assertTrue(
-                any("UPDATE clarification_states" in sql for sql in traced),
-                f"expected expiry UPDATE when clarification elapsed: {traced}",
-            )
-            row = store._conn.execute(
-                "SELECT status FROM clarification_states WHERE clarify_id = ?",
-                (active.clarify_id,),
-            ).fetchone()
-            self.assertEqual(row["status"], "expired")
-
-            # Subsequent lookup after expiry is again strictly read-only.
-            traced.clear()
-            self.assertIsNone(store.get_active_clarification("gh_lib", "o_clarify_1"))
-            self.assertFalse(
-                any(sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE", "BEGIN")) for sql in traced),
-            )
-        finally:
-            store._conn.set_trace_callback(None)
-            store.close()
-
     def test_decision_route_emergency_overrides_active_case_and_creates_emergency_case(self):
         from support_backend.decision_client import DecisionAnswer
         from support_backend.filters import EMERGENCY_CONTACT_REPLY, classify_message
@@ -2001,7 +1925,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                         "recent_messages": messages,
                     })
 
-    def test_closed_case_relation_72h_windows_fallback_and_plan_none_consumes_clarification(self):
+    def test_closed_case_relation_72h_windows_and_fallback(self):
         from support_backend.decision_client import DecisionAnswer, DecisionClientError
         from support_backend.filters import classify_message
         from support_backend.schema import FlushOutcome
@@ -2126,23 +2050,15 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertEqual(plan_rep.stage_path, "fallback_case_followup")
             self.assertEqual(plan_rep.target_staff_case_id, replied_case.case_id)
 
-            # 5) apply_committed_plan(plan=None) consumes active clarification so it never hangs open.
-            store.set_active_clarification(
-                account_id="gh_lib",
-                reader_id="o_null_plan",
-                original_batch_id=None,
-                original_question="预约",
-                clarify_prompt="请问预约什么？",
-                ttl_seconds=1800.0,
-            )
-            self.assertIsNotNone(store.get_active_clarification("gh_lib", "o_null_plan"))
+            # A missing plan still sends the reader's question to a librarian.
             res_np = store.ingest_event(
                 {"to_user": "gh_lib", "from_user": "o_null_plan", "msg_type": "text", "msg_id": "np1", "content": "静音舱"},
                 classify_message("text", "静音舱"),
             )
             out_np = FlushOutcome(batch=res_np.batch, event_seqs=(res_np.seq,), route_stage="ready_for_triage")
             asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out_np), None, deliver_reply_fn=fake_deliver))
-            self.assertIsNone(store.get_active_clarification("gh_lib", "o_null_plan"))
+            case, = (row for row in store.list_staff_cases(status="open") if row["reader_id"] == "o_null_plan")
+            self.assertEqual(case["latest_message"], "静音舱")
         finally:
             store.close()
 
@@ -2235,10 +2151,15 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             self.assertFalse(plan1.allow_closed_case_reopen)
             asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out1), plan1, deliver_reply_fn=fake_deliver))
             self.assertEqual(delivered[-1]["content"], "请问您想预约图书还是研习室空间？")
-            self.assertIsNotNone(store.get_active_clarification("gh_lib", "o_nt_clarify"))
+            store.record_outbound_reply(
+                account_id="gh_lib", reader_id="o_nt_clarify", trigger_kind="clarify",
+                trigger_ref_id=res1.batch.batch_id, content=delivered[-1]["content"],
+                delivery_mode="direct_https", status="sent",
+            )
             assert_closed_case_untouched(case_clarify)
 
-            # 2) clarify_limit_fallback on Turn 2 + new_topic must create a NEW staff case, NOT reopen closed case.
+            # 2) Same clarification topic, unrelated to the closed case: create a new case.
+            next_answers["message_context"] = DecisionAnswer(choice="clarified", confidence=0.95)
             res2 = store.ingest_event(
                 {"to_user": "gh_lib", "from_user": "o_nt_clarify", "msg_type": "text", "msg_id": "nt_c2", "content": "就是那个"},
                 classify_message("text", "就是那个"),
@@ -2437,7 +2358,6 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 self.assertFalse(plan.allow_closed_case_reopen)
                 asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out), plan, deliver_reply_fn=fake_deliver))
                 self.assertEqual(delivered, [])
-                self.assertIsNone(store.get_active_clarification("gh_lib", reader_id))
                 assert_closed_untouched(closed_id)
                 active_snap = store.get_staff_case_with_messages(active_id)
                 assert active_snap is not None
@@ -2480,7 +2400,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_turn2_clarification_synthetic_prefix_never_hijacks_closed_case_on_timeout_or_low_conf(self):
+    def test_followups_after_clarification_match_closed_cases_on_current_text(self):
         from support_backend.decision_client import DecisionAnswer, DecisionClientError
         from support_backend.filters import classify_message
         from support_backend.schema import FlushOutcome
@@ -2493,35 +2413,35 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             clock=lambda: now[0],
         )
         try:
+            closed_at = now[0]
+            now[0] += 12 * 3600
+
             def seed_closed_and_clarify(reader_id: str, *, orig_q: str) -> int:
                 closed_case = store.create_staff_case(
-                    account_id="gh_lib",
-                    reader_id=reader_id,
-                    summary="借阅证刷闸机失败",
-                    latest_message="我的借阅证刷闸机失败进不去",
+                    account_id="gh_lib", reader_id=reader_id, summary="借阅证刷闸机失败",
+                    latest_message="我的借阅证刷闸机失败进不去", now_epoch=closed_at,
                 )
                 store.close_staff_case(
-                    closed_case.case_id,
-                    resolution_note="已重置借阅证门禁权限",
-                    closed_by="lib_staff",
+                    closed_case.case_id, resolution_note="已重置借阅证门禁权限",
+                    closed_by="lib_staff", now_epoch=closed_at,
                 )
-                store.set_active_clarification(
-                    account_id="gh_lib",
-                    reader_id=reader_id,
-                    original_batch_id=None,
-                    original_question=orig_q,
-                    clarify_prompt="请问具体想咨询哪项业务？",
-                    ttl_seconds=1800.0,
-                    now_epoch=now[0] + 12 * 3600.0,
+                original = store.ingest_event(
+                    {"to_user": "gh_lib", "from_user": reader_id, "msg_type": "text", "msg_id": f"original-{reader_id}",
+                     "content": orig_q},
+                    classify_message("text", orig_q),
+                )
+                batch = original.batch
+                store.commit_batch_generation(batch.batch_id, batch.generation, route_stage="ready_for_triage")
+                store.record_outbound_reply(
+                    account_id="gh_lib", reader_id=reader_id, trigger_kind="clarify", trigger_ref_id=batch.batch_id,
+                    content="请问具体想咨询哪项业务？", delivery_mode="direct_https", status="sent",
                 )
                 return closed_case.case_id
 
             case_timeout = seed_closed_and_clarify("o_t2_to", orig_q="预约")
             case_lowconf_new = seed_closed_and_clarify("o_t2_lc_new", orig_q="预约")
             case_lowconf_real = seed_closed_and_clarify("o_t2_lc_real", orig_q="那个进不去")
-
-            # Advance 12h (inside 72h closed window; clarification still active).
-            now[0] += 12 * 3600.0 + 30.0
+            now[0] += 30
 
             mode: dict[str, object] = {"kind": "timeout", "answers": {}}
 
@@ -2555,8 +2475,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                     ["我的借阅证刷闸机失败进不去", "已重置借阅证门禁权限"],
                 )
 
-            # 1) Turn-2 clarification + Decision Model timeout -> Layer 2 rejects "研习室座位" against closed case,
-            #    so Tier 2 fallback must NOT hijack closed case via synthetic "补充说明".
+            # 1) After a model timeout, an unrelated follow-up must not reopen the closed case.
             res1 = store.ingest_event(
                 {"to_user": "gh_lib", "from_user": "o_t2_to", "msg_type": "text", "msg_id": "t2_to_1", "content": "研习室座位"},
                 classify_message("text", "研习室座位"),
@@ -2572,15 +2491,16 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             to_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_t2_to"]
             self.assertEqual(len(to_open), 1)
             self.assertNotEqual(to_open[0]["case_id"], case_timeout)
-            self.assertIn("研习室座位", to_open[0]["latest_message"])
+            self.assertEqual(to_open[0]["latest_message"], "研习室座位")
+            self.assertEqual(tier2.calls[-1]["question"], "研习室座位")
 
-            # 2) Turn-2 clarification + low-confidence new_topic on clarify_limit_fallback:
-            #    must match on reader's actual text ("研习室座位"), NOT synthetic "补充说明", so closed case stays untouched.
+            # 2) A clarification limit fallback keeps an unrelated closed case untouched.
             mode["kind"] = "ok"
             mode["answers"] = {
                 "route": DecisionAnswer(choice="clarify", confidence=0.80),
                 "preset_id": DecisionAnswer(choice="none", confidence=0.95),
                 "case_relation": DecisionAnswer(choice="new_topic", confidence=0.45),
+                "message_context": DecisionAnswer(choice="clarified", confidence=0.95),
             }
             res2 = store.ingest_event(
                 {"to_user": "gh_lib", "from_user": "o_t2_lc_new", "msg_type": "text", "msg_id": "t2_lc_1", "content": "研习室座位"},
@@ -2597,10 +2517,9 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             lc_new_open = [c for c in store.list_staff_cases(status="open") if c["reader_id"] == "o_t2_lc_new"]
             self.assertEqual(len(lc_new_open), 1)
             self.assertNotEqual(lc_new_open[0]["case_id"], case_lowconf_new)
-            self.assertIn("预约\n补充说明：研习室座位", lc_new_open[0]["latest_message"])
+            self.assertEqual(lc_new_open[0]["latest_message"], "研习室座位")
 
-            # 3) Turn-2 clarification + low-confidence new_topic where actual Turn-2 text genuinely matches closed case:
-            #    reopens the closed case and preserves full combined question in staff_case_messages.
+            # 3) A genuine match reopens the old case and appends only the actual follow-up.
             mode["answers"] = {
                 "route": DecisionAnswer(choice="staff_action", confidence=0.88),
                 "preset_id": DecisionAnswer(choice="none", confidence=0.95),
@@ -2619,7 +2538,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
             reopened = store.get_staff_case_with_messages(case_lowconf_real)
             assert reopened is not None
             self.assertEqual(reopened["status"], "open")
-            self.assertEqual(reopened["messages"][-1]["content"], "那个进不去\n补充说明：借阅证刷闸机还是失败")
+            self.assertEqual(reopened["messages"][-1]["content"], "借阅证刷闸机还是失败")
         finally:
             store.close()
 

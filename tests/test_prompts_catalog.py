@@ -195,31 +195,32 @@ class PromptCatalogTests(unittest.TestCase):
                 "applicability": "咨询借阅册数、天数及续借次数与操作",
             },
         ]
-        for clarified_already in (False, True):
+        for has_clarification_history in (False, True):
             for has_active_case in (False, True):
                 with self.subTest(
-                    clarified_already=clarified_already,
+                    has_clarification_history=has_clarification_history,
                     has_active_case=has_active_case,
                 ):
                     rendered_q = catalog.render_tier1_decision_questions(
                         presets=sample_presets,
-                        clarified_already=clarified_already,
+                        has_clarification_history=has_clarification_history,
                         has_active_case=has_active_case,
                     )
                     expected_route_criteria = {
                         "emergency": "读者正在经历或目击馆内真实突发安全、消防、医疗、治安或人身受困事件（如起火、漏电、爆管漏水、有人晕倒受伤、人身被反锁在馆内/电梯出不去）；查找消防/急救/安全类图书或论文、询问急救箱位置、储物柜/书包被锁或门禁卡/账号锁定一律不算 emergency。",
                         "public_qa": "公开信息咨询、借还续借预约/开闭馆规则查询或通用功能排障；只要业务意图明确（未说明校区或图书类别时默认按常规普通规则理解），直接匹配预设或进 Tier 2 检索，不要轻易反问澄清。",
-                        "clarify": (
-                            "已澄清过一次仍缺少核心业务意图（调用方将按单次澄清上限转 Fallback 待办）。"
-                            if clarified_already
-                            else "仅当留言过于简略或存在根本歧义（例如只发「预约」「办证」「那个用不了」），不追问就无法判断对应哪种馆内业务时才选。"
-                        ),
+                        "clarify": "仅当留言过于简略或存在根本歧义（例如只发「预约」「办证」「那个用不了」），不追问就无法判断对应哪种馆内业务时才选。",
                         "staff_action": SYSTEM_PROMPT_MAP["tier1_decision"].default_extra_meta["route_criteria"]["staff_action"],
                         "feedback": "读者提出具体的图书馆服务、环境、设施、活动改进建议、合理期许或表扬肯定（即使未出现「建议」「反馈」字样，或采用「不知道有没有机会……」「希望能……」等委婉语气，只要核心是建议或表扬而非业务规则咨询或现时故障投诉，即选此项）；购书荐购选 public_qa，要求人工核查个人记录/现场处置占座噪音或报错故障选 staff_action。",
                         "greeting": "读者仅打招呼、问候或试探客服是否在线（如「早上好」「老师好」「图书馆你好」「请问有人在吗」），不含具体业务咨询、反馈或投诉。",
                         "vague_complaint": SYSTEM_PROMPT_MAP["tier1_decision"].default_extra_meta["route_criteria"]["vague_complaint"],
                         "unknown": "无明确语义、纯闲聊、或完全超出图书馆服务与资源范围（非问候、非馆内体验抱怨）。",
                     }
+                    if has_clarification_history:
+                        expected_route_criteria["clarify"] += (
+                            " 仅当本轮与历史追问属于同一问题时，另适用："
+                            "已澄清过一次仍缺少核心业务意图（调用方将按单次澄清上限转 Fallback 待办）。"
+                        )
                     expected_q: dict[str, dict[str, object]] = {
                         "route": {
                             "type": "choice",
@@ -264,7 +265,6 @@ class PromptCatalogTests(unittest.TestCase):
         # 2. Exact byte-for-byte parity for Tier 1 chat wrapper against llm_client._build_chat_decision_prompts.
         questions_for_wrapper = catalog.render_tier1_decision_questions(
             presets=sample_presets,
-            clarified_already=False,
             has_active_case=True,
         )
         legacy_sys_prompt, _ = llm_client._build_chat_decision_prompts(
@@ -901,7 +901,7 @@ class PromptCatalogTests(unittest.TestCase):
             )
             self.assertEqual(
                 modified.render_tier1_decision_questions(
-                    presets=[], clarified_already=False, has_active_case=False
+                    presets=[], has_active_case=False
                 )["route"]["instructions"],
                 "自定义路由指令。",
             )

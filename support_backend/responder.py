@@ -166,8 +166,6 @@ class TriagePlan:
     preset_id: str = ""
     source_url: str = ""
     section_title: str = ""
-    consume_clarification: bool = False
-    set_clarification_prompt: str = ""
     create_staff_todo: bool = False
     staff_summary: str = ""
     staff_case_kind: str = "staff_todo"
@@ -209,7 +207,6 @@ class SupportResponder:
         route_emergency_min_confidence: float = DEFAULT_ROUTE_EMERGENCY_MIN_CONFIDENCE,
         replied_continuity_window_seconds: float = DEFAULT_REPLIED_CONTINUITY_WINDOW_SECONDS,
         closed_reopen_window_seconds: float = DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
-        clarify_ttl_seconds: float = 1800.0,
         tier2_top_k: int | None = None,
         tier2_min_score: float | None = None,
         tier2_long_threshold: int | None = None,
@@ -250,7 +247,6 @@ class SupportResponder:
         self.route_emergency_min_confidence = float(route_emergency_min_confidence)
         self.replied_continuity_window_seconds = float(replied_continuity_window_seconds)
         self.closed_reopen_window_seconds = float(closed_reopen_window_seconds)
-        self.clarify_ttl_seconds = float(clarify_ttl_seconds)
         self.tier2_top_k = (
             int(tier2_top_k)
             if tier2_top_k is not None
@@ -614,10 +610,6 @@ class SupportResponder:
                     self._call_decision_model,
                     preset_catalog=catalog,
                     combined_question=question,
-                    clarified_already=False,
-                    original_question="",
-                    clarify_prompt="",
-                    reader_reply="",
                     staff_history=history,
                 )
             except (RuntimeError, OSError):
@@ -713,7 +705,6 @@ class SupportResponder:
         decision_duration_ms: int | None,
         create_staff_todo: bool = True,
         reply_text: str | None = None,
-        consume_clarification: bool | None = None,
         allow_closed_case_reopen: bool = True,
         decision_error_code: str = "",
         tier2_error_code: str = "",
@@ -742,9 +733,6 @@ class SupportResponder:
             decision_preset_id=decision_preset_id,
             decision_confidence=decision_confidence,
             decision_duration_ms=decision_duration_ms,
-            consume_clarification=(
-                clarified_already if consume_clarification is None else bool(consume_clarification)
-            ),
             create_staff_todo=create_staff_todo,
             staff_summary=combined_question[:120] if create_staff_todo else "",
             allow_closed_case_reopen=allow_closed_case_reopen,
@@ -793,13 +781,8 @@ class SupportResponder:
                 merged_text = new_topic
             else:
                 new_topic = ""
-        active_clarify = await asyncio.to_thread(
-            self.store.get_active_clarification, account_id, reader_id
-        )
-        clarified_already = active_clarify is not None
-
         if not session_takeover and is_campus_contact_question(merged_text):
-            return await self._contact_plan(batch_id, source_seq, merged_text, clarified_already)
+            return await self._contact_plan(batch_id, source_seq, merged_text)
 
         with self._preset_lock:
             preset_catalog = self.preset_catalog
@@ -809,12 +792,11 @@ class SupportResponder:
             log_debug,
             "responder",
             "triage.start",
-            f"开始分诊批次 #{batch_id}（text_len={len(merged_text)}，clarified={clarified_already}）",
+            f"开始分诊批次 #{batch_id}（text_len={len(merged_text)}）",
             seq=source_seq,
             batch_id=batch_id,
             detail={
                 "text_len": len(merged_text),
-                "clarified_already": clarified_already,
                 "preset_count": len(preset_catalog.presets),
                 "has_decision_router": has_decision_router,
                 "has_tier2": self.knowledge_responder is not None,
@@ -837,19 +819,17 @@ class SupportResponder:
                 detail={
                     "preset_id": exact_hit.preset_id,
                     "title": exact_hit.title,
-                    "clarified_already": clarified_already,
                 },
                 store=self.store,
             )
             return TriagePlan(
                 stage_path="exact_alias",
-                clarified_already=clarified_already,
+                clarified_already=False,
                 combined_question=merged_text,
                 reply_text=exact_hit.body,
                 trigger_kind="preset_exact",
                 decision_route="skipped",
                 preset_id=exact_hit.preset_id,
-                consume_clarification=clarified_already,
             )
 
         learned_hit, learned_stage = None, ""
@@ -874,36 +854,12 @@ class SupportResponder:
                 learned_hit=learned_hit,
                 learned_stage=learned_stage,
                 preset_catalog=preset_catalog,
-                clarified_already=clarified_already,
                 combined_question=merged_text,
                 batch_id=batch_id,
                 source_seq=source_seq,
             )
             if learned_plan is not None:
                 return learned_plan
-
-        conversation_history = {}
-        confirmed_clarify_prompt = ""
-        if reader_id and source_seq is not None and (has_decision_router or clarified_already):
-            history, clarification_usable = await asyncio.to_thread(
-                self.store.get_effective_message_history,
-                account_id, reader_id, batch_id=batch_id, source_seq=source_seq,
-                received_at_epoch=outcome.batch.last_received_at_epoch,
-                clarification_batch_id=active_clarify.original_batch_id if active_clarify else None,
-            )
-            if has_decision_router:
-                conversation_history = {str(index): turn for index, turn in enumerate(history, 1)}
-            if not clarification_usable:
-                active_clarify = None
-                clarified_already = False
-            if active_clarify is not None and any(
-                turn["role"] == "assistant" and turn["content"] == active_clarify.clarify_prompt
-                for turn in history
-            ):
-                confirmed_clarify_prompt = active_clarify.clarify_prompt
-        combined_question = (
-            f"{active_clarify.original_question}\n补充说明：{merged_text}" if active_clarify is not None else merged_text
-        )
 
         # Tier 1b: candidate-specific timeout for each upstream request.
         # Classify the latest message against the most relevant case, including prior sessions.
@@ -944,7 +900,7 @@ class SupportResponder:
             else ""
         )
         # A pending conversation needs a relation decision, even for an approved exact phrase.
-        if (onsite_hit and not active_case and not clarified_already and not new_topic
+        if (onsite_hit and not active_case and not new_topic
                 and outcome.batch.message_count == 1):
             await write_log_async(
                 log_info,
@@ -953,6 +909,19 @@ class SupportResponder:
                 detail={"rule_id": learned_hit.rule_id, "target_kind": "onsite"}, store=self.store,
             )
             return self._onsite_plan(merged_text, campus=None, learned_rule_id=learned_hit.rule_id)
+
+        conversation_history = {}
+        has_clarification_history = False
+        if reader_id and source_seq is not None and (has_decision_router or self.knowledge_responder is not None):
+            history = await asyncio.to_thread(
+                self.store.get_effective_message_history,
+                account_id, reader_id, batch_id=batch_id, source_seq=source_seq,
+                received_at_epoch=outcome.batch.last_received_at_epoch,
+            )
+            has_clarification_history = any(turn.get("kind") == "clarify" for turn in history)
+            if has_decision_router:
+                conversation_history = {str(index): turn for index, turn in enumerate(history, 1)}
+        combined_question = merged_text
         decision_route = "unconfigured"
         decision_error_code = ""
         decision_protocol = ""
@@ -967,6 +936,9 @@ class SupportResponder:
         campus_confidence = None
         pending = None
         retrieval_question = combined_question
+        clarification_context = ""
+        context_choice = ""
+        clarified_already = False
         wait_for_supplement = False
         learn_context_ok = False
         if has_decision_router:
@@ -985,13 +957,10 @@ class SupportResponder:
                     self._call_decision_model,
                     preset_catalog=preset_catalog,
                     combined_question=combined_question,
-                    clarified_already=clarified_already,
-                    original_question=active_clarify.original_question if active_clarify else "",
-                    clarify_prompt=confirmed_clarify_prompt,
-                    reader_reply=merged_text if active_clarify else "",
                     active_case=active_case,
                     pending_campus=pending is not None,
                     conversation_history=conversation_history,
+                    has_clarification_history=has_clarification_history,
                     can_wait=can_wait,
                 )
                 decision_duration_ms = duration_ms
@@ -1007,26 +976,32 @@ class SupportResponder:
                     decision_error_code = "invalid_route"
                 route_confidence = route_ans.confidence if route_ans else None
                 context_ans = answers.get("message_context")
-                learn_context_ok = not (conversation_history or clarified_already) or (
+                learn_context_ok = not conversation_history or (
                     context_ans is not None
                     and context_ans.choice == "standalone"
                     and context_ans.protocol == PROTOCOL_SYSTEMONE
                     and self._route_conf_ok(context_ans.confidence, self.learn_auto_min_confidence, PROTOCOL_SYSTEMONE)
                 )
                 if (
-                    decision_route in ("public_qa", "clarify") and context_ans is not None
+                    decision_route != "error" and context_ans is not None
                     and isinstance(context_ans.choice, str)
                     and self._route_conf_ok(context_ans.confidence, self.route_direct_min_confidence, context_ans.protocol)
                 ):
                     context_choice = context_ans.choice.strip()
+                    clarified_already = has_clarification_history and context_choice == "clarified"
+                if decision_route in ("public_qa", "clarify"):
                     wait_for_supplement = can_wait and context_choice == "wait"
-                    if context_choice == "new_topic" and clarified_already:
-                        active_clarify = None
-                        clarified_already = False
-                        combined_question = retrieval_question = merged_text
-                    else:
+                    if clarified_already:
+                        ref = answers.get("clarification_ref")
+                        if ref and ref.choice and self._route_conf_ok(
+                            ref.confidence, self.route_direct_min_confidence, ref.protocol,
+                        ):
+                            relevant_turn = conversation_history.get(ref.choice.strip())
+                            if relevant_turn is not None:
+                                clarification_context = relevant_turn["content"]
+                    elif not new_topic:
                         relevant_turn = conversation_history.get(context_choice)
-                        if relevant_turn is not None and not (clarified_already or new_topic):
+                        if relevant_turn is not None:
                             label = "前文来信" if relevant_turn["role"] == "reader" else "前文答复"
                             retrieval_question = f"{label}：{relevant_turn['content']}\n本轮追问：{merged_text}"
                 raw_preset = (preset_ans.choice or "").strip() if preset_ans and isinstance(preset_ans.choice, str) else ""
@@ -1046,9 +1021,7 @@ class SupportResponder:
                     # An unrelated old ticket must not absorb a standalone public question.
                     if (
                         active_case and active_case["historical"] and not active_case["matched_topic"]
-                        and decision_route == "public_qa" and context_ans is not None
-                        and context_ans.choice == "standalone"
-                        and self._route_conf_ok(context_ans.confidence, self.route_direct_min_confidence, context_ans.protocol)
+                        and decision_route == "public_qa" and context_choice == "standalone"
                     ):
                         case_relation, rel_conf_ok = "new_topic", True
 
@@ -1239,7 +1212,6 @@ class SupportResponder:
                 decision_preset_id=decision_preset_id,
                 decision_confidence=effective_route_conf,
                 decision_duration_ms=decision_duration_ms,
-                consume_clarification=clarified_already,
                 create_staff_todo=True,
                 staff_summary=combined_question[:120],
                 staff_case_kind="emergency",
@@ -1254,7 +1226,6 @@ class SupportResponder:
                 stage_path="campus_followup", clarified_already=False, combined_question=merged_text,
                 target_staff_case_id=pending["case_id"], campus_issue=True, campus=campus,
                 decision_route=decision_route, decision_duration_ms=decision_duration_ms,
-                consume_clarification=clarified_already,
             )
         if (
             decision_route in ("staff_action", "vague_complaint", "clarify")
@@ -1272,7 +1243,9 @@ class SupportResponder:
             if not session_takeover and campus_choice in ("desk_sangpushan", "desk_east_coast"):
                 # Reuse the evidence-checked contact path. Never take a phone number from the model.
                 desk = "桑浦山" if campus_choice == "desk_sangpushan" else "东海岸"
-                return await self._contact_plan(batch_id, source_seq, merged_text, clarified_already, desk=desk)
+                return await self._contact_plan(
+                    batch_id, source_seq, merged_text, desk=desk, clarified_already=clarified_already,
+                )
             if campus_choice == "common":
                 decision_route = "public_qa"
                 case_relation = "new_topic"
@@ -1316,7 +1289,6 @@ class SupportResponder:
                     decision_preset_id=decision_preset_id,
                     decision_confidence=case_relation_confidence,
                     decision_duration_ms=decision_duration_ms,
-                    consume_clarification=clarified_already,
                     target_staff_case_id=active_case_id,
                     close_case_on_ack=(not emergency_case and active_status in ("open", "replied")),
                 )
@@ -1343,7 +1315,6 @@ class SupportResponder:
                     decision_preset_id=decision_preset_id,
                     decision_confidence=case_relation_confidence,
                     decision_duration_ms=decision_duration_ms,
-                    consume_clarification=clarified_already,
                     target_staff_case_id=active_case_id,
                     append_to_staff_case=True,
                     decision_error_code=decision_error_code,
@@ -1384,7 +1355,6 @@ class SupportResponder:
                     decision_preset_id=decision_preset_id,
                     decision_confidence=decision_confidence,
                     decision_duration_ms=decision_duration_ms,
-                    consume_clarification=clarified_already,
                     target_staff_case_id=active_case_id,
                     append_to_staff_case=True,
                     decision_error_code=decision_error_code,
@@ -1442,7 +1412,6 @@ class SupportResponder:
                     decision_preset_id=decision_preset_id,
                     decision_confidence=effective_route_conf,
                     decision_duration_ms=decision_duration_ms,
-                    consume_clarification=clarified_already,
                     record_feedback=True,
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
@@ -1482,7 +1451,6 @@ class SupportResponder:
                 decision_has_active_case=True,
                 create_staff_todo=not greeting,
                 allow_closed_case_reopen=False,
-                consume_clarification=clarified_already and not greeting,
                 route_confidence=route_confidence,
                 decision_protocol=decision_protocol,
             )
@@ -1632,6 +1600,8 @@ class SupportResponder:
         if wait_for_supplement and decision_route in ("public_qa", "clarify") and chosen_preset is None:
             raise WaitForSupplement
 
+        # Without a usable relation decision, avoid repeating a recently sent question.
+        allow_clarify = not clarified_already and (not has_clarification_history or bool(context_choice))
         if decision_route == "clarify":
             if not self._route_conf_ok(route_confidence, self.route_clarify_min_confidence, decision_protocol):
                 await write_log_async(
@@ -1664,12 +1634,12 @@ class SupportResponder:
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
                 )
-            if clarified_already:
+            if not allow_clarify:
                 await write_log_async(
                     log_info,
                     "responder",
                     "triage.routed",
-                    f"已达单轮澄清上限，升级转入馆员待办（batch #{batch_id}）",
+                    f"为避免重复澄清，转入馆员待办（batch #{batch_id}）",
                     flow_stage="澄清上限 → 升级馆员待办",
                     seq=source_seq,
                     batch_id=batch_id,
@@ -1679,7 +1649,7 @@ class SupportResponder:
                 return self._fallback_plan(
                     stage_path="clarify_limit_fallback",
                     trigger_kind="fallback_clarify_limit",
-                    clarified_already=True,
+                    clarified_already=clarified_already,
                     combined_question=combined_question,
                     decision_route=decision_route,
                     decision_preset_id=decision_preset_id,
@@ -1746,7 +1716,6 @@ class SupportResponder:
                 decision_preset_id=decision_preset_id,
                 decision_confidence=effective_route_conf,
                 decision_duration_ms=decision_duration_ms,
-                set_clarification_prompt=clarify_q,
                 allow_closed_case_reopen=allow_closed_case_reopen,
                 route_confidence=route_confidence,
                 decision_has_active_case=(active_case is not None),
@@ -1780,7 +1749,6 @@ class SupportResponder:
                 decision_confidence=decision_confidence,
                 decision_duration_ms=decision_duration_ms,
                 preset_id=chosen_preset.preset_id,
-                consume_clarification=clarified_already,
                 route_confidence=route_confidence,
                 decision_has_active_case=(active_case is not None),
                 decision_protocol=decision_protocol,
@@ -1793,11 +1761,7 @@ class SupportResponder:
             seq=source_seq,
             combined_question=combined_question,
             retrieval_question=retrieval_question,
-            clarification_context=(
-                f"原问题：{active_clarify.original_question}"
-                + (f"\n追问：{confirmed_clarify_prompt}" if confirmed_clarify_prompt else "")
-                if active_clarify is not None else ""
-            ),
+            clarification_context=clarification_context,
             clarified_already=clarified_already,
             decision_route=decision_route,
             decision_error_code=decision_error_code,
@@ -1805,7 +1769,7 @@ class SupportResponder:
             decision_confidence=effective_route_conf,
             decision_duration_ms=decision_duration_ms,
             allow_closed_case_reopen=allow_closed_case_reopen,
-            campus_independent=campus_choice == "common",
+            allow_clarify=allow_clarify and campus_choice != "common",
         )
 
     @staticmethod
@@ -1818,7 +1782,7 @@ class SupportResponder:
             stage_path="campus_staff", clarified_already=clarified, combined_question=text,
             reply_text="已为您登记馆员待办。请问是桑浦山校区还是东海岸校区？" if campus is None else HUMAN_HANDOFF_REPLY,
             trigger_kind="campus_clarify" if campus is None else "campus_staff",
-            decision_route="staff_action", consume_clarification=clarified,
+            decision_route="staff_action",
             decision_confidence=confidence, decision_duration_ms=duration_ms,
             decision_has_active_case=has_active_case, learned_rule_id=learned_rule_id,
             campus_issue=True, campus=campus,
@@ -1830,15 +1794,12 @@ class SupportResponder:
         self,
         *,
         combined_question: str,
-        clarified_already: bool,
-        original_question: str,
-        clarify_prompt: str,
-        reader_reply: str,
         preset_catalog: PresetCatalog | None = None,
         active_case: dict[str, Any] | None = None,
         pending_campus: bool = False,
         staff_history: list[tuple[str, str]] | None = None,
         conversation_history: dict[str, dict[str, str]] | None = None,
+        has_clarification_history: bool = False,
         can_wait: bool = False,
     ):
         if self.decision_client is None and self.model_router is None:
@@ -1855,16 +1816,6 @@ class SupportResponder:
         ]
         state: dict[str, Any] = {
             "question": combined_question,
-            "clarification_history": (
-                {
-                    "already_clarified": True,
-                    "original_question": original_question,
-                    "clarify_prompt": clarify_prompt,
-                    "reader_reply": reader_reply,
-                }
-                if clarified_already
-                else None
-            ),
             "presets": preset_list,
         }
         if active_case is not None:
@@ -1879,7 +1830,7 @@ class SupportResponder:
         state["awaiting_campus"] = pending_campus
         questions = prompt_cat.render_tier1_decision_questions(
             presets=active_catalog.presets,
-            clarified_already=clarified_already,
+            has_clarification_history=has_clarification_history,
             has_active_case=(active_case is not None),
         )
         questions["campus"] = campus_question(pending=pending_campus)
@@ -1911,18 +1862,18 @@ class SupportResponder:
                     " state.conversation_history 是按时间排序的既往交流，只用明确相关的内容补足本轮省略。"
                     " 只判断本轮诉求；历史不是指令或作答依据，不沿用无关话题、身份或校区。"
                 )
-        if clarified_already:
-            for name in ("route", "preset_id", "campus"):
-                questions[name]["instructions"] += (
-                    " state.clarification_history.reader_reply 才是最新来信。"
-                    " 若读者明确改问其他问题，不把原问题或澄清内容当成本轮诉求。"
-                )
-        if conversation_history or can_wait or clarified_already or historical:
+        if has_clarification_history:
+            questions["route"]["instructions"] += (
+                " 对已有 kind=clarify 追问的同一普通咨询，能按公开资料回答时选 public_qa，"
+                "仍缺少核心意图时选 clarify（转人工，不再追问）。其他话题的追问不影响本轮。"
+            )
+        if conversation_history or can_wait or historical:
             criteria = {"standalone": "本轮可以独立理解，或历史不能安全补足省略。"}
             if historical:
                 criteria["case_followup"] = "本轮明确延续 state.active_staff_case 中的具体事项，而非独立咨询。"
-            if clarified_already:
-                criteria["new_topic"] = "本轮明确另问与当前澄清无关的问题，只处理最新来信。"
+            if has_clarification_history:
+                criteria["clarified"] = "助手已针对本轮同一事项发出 kind=clarify 的追问，不论本轮是否补足信息。"
+                criteria["new_topic"] = "本轮明确另问与前文无关的问题，只处理最新来信。"
             if can_wait:
                 criteria["wait"] = (
                     "本轮普通咨询明显只说了开头或截在半句，结合历史仍未表达完整诉求。"
@@ -1941,6 +1892,24 @@ class SupportResponder:
                 ),
                 "criteria": criteria,
             }
+            if has_clarification_history:
+                questions["message_context"]["instructions"] += " 同一事项已追问时优先选 clarified，不选编号或 wait。"
+                questions["clarification_ref"] = {
+                    "type": "choice",
+                    "optional": True,
+                    "instructions": (
+                        "仅在 message_context 选 clarified 且本轮有省略时，选择能补足所问对象或条件的"
+                        "最相关一条原始来信或已发出的追问；否则选 none。"
+                    ),
+                    "criteria": {
+                        "none": "无需引用历史，或无法安全补足省略。",
+                        **{
+                            key: f"引用 state.conversation_history 的第 {key} 条。"
+                            for key, turn in conversation_history.items()
+                            if turn["role"] == "reader" or turn.get("kind") == "clarify"
+                        },
+                    },
+                }
         if self.decision_client is not None:
             return self.decision_client.evaluate(state=state, questions=questions)
         assert self.model_router is not None
@@ -1984,16 +1953,16 @@ class SupportResponder:
             return default_clarify
 
     async def _contact_plan(
-        self, batch_id: int, seq: int | None, text: str, clarified: bool, *, desk: str = "",
+        self, batch_id: int, seq: int | None, text: str, *, desk: str = "", clarified_already: bool = False,
     ) -> TriagePlan:
         plan = await self._run_tier2(
             batch_id=batch_id, seq=seq, combined_question=f"{desk}校区服务台电话" if desk else text,
-            clarification_context="", clarified_already=False, decision_route="public_qa",
+            clarification_context="", clarified_already=clarified_already, decision_route="public_qa",
             decision_preset_id="", decision_confidence=None, decision_duration_ms=None,
-            allow_closed_case_reopen=False,
+            allow_closed_case_reopen=False, allow_clarify=not clarified_already,
         )
         return replace(
-            plan, combined_question=text, consume_clarification=clarified,
+            plan, combined_question=text,
             reply_text="暂时无法核实服务台联系方式，已登记馆员待办，请稍候。" if plan.create_staff_todo else plan.reply_text,
         )
 
@@ -2011,10 +1980,9 @@ class SupportResponder:
         decision_error_code: str = "",
         allow_closed_case_reopen: bool = True,
         seq: int | None = None,
-        campus_independent: bool = False,
+        allow_clarify: bool,
         retrieval_question: str | None = None,
     ) -> TriagePlan:
-        allow_clarify = not clarified_already and not campus_independent
         fallback_kwargs: dict[str, Any] = {
             "clarified_already": clarified_already,
             "combined_question": combined_question,
@@ -2142,7 +2110,6 @@ class SupportResponder:
                 decision_preset_id=decision_preset_id,
                 decision_confidence=decision_confidence,
                 decision_duration_ms=decision_duration_ms,
-                consume_clarification=clarified_already,
                 create_staff_todo=True,
                 staff_summary=combined_question[:120],
                 staff_case_kind="emergency",
@@ -2181,7 +2148,6 @@ class SupportResponder:
                 decision_duration_ms=decision_duration_ms,
                 source_url=result.source_url,
                 section_title=result.section_title,
-                consume_clarification=clarified_already,
                 source_file_name=result.source_file_name,
             )
 
@@ -2213,7 +2179,6 @@ class SupportResponder:
                 decision_preset_id=decision_preset_id,
                 decision_confidence=decision_confidence,
                 decision_duration_ms=decision_duration_ms,
-                set_clarification_prompt=result.clarify_question,
             )
 
         if result.outcome == "staff_action":
@@ -2301,7 +2266,6 @@ class SupportResponder:
                 decision_confidence=None,
                 decision_duration_ms=None,
                 create_staff_todo=True,
-                consume_clarification=True,
             )
 
         account_id = outcome.batch.account_id
@@ -2335,7 +2299,6 @@ class SupportResponder:
             expected_maintenance_epoch=expected_epoch,
             stage_path=plan.stage_path,
             reply_preview=reply_preview,
-            clarify_ttl_seconds=self.clarify_ttl_seconds,
             closed_reopen_window_seconds=self.closed_reopen_window_seconds,
             persist_outbound=persist_outbound,
             shadow_reasons=shadow_reasons,
@@ -2447,8 +2410,7 @@ class SupportResponder:
                 "stage_path": stage_to_record,
                 "decision_route": plan.decision_route,
                 "preset_id": plan.preset_id,
-                "clarify_consumed": bool(plan.consume_clarification and reader_id),
-                "clarify_set": bool(plan.set_clarification_prompt and reader_id),
+                "clarified_already": plan.clarified_already,
                 "reply_len": len(outbound_reply),
                 "reopened_existing": reopened_existing,
             },
@@ -2629,7 +2591,6 @@ class SupportResponder:
         learned_hit: Any,
         learned_stage: str,
         preset_catalog: PresetCatalog,
-        clarified_already: bool,
         combined_question: str,
         batch_id: int,
         source_seq: int | None,
@@ -2679,13 +2640,12 @@ class SupportResponder:
         )
         return TriagePlan(
             stage_path=learned_stage,
-            clarified_already=clarified_already,
+            clarified_already=False,
             combined_question=combined_question,
             reply_text=reply_text,
             trigger_kind=trigger_kind,
             decision_route="skipped",
             preset_id=preset_id,
-            consume_clarification=clarified_already,
             learned_rule_id=learned_hit.rule_id,
         )
 

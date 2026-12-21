@@ -1114,8 +1114,8 @@ class PromptCatalog:
         self,
         *,
         presets: Sequence[Any],
-        clarified_already: bool,
         has_active_case: bool,
+        has_clarification_history: bool = False,
     ) -> dict[str, dict[str, Any]]:
         """Render Tier 1b decision `questions` dict matching `responder._call_decision_model`."""
         default_meta = SYSTEM_PROMPT_MAP["tier1_decision"].default_extra_meta
@@ -1129,18 +1129,20 @@ class PromptCatalog:
 
         route_criteria: dict[str, str] = {}
         for key in _TIER1_EMIT_ROUTE_KEYS:
-            lookup_key = "clarify_already" if (key == "clarify" and clarified_already) else key
-            raw_val = raw_route_criteria.get(lookup_key)
+            raw_val = raw_route_criteria.get(key)
             legacy_routes = {
                 "staff_action": "明确需要馆员后台核查个人账号/借阅/扣费记录、退费免罚、处置现场占座噪音投诉或人工干预。",
                 "vague_complaint": "读者在抱怨、吐槽或表达不满情绪，但内容过于笼统缺少具体建议、地点、业务对象或报错细节（如「SB网络」「系统真垃圾」「空调太热」「太差了」），暂无法定位具体问题；若已提出具体改进建议或期许则选 feedback，若已说明具体占座/噪音/扣费/故障并要求处理则选 staff_action。",
             }
-            if raw_val == legacy_routes.get(lookup_key):
-                raw_val = default_route_criteria[lookup_key]
+            if raw_val == legacy_routes.get(key):
+                raw_val = default_route_criteria[key]
             if isinstance(raw_val, str) and raw_val.strip():
                 route_criteria[key] = raw_val
             else:
-                route_criteria[key] = str(default_route_criteria[lookup_key])
+                route_criteria[key] = str(default_route_criteria[key])
+        if has_clarification_history:
+            followup = raw_route_criteria.get("clarify_already") or default_route_criteria["clarify_already"]
+            route_criteria["clarify"] += f" 仅当本轮与历史追问属于同一问题时，另适用：{followup}"
 
         preset_item_template = meta.get("preset_item_template")
         if not isinstance(preset_item_template, str) or not preset_item_template.strip():

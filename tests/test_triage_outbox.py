@@ -122,7 +122,7 @@ class TriageOutboxTests(unittest.IsolatedAsyncioTestCase):
                 def commit(outcome, plan):
                     return store.commit_triage_plan(
                         outcome=outcome, plan=plan, expected_maintenance_epoch=store.maintenance_epoch,
-                        stage_path=plan.stage_path, reply_preview=plan.reply_text, clarify_ttl_seconds=1800,
+                        stage_path=plan.stage_path, reply_preview=plan.reply_text,
                         closed_reopen_window_seconds=0, persist_outbound=True, shadow_reasons={},
                     )
 
@@ -132,7 +132,7 @@ class TriageOutboxTests(unittest.IsolatedAsyncioTestCase):
                 old_plan = TriagePlan(
                     stage_path="decision_clarify", clarified_already=False,
                     combined_question=first.batch.merged_text, reply_text=prompt,
-                    trigger_kind="clarify", set_clarification_prompt=prompt,
+                    trigger_kind="clarify",
                 )
                 old_run = commit(old, old_plan) if phase in ("pending", "sending", "answered") else None
                 if phase == "sending":
@@ -149,6 +149,11 @@ class TriageOutboxTests(unittest.IsolatedAsyncioTestCase):
 
                 newest = ingest("next", "是东海岸校区")
                 prepared = store.prepare_immediate_generation(newest.batch.batch_id, newest.batch.generation)
+                history = store.get_effective_message_history(
+                    "library", "reader", batch_id=newest.batch.batch_id,
+                    source_seq=newest.seq, received_at_epoch=newest.received_at_epoch,
+                )
+                self.assertNotIn(prompt, [turn["content"] for turn in history])
                 if phase in ("sending", "answered", "answered_while_processing"):
                     self.assertNotEqual(newest.batch.batch_id, first.batch.batch_id)
                     self.assertEqual(prepared.event_seqs, (newest.seq,))
@@ -158,7 +163,6 @@ class TriageOutboxTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(store.claim_triage_reply(
                             old_run["run_id"], store.maintenance_epoch, recovering=False, shadow=False,
                         ), 0)
-                        self.assertIsNone(store.get_active_clarification("library", "reader"))
                     else:
                         self.assertEqual(newest.preempted_batch_id, first.batch.batch_id)
                         self.assertIsNone(flush(first))
@@ -167,7 +171,6 @@ class TriageOutboxTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(prepared.event_seqs, (first.seq, newest.seq))
                 self.assertEqual(prepared.batch.merged_text, "图书馆什么时候开门\n是东海岸校区")
                 self.assertIsNone(commit(old, old_plan))
-                self.assertIsNone(store.get_active_clarification("library", "reader"))
                 self.assertNotIn("decision_clarify", store.overview_metrics()["triage_stages"])
                 if old_run is not None:
                     self.assertEqual(store.claim_triage_reply(

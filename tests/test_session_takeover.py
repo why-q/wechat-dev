@@ -56,7 +56,7 @@ class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
     def commit(self, outcome, plan):
         return self.store.commit_triage_plan(
             outcome=outcome, plan=plan, expected_maintenance_epoch=self.store.maintenance_epoch,
-            stage_path=plan.stage_path, reply_preview=plan.reply_text, clarify_ttl_seconds=300,
+            stage_path=plan.stage_path, reply_preview=plan.reply_text,
             closed_reopen_window_seconds=3600, persist_outbound=True, shadow_reasons={},
         )
 
@@ -156,13 +156,12 @@ class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
         existing = self.case_for(self.question("自助打印机卡纸"))
         committed = self.commit(outcome, TriagePlan(
             stage_path="decision_clarify", clarified_already=False, combined_question="校园卡怎么挂失？",
-            reply_text="请问已登录系统了吗？", trigger_kind="clarify", set_clarification_prompt="请问已登录系统了吗？",
+            reply_text="请问已登录系统了吗？", trigger_kind="clarify",
         ))
         self.assertIsNotNone(committed["case_id"])
         self.assertNotEqual(committed["case_id"], existing.case_id)
         self.assertEqual(committed["reply_preview"], "")
         self.assertEqual(self.store.get_staff_case_target(committed["case_id"])["summary"], "校园卡怎么挂失？")
-        self.assertIsNone(self.store.get_active_clarification("library", "reader"))
         self.assertEqual(self.store.list_outbound_replies(), [])
 
     def test_first_case_ack_is_allowed_but_following_case_does_not_send_one(self):

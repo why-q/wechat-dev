@@ -532,7 +532,7 @@ class StickerAndLinkRoutingTests(unittest.TestCase):
         finally:
             store.close()
 
-    def test_link_context_routing_active_batch_clarification_and_staff_case(self) -> None:
+    def test_link_context_routing_active_batch_sent_clarification_and_staff_case(self) -> None:
         # 1) Active debounce batch
         store_db = SupportStore(
             self.root / "link_batch.sqlite",
@@ -557,23 +557,31 @@ class StickerAndLinkRoutingTests(unittest.TestCase):
             self.assertIn("这个页面打不开", out1.batch.merged_text or "")
             self.assertIn("https://lib.stu.edu.cn/book", out1.batch.merged_text or "")
 
-            # 2) Active clarification
-            store_db.set_active_clarification(
-                account_id="gh_lib",
-                reader_id="r_clarify",
-                original_batch_id=None,
-                original_question="打不开",
-                clarify_prompt="请发一下具体网址",
-                ttl_seconds=600.0,
-            )
-            bare_cl = _text_payload("https://lib.stu.edu.cn/seat", msg_id="lc-1", reader="r_clarify")
-            res_cl = store_db.ingest_event(bare_cl, classify_message("text", bare_cl["content"]))
-            self.assertEqual(res_cl.filter_decision.category, "question")
-            self.assertEqual(res_cl.filter_decision.reason, "context_link_clarify")
-            assert res_cl.batch is not None
-            out_cl = store_db.flush_batch(res_cl.batch.batch_id)
-            assert out_cl is not None
-            self.assertIn("https://lib.stu.edu.cn/seat", out_cl.batch.merged_text or "")
+            # 2) A bare link can answer a sent clarification, not a shadow draft.
+            original = _text_payload("打不开", msg_id="lc-question", reader="r_clarify")
+            res_original = store_db.ingest_event(original, classify_message("text", original["content"]))
+            assert res_original.batch is not None
+            store_db.flush_batch(res_original.batch.batch_id)
+            for status, mode, delay in (("shadow", "shadow", 0), ("sent", "direct_https", 31 * 60)):
+                with self.subTest(clarification=status):
+                    store_db.record_outbound_reply(
+                        account_id="gh_lib", reader_id="r_clarify", trigger_kind="clarify",
+                        trigger_ref_id=res_original.batch.batch_id, content="请发一下具体网址",
+                        delivery_mode=mode, status=status,
+                    )
+                    self.clock.advance(delay)
+                    bare_cl = _text_payload("https://lib.stu.edu.cn/seat", msg_id=f"lc-{status}", reader="r_clarify")
+                    res_cl = store_db.ingest_event(bare_cl, classify_message("text", bare_cl["content"]))
+                    if status == "shadow":
+                        self.assertIsNone(res_cl.batch)
+                        self.assertEqual(res_cl.filter_decision.reason, "text_only_url")
+                        continue
+                    self.assertEqual(res_cl.filter_decision.category, "question")
+                    self.assertEqual(res_cl.filter_decision.reason, "context_link_clarify")
+                    assert res_cl.batch is not None
+                    out_cl = store_db.flush_batch(res_cl.batch.batch_id)
+                    assert out_cl is not None
+                    self.assertIn("https://lib.stu.edu.cn/seat", out_cl.batch.merged_text or "")
 
             # 3) Active open case -> appends directly
             open_case = store_db.create_staff_case(
@@ -619,6 +627,10 @@ class StickerAndLinkRoutingTests(unittest.TestCase):
             self.assertIsNone(res_stale.staff_case_id)
             self.assertIsNone(res_stale.batch)
             self.assertEqual(store_db.get_staff_case_with_messages(open_case.case_id)["status"], "replied")  # type: ignore[index]
+            stale_clarification = _text_payload("https://lib.stu.edu.cn/seat", msg_id="lc-stale", reader="r_clarify")
+            stale = store_db.ingest_event(stale_clarification, classify_message("text", stale_clarification["content"]))
+            self.assertIsNone(stale.batch)
+            self.assertEqual(stale.filter_decision.reason, "text_only_url")
         finally:
             store_db.close()
 
@@ -1495,7 +1507,7 @@ class ImageSchemeAAndRetentionTests(unittest.TestCase):
             assert detail_norm is not None
             self.assertEqual([m for m in detail_norm["messages"] if m["attachment"] is not None], [])
 
-            # 3) Scheme A clarification turn: text + screenshot -> clarify -> follow-up escalates and reclaims screenshot
+            # 3) A follow-up after a sent clarification can reclaim the screenshot for its staff case.
             p_c1 = _text_payload("老师帮我看看这个报错怎么回事", msg_id="rec-cl-q1", reader="r_rec_cl")
             r_c1 = pipeline.ingest_sync(p_c1)
             assert r_c1.batch is not None
@@ -1511,13 +1523,10 @@ class ImageSchemeAAndRetentionTests(unittest.TestCase):
                 expected_generation=r_c1.batch.generation,
                 route_stage="ready_for_triage",
             )
-            store.set_active_clarification(
-                account_id="gh_lib",
-                reader_id="r_rec_cl",
-                original_batch_id=r_c1.batch.batch_id,
-                original_question="老师帮我看看这个报错怎么回事",
-                clarify_prompt="请问您是在哪个系统遇到的报错？",
-                ttl_seconds=600.0,
+            store.record_outbound_reply(
+                account_id="gh_lib", reader_id="r_rec_cl", trigger_kind="clarify",
+                trigger_ref_id=r_c1.batch.batch_id, content="请问您是在哪个系统遇到的报错？",
+                delivery_mode="direct_https", status="sent",
             )
 
             self.clock.advance(15.0)

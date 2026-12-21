@@ -14,7 +14,7 @@ import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .assets_migration import resolve_active_presets_dirs
-from .db import BatchSnapshot, FlushOutcome, SupportStore
+from .db import FlushOutcome, SupportStore
 from .decision_client import (
     DEFAULT_DECISION_MODEL,
     DEFAULT_DECISION_TIMEOUT_SECONDS,
@@ -28,7 +28,7 @@ from .eval_schema import (
     normalize_section_title,
 )
 from .filter_rules import FilterRuleCatalog
-from .filters import classify_message
+from .filters import FilterDecision, classify_message
 from .knowledge import (
     DEFAULT_MIN_SCORE,
     DEFAULT_RAG_TIMEOUT_SECONDS,
@@ -204,11 +204,7 @@ def run_retrieval_eval(
     for idx_case, case in enumerate(eligible, start=1):
         if idx_case > 1 and pacing_delay > 0.0:
             sleep_fn(pacing_delay)
-        query_text = (
-            f"{case.fixture.original_question}\n补充说明：{case.question}"
-            if case.fixture.kind == "active_clarification"
-            else case.question
-        )
+        query_text = case.question
         expected_refs_dicts = [ref.to_dict() for ref in case.evidence_refs]
         raw_items: list[Any] | None = None
         last_exc: Exception | None = None
@@ -387,19 +383,25 @@ def _seed_case_fixture(
     account_id: str,
     reader_id: str,
     fixture: EvalFixture,
-) -> None:
-    if not fixture.kind:
-        return
+    question: str,
+) -> FlushOutcome:
+    def incoming(key: str, text: str) -> FlushOutcome:
+        event = store.ingest_event(
+            {"to_user": account_id, "from_user": reader_id, "msg_type": "text", "msg_id": key, "content": text},
+            FilterDecision(category="question", reason="eval", normalized_text=text),
+        )
+        assert event.batch is not None
+        outcome = store.flush_batch(event.batch.batch_id)
+        assert outcome is not None
+        return outcome
 
     if fixture.kind == "active_clarification":
-        store.set_active_clarification(
-            account_id=account_id,
-            reader_id=reader_id,
-            original_batch_id=None,
-            original_question=fixture.original_question,
-            clarify_prompt=fixture.clarify_prompt,
+        prior = incoming("prior", fixture.original_question)
+        store.record_outbound_reply(
+            account_id=account_id, reader_id=reader_id, trigger_kind="clarify",
+            trigger_ref_id=prior.batch.batch_id, outbox_event_seq=prior.event_seqs[-1],
+            content=fixture.clarify_prompt, delivery_mode="direct_https", status="sent",
         )
-        return
 
     if fixture.kind == "active_staff_case":
         messages = list(fixture.recent_messages)
@@ -416,6 +418,8 @@ def _seed_case_fixture(
             summary=fixture.case_summary,
             latest_message=initial_message,
             case_kind="staff_todo",
+            # This fixture tests continuity across sessions, not a live staff takeover.
+            now_epoch=store.now() - 24 * 3600 - 1,
         )
 
         def seed_staff_reply(content: str) -> None:
@@ -441,6 +445,8 @@ def _seed_case_fixture(
 
         if fixture.case_status == "replied" and not is_replied:
             seed_staff_reply("馆员已回复")
+
+    return incoming("current", question)
 
 
 def _maybe_build_decision_client(env: Mapping[str, str]) -> SystemOneClient | None:
@@ -719,7 +725,7 @@ def run_e2e_eval(
                 last_ms=float(ms_val) if isinstance(ms_val, (int, float)) else None,
             )
 
-        async def _eval_one(idx: int, case: EvalCase) -> dict[str, Any]:
+        async def _eval_one(case: EvalCase) -> dict[str, Any]:
             async with sem:
                 decision = classify_message(
                     case.msg_type,
@@ -772,6 +778,7 @@ def run_e2e_eval(
                     with tempfile.TemporaryDirectory(prefix="eval-e2e-") as tmp_dir:
                         store = SupportStore(
                             Path(tmp_dir) / "eval.db",
+                            defer_case_routing_to_triage=True,
                             filter_rules_getter=(
                                 (lambda: active_filter_catalog)
                                 if active_filter_catalog is not None
@@ -781,11 +788,12 @@ def run_e2e_eval(
                         try:
                             account_id = "eval_account"
                             reader_id = f"eval_reader_{case.case_id}"
-                            _seed_case_fixture(
+                            outcome = _seed_case_fixture(
                                 store,
                                 account_id=account_id,
                                 reader_id=reader_id,
                                 fixture=case.fixture,
+                                question=decision.normalized_text or case.question,
                             )
                             responder = SupportResponder(
                                 store=store,
@@ -804,28 +812,6 @@ def run_e2e_eval(
                                 filter_rule_catalog=active_filter_catalog,
                                 prompt_catalog=active_prompt_catalog,
                                 policy_catalog=active_policy_catalog,
-                            )
-                            now_epoch = time.time()
-                            batch = BatchSnapshot(
-                                batch_id=idx,
-                                account_id=account_id,
-                                reader_id=reader_id,
-                                status="flushed",
-                                first_received_at_epoch=now_epoch,
-                                last_received_at_epoch=now_epoch,
-                                quiet_deadline_epoch=now_epoch,
-                                max_deadline_epoch=now_epoch,
-                                flush_at_epoch=now_epoch,
-                                message_count=1,
-                                merged_text=decision.normalized_text or case.question,
-                                flushed_at_epoch=now_epoch,
-                                route_stage="ready_for_triage",
-                                staff_case_id=None,
-                            )
-                            outcome = FlushOutcome(
-                                batch=batch,
-                                event_seqs=(idx,),
-                                route_stage="ready_for_triage",
                             )
                             started = time.monotonic()
                             try:
@@ -932,7 +918,7 @@ def run_e2e_eval(
                 _record_done(case, final_record)
                 return final_record
 
-        tasks = [_eval_one(idx, case) for idx, case in enumerate(cases, start=1)]
+        tasks = [_eval_one(case) for case in cases]
         return list(await asyncio.gather(*tasks))
 
     with override_log_store(None):

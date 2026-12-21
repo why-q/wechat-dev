@@ -423,14 +423,14 @@ class FeedbackConversionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.list_feedbacks(), [])
             self.assertIsNotNone(store.get_inbox_event_target(feedback.seq))
 
-    async def test_handoff_link_follows_open_case_instead_of_active_clarification(self):
+    async def test_handoff_link_follows_open_case_after_sent_clarification(self):
         url = "https://library.example/booking"
         with closing(self._store(merge_enabled=True)) as store:
             question = self._message(store, "question", _QUESTION)
             batch = store.flush_batch(question.batch.batch_id).batch
-            store.set_active_clarification(
-                account_id="library", reader_id="reader", original_batch_id=batch.batch_id,
-                original_question=_QUESTION, clarify_prompt="请发一下预约页面的链接。", ttl_seconds=600,
+            store.record_outbound_reply(
+                account_id="library", reader_id="reader", trigger_kind="clarify", trigger_ref_id=batch.batch_id,
+                content="请发一下预约页面的链接。", delivery_mode="direct_https", status="sent",
             )
             pipeline = SupportPipeline(store, send_text_fn=self._send, auto_reply_enabled=True)
             handoff_payload = {
@@ -451,7 +451,6 @@ class FeedbackConversionTests(unittest.IsolatedAsyncioTestCase):
             }
             link = pipeline.ingest_sync(link_payload)
             await pipeline.process_ingest_side_effects(link, link_payload)
-            self.assertIsNotNone(store.get_active_clarification("library", "reader"))
             case = store.get_staff_case_with_messages(handoff.staff_case_id)
             self.assertIsNotNone(case)
             self.assertEqual(link.staff_case_id, handoff.staff_case_id)

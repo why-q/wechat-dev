@@ -75,7 +75,6 @@ from .schema import (
     SCHEMA_SQL as _SCHEMA_SQL,
     SCHEMA_VERSION,
     BatchSnapshot,
-    ClarificationSnapshot,
     FlushOutcome,
     IngestResult,
     MediaAttachmentSnapshot,
@@ -94,7 +93,6 @@ DEFAULT_MAX_WAIT_SECONDS = 15.0
 DEFAULT_MERGE_ENABLED = True
 DEFAULT_MAX_PREEMPTS = 2
 DEFAULT_RETENTION_SECONDS = 0
-DEFAULT_CLARIFICATION_TTL_SECONDS = 1800.0
 DEFAULT_AUTO_CLOSE_REPLIED_SECONDS = 24 * 3600.0
 DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS = 72 * 3600.0
 DEFAULT_HEALTH_CHECK_RETENTION_SECONDS = 14 * 24 * 3600.0
@@ -117,7 +115,6 @@ OPERATIONAL_HISTORY_TABLES: tuple[str, ...] = (
     "media_attachments",
     "triage_feedback",
     "triage_runs",
-    "clarification_states",
     "staff_case_transfers",
     "staff_case_messages",
     "batch_messages",
@@ -372,6 +369,36 @@ _INBOX_AUTO_REPLY_MATCH_SQL = (
     f"OR (o.trigger_kind = 'greeting' AND ie.batch_id IS NULL AND o.trigger_ref_id = ie.seq AND {_INBOX_DIRECT_GREETING_SQL})"
     ")"
 )
+_EFFECTIVE_HISTORY_SCOPE_SQL = """
+    WITH history(account_id, reader_id, cutoff, received, source_seq, batch_id) AS (
+        VALUES (:account, :reader, :cutoff, :received, :source, :batch)
+    )
+"""
+_EFFECTIVE_HISTORY_REPLY_SQL = f"""
+    o.account_id = h.account_id AND o.reader_id = h.reader_id
+    AND o.created_at_epoch BETWEEN h.cutoff AND h.received AND o.status = 'sent'
+    AND (o.msg_type = 'image' OR (o.msg_type = 'text' AND TRIM(o.content) <> ''))
+    AND o.outbox_case_id IS NULL AND o.trigger_kind NOT IN (
+        'staff_case_reply', 'gray_enroll', {_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL}
+    )
+    AND tr.staff_case_id IS NULL
+    AND (o.outbox_reader_event_seq IS NULL OR o.outbox_reader_event_seq < h.source_seq)
+    AND NOT EXISTS (
+        SELECT 1 FROM inbound_events AS ie
+        WHERE ie.account_id = o.account_id AND ie.reader_id = o.reader_id
+          AND (ie.seq = o.outbox_event_seq OR ie.batch_id = tr.batch_id OR (
+              o.outbox_event_seq IS NULL AND (
+                  (o.trigger_kind IN ('staff_dashboard_reply', 'staff_feedback_receipt')
+                      AND ie.seq = o.trigger_ref_id) OR ({_INBOX_AUTO_REPLY_MATCH_SQL})
+              )
+          ))
+          AND (ie.seq >= h.source_seq OR ie.batch_id = h.batch_id OR ie.ignored_at_epoch IS NOT NULL
+              OR ie.filter_category = 'gray_enroll' OR ie.expires_at_epoch <= :now
+              OR EXISTS ({_EVENT_CASE_LINKS_SQL}))
+    )
+"""
+
+
 # Anchor drafts at generation; don't attach a sent reply to an unseen batch member.
 _INBOX_ROW_REPLY_MATCH_SQL = f"""
     {_INBOX_AUTO_REPLY_MATCH_SQL}
@@ -602,13 +629,6 @@ _BATCH_HAS_COMPLETION_RECORD_SQL = (
     "AND sc.reader_id = o.reader_id"
     "))"
     ")"
-    ") "
-    "OR EXISTS ("
-    "SELECT 1 FROM clarification_states AS cs "
-    "WHERE cs.original_batch_id = mb.batch_id "
-    "AND cs.account_id = mb.account_id "
-    "AND cs.reader_id = mb.reader_id "
-    "AND cs.status <> 'expired'"
     ")"
     ")"
 )
@@ -1004,8 +1024,6 @@ class SupportStore:
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_run_id "
                     "ON outbound_replies(outbox_run_id) WHERE outbox_run_id IS NOT NULL"
                 )
-                if "consumed_clarify_id" not in triage_cols:
-                    self._conn.execute("ALTER TABLE triage_runs ADD COLUMN consumed_clarify_id INTEGER")
                 if "learned_rule_id" not in triage_cols:
                     self._conn.execute(
                         "ALTER TABLE triage_runs ADD COLUMN learned_rule_id INTEGER"
@@ -1383,10 +1401,16 @@ class SupportStore:
                         )
                         context_reason = "context_link_batch" if active_batch_row else ""
                         if not context_reason and case is None and self._conn.execute(
-                            """SELECT 1 FROM clarification_states
-                               WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply'
-                                 AND expires_at_epoch > ? LIMIT 1""",
-                            (account_id, reader_id, now_epoch),
+                            f"""{_EFFECTIVE_HISTORY_SCOPE_SQL}
+                            SELECT 1 FROM history AS h CROSS JOIN outbound_replies AS o
+                            LEFT JOIN triage_runs AS tr ON tr.run_id = o.outbox_run_id
+                            WHERE o.trigger_kind = 'clarify' AND {_EFFECTIVE_HISTORY_REPLY_SQL}
+                            ORDER BY o.created_at_epoch DESC, o.reply_id DESC LIMIT 1""",
+                            {
+                                "account": account_id, "reader": reader_id, "received": now_epoch,
+                                "cutoff": self._effective_history_cutoff(now_epoch, now_epoch),
+                                "source": seq, "batch": None, "now": now_epoch,
+                            },
                         ).fetchone():
                             context_reason = "context_link_clarify"
                         if context_reason:
@@ -2456,20 +2480,13 @@ class SupportStore:
         )
         return batch_id
 
-    def _expire_unsent_clarification_locked(self, batch_id: int) -> None:
-        self._conn.execute(
-            "UPDATE clarification_states SET status = 'expired' "
-            "WHERE original_batch_id = ? AND status = 'awaiting_reply'",
-            (batch_id,),
-        )
-
     def _pending_flushed_batch_locked(
         self, account_id: str, reader_id: str, now_epoch: float,
     ) -> sqlite3.Row | None:
         """Find recent flushed work that has not crossed the send claim."""
         row = self._conn.execute(
             f"""
-            SELECT mb.*, o.reply_id AS pending_reply_id, o.trigger_kind AS pending_trigger_kind,
+            SELECT mb.*, o.reply_id AS pending_reply_id,
                    (SELECT MAX(event_seq) FROM batch_messages WHERE batch_id = mb.batch_id) AS latest_seq
             FROM merge_batches AS mb
             LEFT JOIN triage_runs AS tr ON tr.batch_id = mb.batch_id AND tr.generation = mb.generation
@@ -2608,9 +2625,6 @@ class SupportStore:
                     "WHERE reply_id = ?",
                     (active_row["pending_reply_id"],),
                 )
-                if active_row["pending_trigger_kind"] == "clarify":
-                    self._expire_unsent_clarification_locked(active_id)
-                self._restore_preempted_clarification_locked(active_id, int(active_row["generation"]), now_epoch)
             self._append_batch_message_locked(
                 batch_id=active_id, seq=seq, now_epoch=now_epoch, text_content=text_content
             )
@@ -2912,21 +2926,6 @@ class SupportStore:
             route_stage=route_stage,
             staff_case_id=matched_case_id,
             same_case_reason=same_case_reason,
-        )
-
-    def _restore_preempted_clarification_locked(self, batch_id: int, generation: int, now: float) -> None:
-        # A superseded answer did not close the conversation. Never replace a newer prompt.
-        self._conn.execute(
-            """UPDATE clarification_states AS cs SET status = 'awaiting_reply', consumed_at_utc = NULL
-               WHERE cs.status = 'consumed' AND cs.expires_at_epoch > ?
-                 AND (cs.clarify_id, cs.account_id, cs.reader_id) = (
-                   SELECT consumed_clarify_id, account_id, reader_id FROM triage_runs
-                   WHERE batch_id = ? AND generation = ? ORDER BY run_id DESC LIMIT 1
-               ) AND NOT EXISTS (
-                   SELECT 1 FROM clarification_states AS newer WHERE newer.account_id = cs.account_id
-                     AND newer.reader_id = cs.reader_id AND newer.clarify_id > cs.clarify_id
-               )""",
-            (now, batch_id, generation),
         )
 
     def wait_for_supplement(self, batch: BatchSnapshot) -> None:
@@ -5865,97 +5864,59 @@ class SupportStore:
             result.append(latest)
         return result
 
-    def _clarification_batch_links_locked(
-        self, account_id: str, reader_id: str
-    ) -> tuple[dict[int, int], dict[int, int], dict[int, dict[str, Any]]]:
-        """Map consumed clarifications 1-to-1 between original_batch_id and follow-up batch_id."""
-        clarify_rows = self._conn.execute(
-            """
-            SELECT clarify_id, status, original_batch_id, original_question,
-                   clarify_prompt, asked_at_epoch, asked_at_utc, expires_at_epoch, consumed_at_utc
-            FROM clarification_states
-            WHERE account_id = ? AND reader_id = ?
-              AND original_batch_id IS NOT NULL
-            ORDER BY asked_at_epoch ASC, clarify_id ASC
-            """,
-            (account_id, reader_id),
-        ).fetchall()
-        clarify_by_orig_batch: dict[int, dict[str, Any]] = {}
-        consumed_rows: list[sqlite3.Row] = []
-        for crow in clarify_rows:
-            orig_bid = int(crow["original_batch_id"])
-            clarify_by_orig_batch[orig_bid] = {
-                "clarify_id": int(crow["clarify_id"]),
-                "status": str(crow["status"] or ""),
-                "original_batch_id": orig_bid,
-                "clarify_prompt": str(crow["clarify_prompt"] or ""),
-                "asked_at_epoch": float(crow["asked_at_epoch"]),
-                "asked_at_utc": str(crow["asked_at_utc"] or ""),
-                "expires_at_epoch": float(crow["expires_at_epoch"]),
-                "consumed_at_utc": str(crow["consumed_at_utc"] or ""),
-            }
-            if str(crow["status"] or "").strip().lower() == "consumed":
-                consumed_rows.append(crow)
+    def _effective_history_cutoff(self, received_at_epoch: float, now: float) -> float:
+        cutoff = received_at_epoch - _INBOX_SESSION_SECONDS
+        return max(cutoff, now - self.retention_seconds) if self.retention_seconds > 0 else cutoff
 
-        forward: dict[int, int] = {}
-        backward: dict[int, int] = {}
-        if not consumed_rows:
-            return forward, backward, clarify_by_orig_batch
-
-        run_rows = self._conn.execute(
-            """
-            SELECT run_id, batch_id, created_at_epoch
-            FROM triage_runs
-            WHERE account_id = ? AND reader_id = ?
-              AND clarified_already = 1
-            ORDER BY created_at_epoch ASC, run_id ASC
-            """,
-            (account_id, reader_id),
-        ).fetchall()
-        latest_run_by_batch: dict[int, float] = {}
-        for rrow in run_rows:
-            latest_run_by_batch[int(rrow["batch_id"])] = float(rrow["created_at_epoch"])
-        candidates = sorted(latest_run_by_batch.items(), key=lambda item: (item[1], item[0]))
-        used_followups: set[int] = set()
-
-        for crow in consumed_rows:
-            orig_bid = int(crow["original_batch_id"])
-            asked_at = float(crow["asked_at_epoch"])
-            expires_at = float(crow["expires_at_epoch"])
-            consumed_raw = str(crow["consumed_at_utc"] or "").strip()
-            consumed_epoch = (
-                _parse_closed_epoch(consumed_raw, asked_at) if consumed_raw else None
+    def _sent_clarification_links_locked(
+        self, account_id: str, reader_id: str, now: float,
+    ) -> dict[int, list[int]]:
+        """Link audited follow-ups only when one effective clarification could be the source."""
+        links: dict[int, list[int]] = {}
+        for row in self._conn.execute(
+            f"""
+            WITH source_batches AS (
+                SELECT ie.batch_id, MAX(ie.seq) AS source_seq
+                FROM inbound_events AS ie
+                WHERE ie.account_id = :account AND ie.reader_id = :reader AND ie.batch_id IS NOT NULL
+                GROUP BY ie.batch_id
+            ), history AS (
+                SELECT mb.account_id, mb.reader_id, mb.batch_id, s.source_seq,
+                       mb.last_received_at_epoch AS received,
+                       MAX(mb.last_received_at_epoch - {_INBOX_SESSION_SECONDS}, :retention_cutoff) AS cutoff
+                FROM source_batches AS s JOIN merge_batches AS mb ON mb.batch_id = s.batch_id
+                WHERE mb.account_id = :account AND mb.reader_id = :reader AND (
+                    SELECT tr.clarified_already FROM triage_runs AS tr
+                    WHERE tr.batch_id = mb.batch_id AND tr.generation = mb.generation
+                    ORDER BY tr.run_id DESC LIMIT 1
+                ) = 1
             )
-            best_bid: int | None = None
-            best_score: tuple[float, int] | None = None
-            for cand_bid, cand_ts in candidates:
-                if cand_bid in used_followups or cand_bid <= orig_bid:
-                    continue
-                if cand_ts < asked_at - 1.0:
-                    continue
-                if consumed_epoch is not None:
-                    delta = abs(cand_ts - consumed_epoch)
-                    if delta > 60.0:
-                        continue
-                    score = (delta, cand_bid)
-                else:
-                    if cand_ts > expires_at + 120.0:
-                        continue
-                    score = (cand_ts - asked_at, cand_bid)
-                if best_score is None or score < best_score:
-                    best_score = score
-                    best_bid = cand_bid
-            if best_bid is not None:
-                used_followups.add(best_bid)
-                forward[orig_bid] = best_bid
-                backward[best_bid] = orig_bid
-        return forward, backward, clarify_by_orig_batch
+            SELECT h.batch_id, MAX(original.batch_id) AS original_batch_id
+            FROM history AS h
+            JOIN outbound_replies AS o ON o.trigger_kind = 'clarify'
+            LEFT JOIN triage_runs AS tr ON tr.run_id = o.outbox_run_id
+            JOIN merge_batches AS original ON original.batch_id = COALESCE(tr.batch_id, o.trigger_ref_id)
+              AND original.account_id = h.account_id AND original.reader_id = h.reader_id
+              AND original.batch_id <> h.batch_id
+            WHERE {_EFFECTIVE_HISTORY_REPLY_SQL}
+              AND NOT EXISTS (SELECT 1 FROM history AS prev WHERE prev.source_seq < h.source_seq
+                              AND prev.received >= o.created_at_epoch)
+            GROUP BY h.batch_id HAVING COUNT(DISTINCT original.batch_id) = 1
+            """,
+            {
+                "account": account_id, "reader": reader_id, "now": now,
+                "retention_cutoff": now - self.retention_seconds if self.retention_seconds > 0 else float("-inf"),
+            },
+        ):
+            batch_id, original_batch_id = row
+            links.setdefault(batch_id, []).append(original_batch_id)
+            links.setdefault(original_batch_id, []).append(batch_id)
+        return links
 
     def get_effective_message_history(
         self, account_id: str, reader_id: str, *, batch_id: int, source_seq: int, received_at_epoch: float,
-        clarification_batch_id: int | None = None,
-    ) -> tuple[list[dict[str, str]], bool]:
-        """Return recent reader-visible exchanges and whether a clarification source is still usable."""
+    ) -> list[dict[str, str]]:
+        """Return recent reader-visible exchanges with sent clarifications marked."""
         visible_reader = f"""
             ie.account_id = :account AND ie.reader_id = :reader
             AND ie.received_at_epoch BETWEEN :cutoff AND :received
@@ -5969,62 +5930,38 @@ class SupportStore:
         """
         with self._lock:
             now = self._clock()
-            cutoff = received_at_epoch - _INBOX_SESSION_SECONDS
-            if self.retention_seconds > 0:
-                cutoff = max(cutoff, now - self.retention_seconds)
-            params = {
-                "account": account_id, "reader": reader_id, "cutoff": cutoff, "received": received_at_epoch,
-                "source": source_seq, "batch": batch_id, "now": now, "clarification_batch": clarification_batch_id,
-            }
-            clarification_usable = clarification_batch_id is None or self._conn.execute(
-                f"""
-                SELECT 1 FROM merge_batches AS mb
-                WHERE mb.batch_id = :clarification_batch AND mb.account_id = :account AND mb.reader_id = :reader
-                  AND mb.message_count > 0 AND mb.message_count = (
-                      SELECT COUNT(*) FROM batch_messages AS bm JOIN inbound_events AS ie ON ie.seq = bm.event_seq
-                      WHERE bm.batch_id = mb.batch_id AND ie.batch_id = mb.batch_id AND {visible_reader}
-                  )
-                """, params,
-            ).fetchone() is not None
             rows = self._conn.execute(
                 f"""
+                {_EFFECTIVE_HISTORY_SCOPE_SQL}
                 SELECT 'reader' AS role,
                        CASE ie.msg_type WHEN 'image' THEN '[图片消息]' WHEN 'link' THEN '[链接消息]' ELSE ie.content END AS content,
-                       ie.received_at_epoch AS ts, 0 AS outgoing, ie.seq AS id
+                       '' AS kind, ie.received_at_epoch AS ts, 0 AS outgoing, ie.seq AS id
                 FROM inbound_events AS ie
                 WHERE {visible_reader}
                 UNION ALL
                 SELECT CASE WHEN o.trigger_kind IN ('staff_dashboard_reply', 'staff_feedback_receipt')
                             THEN 'staff' ELSE 'assistant' END,
                        CASE WHEN o.msg_type = 'image' THEN '[图片回复]' ELSE o.content END,
+                       CASE WHEN o.trigger_kind = 'clarify' THEN 'clarify' ELSE '' END,
                        o.created_at_epoch, 1, o.reply_id
-                FROM outbound_replies AS o
+                FROM history AS h CROSS JOIN outbound_replies AS o
                 LEFT JOIN triage_runs AS tr ON tr.run_id = o.outbox_run_id
-                WHERE o.account_id = :account AND o.reader_id = :reader
-                  AND o.created_at_epoch BETWEEN :cutoff AND :received AND o.status = 'sent'
-                  AND (o.msg_type = 'image' OR (o.msg_type = 'text' AND TRIM(o.content) <> ''))
-                  AND o.outbox_case_id IS NULL AND o.trigger_kind NOT IN (
-                      'staff_case_reply', 'gray_enroll', {_AUTO_REPLY_CASE_TRIGGER_KINDS_SQL}
-                  )
-                  AND tr.staff_case_id IS NULL
-                  AND (o.outbox_reader_event_seq IS NULL OR o.outbox_reader_event_seq < :source)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM inbound_events AS ie
-                      WHERE ie.account_id = o.account_id AND ie.reader_id = o.reader_id
-                        AND (ie.seq = o.outbox_event_seq OR ie.batch_id = tr.batch_id OR (
-                            o.outbox_event_seq IS NULL AND (
-                                (o.trigger_kind IN ('staff_dashboard_reply', 'staff_feedback_receipt')
-                                    AND ie.seq = o.trigger_ref_id) OR ({_INBOX_AUTO_REPLY_MATCH_SQL})
-                            )
-                        ))
-                        AND (ie.seq >= :source OR ie.batch_id = :batch OR ie.ignored_at_epoch IS NOT NULL
-                            OR ie.filter_category = 'gray_enroll' OR ie.expires_at_epoch <= :now
-                            OR EXISTS ({_EVENT_CASE_LINKS_SQL}))
-                  )
+                WHERE {_EFFECTIVE_HISTORY_REPLY_SQL}
                 ORDER BY ts, outgoing, id
-                """, params,
-            ).fetchall()
-        return [{"role": row["role"], "content": row["content"]} for row in rows], clarification_usable
+                """,
+                {
+                    "account": account_id, "reader": reader_id, "received": received_at_epoch,
+                    "cutoff": self._effective_history_cutoff(received_at_epoch, now),
+                    "source": source_seq, "batch": batch_id, "now": now,
+                },
+            )
+            history: list[dict[str, str]] = []
+            for row in rows:
+                turn = {"role": row["role"], "content": row["content"]}
+                if row["kind"]:
+                    turn["kind"] = row["kind"]
+                history.append(turn)
+            return history
 
     def get_inbox_message_history(
         self, event_seq: int, *, department: str | None = None, include_actions: bool = False,
@@ -6118,10 +6055,10 @@ class SupportStore:
                 ).fetchall():
                     case_ids.add(int(crow["case_id"]))
 
-            clarify_forward, clarify_backward, clarify_by_orig_batch = (
-                self._clarification_batch_links_locked(account_id, reader_id)
+            clarification_links = (
+                self._sent_clarification_links_locked(account_id, reader_id, now)
                 if not session_scope and (batch_ids or case_ids)
-                else ({}, {}, {})
+                else {}
             )
             used_clarification = False
             handoff_context_cases: set[int] = set()
@@ -6131,15 +6068,13 @@ class SupportStore:
                 before_size = (len(seqs), len(batch_ids), len(case_ids))
 
                 if batch_ids:
-                    for bid in list(batch_ids):
-                        nxt = clarify_forward.get(bid)
-                        if nxt is not None and nxt not in batch_ids:
-                            batch_ids.add(nxt)
-                            used_clarification = True
-                        prv = clarify_backward.get(bid)
-                        if prv is not None and prv not in batch_ids:
-                            batch_ids.add(prv)
-                            used_clarification = True
+                    for bid in tuple(batch_ids):
+                        related_batches = clarification_links.get(bid)
+                        if related_batches:
+                            for related in related_batches:
+                                if related not in batch_ids:
+                                    batch_ids.add(related)
+                                    used_clarification = True
 
                     b_ph = ",".join("?" for _ in batch_ids)
                     b_params = [account_id, reader_id, *sorted(batch_ids)]
@@ -6553,11 +6488,8 @@ class SupportStore:
                 for arow in auto_by_id.values()
                 if arow.get("attachment_id") is not None
             )
-            auto_trigger_keys: set[tuple[str, int | None]] = set()
             for rid, arow in sorted(auto_by_id.items()):
                 tkind = str(arow["trigger_kind"] or "").strip().lower()
-                tref = int(arow["trigger_ref_id"]) if arow["trigger_ref_id"] is not None else None
-                auto_trigger_keys.add((tkind, tref))
                 st = str(arow["status"] or "").strip().lower()
                 if st == "shadow":
                     continue
@@ -6585,36 +6517,6 @@ class SupportStore:
                         "_anchor_seq": auto_anchor_by_id[rid],
                         "_role_order": 1,
                         "_tie_id": rid,
-                    }
-                )
-
-            # Fallback clarify prompt if clarification_states exists without an outbound_replies row
-            for bid in sorted(batch_ids):
-                cmeta = clarify_by_orig_batch.get(bid)
-                if cmeta is None or ("clarify", bid) in auto_trigger_keys:
-                    continue
-                cprompt = str(cmeta.get("clarify_prompt") or "").strip()
-                if not cprompt:
-                    continue
-                entries.append(
-                    {
-                        "role": "auto",
-                        "seq": None,
-                        "msg_type": "",
-                        "filter_category": "",
-                        "filter_reason": "",
-                        "link_meta": None,
-                        "attachment": None,
-                        "content": cprompt,
-                        "created_at_epoch": float(cmeta["asked_at_epoch"]),
-                        "created_at_utc": str(cmeta["asked_at_utc"]),
-                        "is_current": False,
-                        "status": "sent",
-                        "trigger_kind": "clarify",
-                        "operator_username": "",
-                        "_anchor_seq": max_seq_by_batch.get(bid, _anchor_seq_for_time(float(cmeta["asked_at_epoch"]))),
-                        "_role_order": 1,
-                        "_tie_id": int(cmeta["clarify_id"]),
                     }
                 )
 
@@ -7010,112 +6912,6 @@ class SupportStore:
             ]
             return item
 
-    def get_active_clarification(
-        self, account_id: str, reader_id: str, *, now_epoch: float | None = None
-    ) -> ClarificationSnapshot | None:
-        """Return unexpired pending clarification for `(account_id, reader_id)`, expiring stale ones."""
-        with self._lock:
-            acct = account_id or "default"
-            row = self._conn.execute(
-                """
-                SELECT * FROM clarification_states
-                WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply'
-                ORDER BY clarify_id DESC
-                LIMIT 1
-                """,
-                (acct, reader_id),
-            ).fetchone()
-            if row is None:
-                return None
-            now_val = float(self._clock() if now_epoch is None else now_epoch)
-            if float(row["expires_at_epoch"]) <= now_val:
-                with self._conn:
-                    self._conn.execute(
-                        """
-                        UPDATE clarification_states
-                        SET status = 'expired'
-                        WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply' AND expires_at_epoch <= ?
-                        """,
-                        (acct, reader_id, now_val),
-                    )
-                return None
-            return ClarificationSnapshot(
-                clarify_id=int(row["clarify_id"]),
-                account_id=str(row["account_id"]),
-                reader_id=str(row["reader_id"]),
-                status=str(row["status"]),
-                original_batch_id=int(row["original_batch_id"]) if row["original_batch_id"] is not None else None,
-                original_question=str(row["original_question"]),
-                clarify_prompt=str(row["clarify_prompt"]),
-                attempt_count=int(row["attempt_count"]),
-                asked_at_epoch=float(row["asked_at_epoch"]),
-                asked_at_utc=str(row["asked_at_utc"]),
-                expires_at_epoch=float(row["expires_at_epoch"]),
-                consumed_at_utc=row["consumed_at_utc"],
-            )
-
-    def set_active_clarification(
-        self,
-        *,
-        account_id: str,
-        reader_id: str,
-        original_batch_id: int | None,
-        original_question: str,
-        clarify_prompt: str,
-        ttl_seconds: float = DEFAULT_CLARIFICATION_TTL_SECONDS,
-        now_epoch: float | None = None,
-    ) -> int:
-        """Persist a new single clarification state, expiring any prior pending row."""
-        with self._lock:
-            now_val = float(self._clock() if now_epoch is None else now_epoch)
-            now_utc = _utc_iso(now_val)
-            acct = account_id or "default"
-            with self._conn:
-                self._conn.execute(
-                    """
-                    UPDATE clarification_states
-                    SET status = 'expired'
-                    WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply'
-                    """,
-                    (acct, reader_id),
-                )
-                cursor = self._conn.execute(
-                    """
-                    INSERT INTO clarification_states(
-                        account_id, reader_id, status, original_batch_id,
-                        original_question, clarify_prompt, attempt_count,
-                        asked_at_epoch, asked_at_utc, expires_at_epoch
-                    ) VALUES (?, ?, 'awaiting_reply', ?, ?, ?, 1, ?, ?, ?)
-                    """,
-                    (
-                        acct,
-                        reader_id,
-                        original_batch_id,
-                        original_question,
-                        clarify_prompt,
-                        now_val,
-                        now_utc,
-                        now_val + max(60.0, ttl_seconds),
-                    ),
-                )
-                return int(cursor.lastrowid)
-
-    def consume_active_clarification(
-        self, account_id: str, reader_id: str, *, now_epoch: float | None = None
-    ) -> None:
-        with self._lock:
-            now_val = float(self._clock() if now_epoch is None else now_epoch)
-            now_utc = _utc_iso(now_val)
-            with self._conn:
-                self._conn.execute(
-                    """
-                    UPDATE clarification_states
-                    SET status = 'consumed', consumed_at_utc = ?
-                    WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply'
-                    """,
-                    (now_utc, account_id or "default", reader_id),
-                )
-
     def record_triage_run(
         self,
         *,
@@ -7245,7 +7041,6 @@ class SupportStore:
         expected_maintenance_epoch: int | None,
         stage_path: str,
         reply_preview: str,
-        clarify_ttl_seconds: float,
         closed_reopen_window_seconds: float,
         persist_outbound: bool,
         shadow_reasons: dict[str, str | None],
@@ -7272,42 +7067,17 @@ class SupportStore:
                 if plan.append_to_staff_case or plan.campus_issue:
                     raise TriageTargetUnavailable(plan.target_staff_case_id)
                 return None
-            if (reply_preview or plan.set_clarification_prompt) and plan.trigger_kind not in ("emergency", "feedback") and (
+            if reply_preview and plan.trigger_kind not in ("emergency", "feedback") and (
                 self._session_human_case_locked(account_id, reader_id, source_event_seq, now_epoch=now_val) is not None
             ):
                 reply_preview = ""
-                plan = replace(plan, reply_text="", set_clarification_prompt="", allow_closed_case_reopen=False)
-                if plan.trigger_kind == "greeting":
-                    plan = replace(plan, consume_clarification=False)
-                elif not plan.campus_issue and plan.target_staff_case_id is None and not plan.create_staff_todo:
+                plan = replace(plan, reply_text="", allow_closed_case_reopen=False)
+                if (plan.trigger_kind != "greeting" and not plan.campus_issue
+                        and plan.target_staff_case_id is None and not plan.create_staff_todo):
                     stage_path = "decision_staff"
                     plan = replace(plan, stage_path=stage_path, trigger_kind="fallback_staff", create_staff_todo=True)
 
             now_utc = _utc_iso(now_val)
-            consumed = None
-            if plan.consume_clarification and reader_id:
-                consumed = self._conn.execute(
-                    """UPDATE clarification_states SET status = 'consumed', consumed_at_utc = ?
-                       WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply'
-                       RETURNING clarify_id""",
-                    (now_utc, account_id, reader_id),
-                ).fetchone()
-            # A prompt withheld by the selected level is not an active question to the reader.
-            if plan.set_clarification_prompt and reader_id and shadow_reasons.get(plan.trigger_kind) != "shadow_level":
-                self._conn.execute(
-                    """UPDATE clarification_states SET status = 'expired'
-                       WHERE account_id = ? AND reader_id = ? AND status = 'awaiting_reply'""",
-                    (account_id, reader_id),
-                )
-                self._conn.execute(
-                    """INSERT INTO clarification_states(
-                           account_id, reader_id, status, original_batch_id, original_question,
-                           clarify_prompt, attempt_count, asked_at_epoch, asked_at_utc, expires_at_epoch
-                       ) VALUES (?, ?, 'awaiting_reply', ?, ?, ?, 1, ?, ?, ?)""",
-                    (account_id, reader_id, batch_id, plan.combined_question, plan.set_clarification_prompt,
-                     now_val, now_utc, now_val + max(60.0, clarify_ttl_seconds)),
-                )
-
             created_case_id = outcome.staff_case_id
             created_feedback_id: int | None = None
             reopened_existing = False
@@ -7438,13 +7208,12 @@ class SupportStore:
                        batch_id, account_id, reader_id, generation, clarified_already,
                        stage_path, decision_route, decision_preset_id, decision_confidence,
                        decision_duration_ms, preset_id, source_url, section_title,
-                       reply_preview, staff_case_id, learned_rule_id, consumed_clarify_id, created_at_epoch, created_at_utc
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       reply_preview, staff_case_id, learned_rule_id, created_at_epoch, created_at_utc
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (batch_id, account_id, reader_id, generation, int(bool(plan.clarified_already)), recorded_stage,
                  plan.decision_route, plan.decision_preset_id, plan.decision_confidence,
                  plan.decision_duration_ms, plan.preset_id, plan.source_url, plan.section_title,
-                 effective_reply_preview, created_case_id, plan.learned_rule_id, consumed[0] if consumed else None,
-                 now_val, now_utc),
+                 effective_reply_preview, created_case_id, plan.learned_rule_id, now_val, now_utc),
             )
             run_id = int(cursor.lastrowid)
             delivery_trigger_kind = "staff_case_reopened" if reopened_existing else plan.trigger_kind
@@ -7616,9 +7385,6 @@ class SupportStore:
                 ("sending", "")
             )
             attempted_at = now if status == "sending" else None
-            if (status == "cancelled" and row["trigger_kind"] == "clarify"
-                    and row["generation"] == row["batch_generation"]):
-                self._expire_unsent_clarification_locked(int(row["batch_id"]))
             self._conn.execute(
                 """
                 UPDATE outbound_replies
@@ -7766,11 +7532,6 @@ class SupportStore:
                    GROUP BY tr.stage_path"""
             ).fetchall()
             triage_stages = {str(r["stage_path"]): int(r["cnt"]) for r in triage_rows}
-            active_clarifications = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM clarification_states WHERE status = 'awaiting_reply'"
-                ).fetchone()[0]
-            )
             dynamic_allowlist_count = int(
                 self._conn.execute("SELECT COUNT(*) FROM auto_reply_allowlist").fetchone()[0]
             )
@@ -7788,7 +7549,6 @@ class SupportStore:
                 "preempted_total": preempted_total,
                 "multi_message_batches": multi_message_batches,
                 "open_staff_cases": open_cases,
-                "active_clarifications": active_clarifications,
                 "dynamic_allowlist_count": dynamic_allowlist_count,
                 "feedback_count": feedback_total,
                 "triage_stages": triage_stages,
@@ -7977,6 +7737,13 @@ class SupportStore:
             raise failure
         return deleted_total
 
+    def _clear_legacy_clarifications_locked(self) -> None:
+        # Old rows can reference merge_batches even though restores no longer import them.
+        if self._conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'clarification_states'"
+        ).fetchone():
+            self._conn.execute("DELETE FROM main.clarification_states")
+
     def _history_table_counts_locked(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for table in OPERATIONAL_HISTORY_TABLES:
@@ -8056,6 +7823,7 @@ class SupportStore:
 
                 with self._conn:
                     counts = self._history_table_counts_locked()
+                    self._clear_legacy_clarifications_locked()
                     for table in OPERATIONAL_HISTORY_TABLES:
                         self._conn.execute(f"DELETE FROM {table}")
                     committed_epoch = self._write_next_maintenance_epoch_locked()
@@ -8139,8 +7907,15 @@ class SupportStore:
                     self._conn.execute("BEGIN")
                     counts = self._history_table_counts_locked()
                     for table in OPERATIONAL_HISTORY_TABLES + RESTORABLE_CONFIG_TABLES:
+                        columns = "*"
+                        if table == "triage_runs":
+                            columns = ", ".join(
+                                '"' + row["name"].replace('"', '""') + '"'
+                                for row in self._conn.execute("PRAGMA main.table_info(triage_runs)")
+                                if row["name"] != "consumed_clarify_id"
+                            )
                         self._conn.execute(
-                            f'CREATE TABLE download."{table}" AS SELECT * FROM main."{table}"'
+                            f'CREATE TABLE download."{table}" AS SELECT {columns} FROM main."{table}"'
                         )
                     self._conn.execute(
                         "CREATE TABLE download.schema_meta AS SELECT key, value FROM main.schema_meta "
@@ -8268,6 +8043,7 @@ class SupportStore:
                         for srow in self._conn.execute("SELECT name, seq FROM sqlite_sequence").fetchall():
                             prev_seq[str(srow["name"])] = int(srow["seq"])
 
+                    self._clear_legacy_clarifications_locked()
                     for tbl in delete_order:
                         self._conn.execute(f'DELETE FROM "{tbl}"')
 
@@ -8283,6 +8059,8 @@ class SupportStore:
                             for r in src_conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()
                         }
                         common_cols = [c for c in main_cols if c in src_cols]
+                        if tbl == "triage_runs" and "consumed_clarify_id" in common_cols:
+                            common_cols.remove("consumed_clarify_id")
                         if not common_cols:
                             continue
                         col_sql = ", ".join(f'"{c}"' for c in common_cols)

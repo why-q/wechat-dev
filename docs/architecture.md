@@ -48,7 +48,7 @@ flowchart TD
     LEN -->|否| M
     LEN -->|是| LONG[简短结论 + 来源 URL 与小节标题]
     T2 -->|emergency| EMG
-    T2 -->|需澄清且未达上限| CLR[追问一次，状态保留 30 分钟]
+    T2 -->|需澄清且未达上限| CLR[同一问题只追问一次]
     T2 -->|无依据 / 异常 / 澄清超限| FBK
 ```
 
@@ -118,7 +118,7 @@ flowchart TD
   - `clarify` 须 `>= SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE`（`0.40`），低置信度降级 `staff_action`；
   - `emergency` 须 `>= SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE`（`0.35`）下发热线并建 `emergency` 工单，低置信度降级普通 `staff_todo`；`staff_action` 先建 `staff_todo` 再发兜底模板。
   - `triage_runs.decision_confidence` 对非预设路由统一记录 `route_confidence`。
-- **Tier 2（仅 `0.*` 公开语料 RAG）**：仅收录 `0.` 前缀文档，提取 `source` 并剥离 YAML，按 `MarkdownNodeParser` + `SentenceSplitter(512, 80)` 分块，默认 `top_k=4`、`min_score=0.2`。剔除模型裸链，严格依据命中节点元数据核对出处；超 `220` 字时返回简短结论 + 按站点策略格式化的来源与小节标题。支持 `emergency` 出口（`tier2_emergency`）；每个问题最多澄清 `1` 次（状态有效 30 分钟），超限转人工兜底。开启 `SUPPORT_RAG_PRESET_SCAN_ENABLED=true`（默认关闭）时，Tier 2 命中回复可复用 `maybe_scan_preset_draft` 生成待双审 `1.*` 草稿。
+- **Tier 2（仅 `0.*` 公开语料 RAG）**：仅收录 `0.` 前缀文档，提取 `source` 并剥离 YAML，按 `MarkdownNodeParser` + `SentenceSplitter(512, 80)` 分块，默认 `top_k=4`、`min_score=0.2`。剔除模型裸链，严格依据命中节点元数据核对出处；超 `220` 字时返回简短结论 + 按站点策略格式化的来源与小节标题。支持 `emergency` 出口（`tier2_emergency`）；根据过去 24 小时内成功发出的追问判断是否已澄清。同一问题追问后仍不明确就转人工，新问题独立处理。开启 `SUPPORT_RAG_PRESET_SCAN_ENABLED=true`（默认关闭）时，Tier 2 命中回复可复用 `maybe_scan_preset_draft` 生成待双审 `1.*` 草稿。
 - **AI 答复提示**：仅 Tier 2 答复附加，可在「知识与规则 → 固定模板」编辑；提示正文上限 600 UTF-8 字节，整条消息上限 1800 字节。旧运行目录缺少此模板时使用内置文案，首次保存后持久化。
 
 ### 自学习词库闭环（`learned_rules.py`）
@@ -156,7 +156,7 @@ flowchart TD
 | | `staff_cases` / `staff_case_messages` | 紧急与待办工单（`open`/`replied`/`closed`/`ignored`）、承办部门、可选校区与图文/链接时间线 |
 | | `staff_case_transfers` | 部门转派与退回记录，含前后部门、操作人、内部理由和时间 |
 | | `feedback_records` | 读者非紧急建议与表扬 |
-| | `clarification_states` / `triage_runs` / `triage_feedback` | 单次澄清状态、全链路分诊审计与误判标注 |
+| | `triage_runs` / `triage_feedback` | 全链路分诊审计与误判标注 |
 | | `outbound_replies` | 待发、发送中、成功、失败、结果未确认、已取消和参考草稿 |
 | **当前待办** | `pending_inbound_work` | 待处理回执和图片下载，随入站消息清理，不从备份恢复发送任务 |
 | **可恢复配置**（`RESTORABLE_CONFIG_TABLES`，共 8 张；清空历史保留，支持恢复可选同步） | `auto_reply_allowlist` / `static_allowlist_opt_out` | 动态灰度白名单与退出静态名单的记录 |

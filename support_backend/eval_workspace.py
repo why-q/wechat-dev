@@ -22,7 +22,7 @@ from .assets_migration import (
     resolve_active_eval_cases_path,
     resolve_active_presets_dirs,
 )
-from .db import BatchSnapshot, FlushOutcome, SupportStore
+from .db import SupportStore
 from .eval_export import export_eval_candidates
 from .eval_runner import (
     MAX_EVAL_CONCURRENCY,
@@ -714,7 +714,7 @@ class EvalWorkspace:
                 with tempfile.TemporaryDirectory(prefix="eval-sandbox-") as tmp:
                     store = SupportStore(
                         Path(tmp) / "sandbox.db",
-                        merge_enabled=False,
+                        defer_case_routing_to_triage=True,
                         filter_rules_getter=(
                             (lambda: active_filter_catalog)
                             if active_filter_catalog is not None
@@ -724,11 +724,12 @@ class EvalWorkspace:
                     try:
                         account_id = "sandbox_acc"
                         reader_id = "sandbox_reader"
-                        _seed_case_fixture(
+                        outcome = _seed_case_fixture(
                             store,
                             account_id=account_id,
                             reader_id=reader_id,
                             fixture=active_fixture,
+                            question=decision.normalized_text or question,
                         )
 
                         responder = SupportResponder(
@@ -749,28 +750,6 @@ class EvalWorkspace:
                             prompt_catalog=active_prompt_catalog,
                             policy_catalog=active_policy_catalog,
                             runtime_index_dir=self.runtime_index_dir,
-                        )
-                        now = time.time()
-                        batch = BatchSnapshot(
-                            batch_id=1,
-                            account_id=account_id,
-                            reader_id=reader_id,
-                            status="flushed",
-                            first_received_at_epoch=now,
-                            last_received_at_epoch=now,
-                            quiet_deadline_epoch=now,
-                            max_deadline_epoch=now,
-                            flush_at_epoch=now,
-                            message_count=1,
-                            merged_text=decision.normalized_text or question,
-                            flushed_at_epoch=now,
-                            route_stage="ready_for_triage",
-                            staff_case_id=None,
-                        )
-                        outcome = FlushOutcome(
-                            batch=batch,
-                            event_seqs=(1,),
-                            route_stage="ready_for_triage",
                         )
                         plan = asyncio.run(responder.triage(outcome))
                     finally:
