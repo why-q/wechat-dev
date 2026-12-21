@@ -121,6 +121,27 @@ class InboxSessionTests(unittest.TestCase):
         self.assertEqual([s['seq'] for s in self.sessions()], [latest.seq, third.seq])
         self.assertEqual(self.store.count_librarian_inbox(group_sessions=True), 2)
 
+    def test_non_question_turn_extends_takeover_and_later_answer_covers_session(self):
+        handoff = self.receive('人工')
+        self.now += 20 * 3600
+        punctuation = self.receive('。')
+        self.assertEqual(punctuation.filter_decision.category, 'invalid')
+        self.now += 6 * 3600
+        self.assertFalse(self.receive('你好').pending_direct_reply)
+        self.assertEqual(self.sessions()[0]['session_message_count'], 3)
+        self.store.close_staff_case(handoff.staff_case_id)
+        question = self.receive('借书要带什么？')
+        self.store.flush_batch(question.batch.batch_id)
+        self.store.record_outbound_reply(
+            account_id='library', reader_id='reader', trigger_kind='tier2_short',
+            trigger_ref_id=question.batch.batch_id, outbox_event_seq=question.seq,
+            content='请带校园卡。', delivery_mode='direct_https', status='sent',
+        )
+        self.assertEqual(self.sessions(inbox_filter='hide_replied'), [])
+        self.now += 24 * 3600 + 1
+        self.assertTrue(self.receive('你好').pending_direct_reply)
+        self.assertEqual(len(self.sessions()), 2)
+
     def test_reply_reorders_one_conversation_and_cursor_does_not_mix_owners(self):
         first = self.receive('请问几点开馆？')
         self.now += 1

@@ -3199,16 +3199,14 @@ class SupportStore:
         self, account_id: str, reader_id: str, event_seq: int, now_epoch: float,
     ) -> tuple[str, list[Any]]:
         clauses, params = self._retained_inbox_clauses(now_epoch)
-        clauses.extend((
-            "ie.account_id = ?", "ie.reader_id = ?", "ie.ignored_at_epoch IS NULL",
-            """(ie.filter_category IN ('question', 'greeting', 'human_request', 'feedback', 'emergency')
-                OR ie.staff_case_id IS NOT NULL OR ie.context_consumed_at_epoch IS NOT NULL OR ie.seq = ?)""",
-        ))
-        params.extend((account_id or "default", reader_id, event_seq, event_seq))
+        # Build the same timeline as the inbox before excluding ignored work.
+        clauses.append("ie.account_id = ? AND ie.reader_id = ?")
+        params.extend((account_id or "default", reader_id, event_seq))
         return f"""{_inbox_session_ctes(clauses, INBOX_FILTER_ALL)}, case_session_events AS MATERIALIZED (
             SELECT ie.seq, ie.batch_id, ie.staff_case_id, ie.received_at_epoch
             FROM session_members member JOIN inbound_events ie USING(seq)
             WHERE member.session_seq = (SELECT session_seq FROM session_members WHERE seq = ?)
+              AND ie.ignored_at_epoch IS NULL
         )""", params
 
     def _session_human_case_locked(
