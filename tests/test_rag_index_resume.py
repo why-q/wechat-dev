@@ -24,6 +24,7 @@ from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
 from support_backend.responder import SupportResponder
 from tests.test_dashboard import _basic_auth
+from tests.test_history_restore_transaction import _write_asset_manifest
 
 
 _OLD_TEXT = "旧资料最多借阅二十册。"
@@ -86,6 +87,7 @@ class CorpusRestoreIndexResumeTests(unittest.IsolatedAsyncioTestCase):
         with ZipFile(stream, "w") as archive:
             archive.write(self.archive_db, "support.sqlite")
             archive.writestr(f"assets/corpus/{_NEW_FILE}", _markdown(text))
+            _write_asset_manifest(archive)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=_ORIGIN) as client:
             response = await client.post(
                 "/dashboard/admin/history/restore",

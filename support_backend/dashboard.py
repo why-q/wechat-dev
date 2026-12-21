@@ -8056,7 +8056,7 @@ def create_dashboard_router(
                 "media_file_count": media_count,
                 "media_truncated": media_omitted_count > 0,
                 "media_omitted_count": media_omitted_count,
-                "includes_assets": bool(include_assets and asset_count > 0),
+                "includes_assets": asset_stats.get("includes_assets", False),
                 "asset_file_count": asset_count,
                 "asset_omitted_count": 0,
                 "zip_bytes": len(zip_bytes),
@@ -8115,8 +8115,6 @@ def create_dashboard_router(
                 if restore_assets and (extracted_assets or empty_categories):
                     validated_assets = await asyncio.to_thread(dashboard_backup.validate_backup_assets, extracted_assets)
                     for cat in empty_categories:
-                        if cat in validated_assets[0]:
-                            raise ValueError("invalid_backup_assets")
                         validated_assets[0][cat] = {}
 
                 reload_config = getattr(pipeline, "_reload_restored_configuration", None)

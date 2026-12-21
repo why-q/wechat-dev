@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import closing
 import io
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -29,6 +30,33 @@ _SECOND_NAME = "b" * 32 + ".png"
 _ARCHIVE_RELAY = b'{"msg_id":"archived-relay"}\n'
 _ARCHIVE_CORPUS = b"# Archive\n\nArchived guide.\n"
 _CORPUS_FILE = "9. Handbook.md"
+
+
+def _write_asset_manifest(archive: ZipFile) -> None:
+    file_count = total_bytes = 0
+    for info in archive.infolist():
+        if info.filename.startswith("assets/") and not info.is_dir():
+            file_count += 1
+            total_bytes += info.file_size
+    archive.writestr("backup-manifest.json", json.dumps({
+        "includes_assets": True,
+        "asset_file_count": file_count,
+        "asset_total_bytes": total_bytes,
+        "empty_asset_categories": [],
+        "asset_truncated": False,
+        "asset_omitted_count": 0,
+    }))
+
+
+def _make_asset_backup(entries: dict[str, bytes]) -> bytes:
+    """Recount files after editing a fixture so the restore reaches content validation."""
+    stream = io.BytesIO()
+    with ZipFile(stream, "w") as archive:
+        for name, raw in entries.items():
+            if name != "backup-manifest.json":
+                archive.writestr(name, raw)
+        _write_asset_manifest(archive)
+    return stream.getvalue()
 
 
 class HistoryRestoreTransactionTests(unittest.TestCase):
@@ -105,6 +133,7 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
                 backup.writestr("relay-events.jsonl", _ARCHIVE_RELAY)
             if with_assets:
                 backup.writestr(f"assets/corpus/{_CORPUS_FILE}", _ARCHIVE_CORPUS)
+                _write_asset_manifest(backup)
         return archive.getvalue(), ids
 
     def _restore(self, filename: str, data: bytes, *, restore_assets: bool = False) -> dict[str, str]:

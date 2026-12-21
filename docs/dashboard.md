@@ -78,7 +78,7 @@
 
 如果下载提示「图片完整性待核对」，请先检查压缩包中 `backup-manifest.json` 的 `media_omitted_count` 和 `media/` 目录。确认所需图片都已留存后再清空历史。
 
-恢复时，勾选资产会让各类资料回到备份时的状态，包括当时已清空的目录。旧备份若标明漏存了资产，只能取消勾选资产后恢复历史。
+勾选恢复资产后，系统按类别替换资料，只有清单明确标为空的目录才会被清空。若资产清单缺失、重复、未列明空目录、标明有遗漏，或文件数、总字节数与压缩包不符，系统会拒绝整次导入。遇到这类旧备份，请取消勾选恢复资产，只恢复业务历史。
 
 - **一键热备份（仅管理员，`POST /dashboard/admin/history/backup`）**：仅导出可恢复的业务历史、配置和版本信息，不含后台账号、密码哈希及登录会话。打包 `support.sqlite`、`backup-manifest.json` 与 `relay-events.jsonl` 为 ZIP；支持勾选 `include_media=yes` 打包本地图片与 `include_assets=yes` 打包全部 7 类运行期资产（含 6 类 Markdown 资产与统一评测题库 `eval/cases.jsonl`）。
   - 此页面用于恢复读者历史。附件选项只包含读者和馆员在咨询中发送的图片。整机迁移请按[离线归档流程](observability.md#容量预警与离线归档)复制完整状态目录，包括馆员反馈附件目录 `staff-feedback-media/`。反馈附件另设目录时需一同复制。

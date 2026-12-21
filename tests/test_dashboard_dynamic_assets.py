@@ -41,6 +41,7 @@ from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog
 from support_backend.rag_pipeline import RagPromotionManager
 from support_backend.templates import TemplateCatalog, render_template_markdown
+from tests.test_history_restore_transaction import _make_asset_backup
 
 try:
     from tests.test_dashboard_rag import _HttpsASGIClient, _editor_revision, _multipart_body
@@ -1812,6 +1813,18 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 413)
                 self.assertNotIn("content-disposition", response.headers)
 
+    def _restore_backup(self, archive: bytes, *, restore_assets: bool = True) -> str:
+        body, content_type = _multipart_body(
+            {"confirm": "yes", "restore_assets": "yes" if restore_assets else "no"},
+            [("backup_file", "backup.zip", archive)],
+        )
+        result = self.client.https_request(
+            "POST", "/dashboard/admin/history/restore", body=body,
+            headers={**self.admin_post_headers, "content-type": content_type},
+        )
+        self.assertEqual(result.status_code, 303)
+        return result.headers["location"]
+
     def test_restore_empty_corpus_and_presets_removes_new_files_and_refreshes_index(self) -> None:
         for directory in (self.dynamic_corpus_dir, self.dynamic_presets_dir):
             for path in directory.glob("*.md"):
@@ -1825,17 +1838,33 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         preset = self.dynamic_presets_dir / "1. 新模板.md"
         for path in (corpus, preset):
             path.write_text("新增内容", encoding="utf-8")
-        body, content_type = _multipart_body(
-            {"confirm": "yes", "restore_assets": "yes"}, [("backup_file", "backup.zip", backup.body)]
-        )
-        result = self.client.https_request(
-            "POST", "/dashboard/admin/history/restore", body=body,
-            headers={**self.admin_post_headers, "content-type": content_type},
-        )
-        self.assertIn("result=history-restored", result.headers["location"])
+        self.assertIn("result=history-restored", self._restore_backup(backup.body))
         self.manager.wait_for_idle(timeout=5.0)
         self.assertFalse(corpus.exists())
         self.assertFalse(preset.exists())
+        self.assertEqual(len(self.rebuild_calls), 1)
+
+    def test_only_explicitly_empty_categories_are_cleared_without_asset_files(self) -> None:
+        from support_backend.dashboard_backup import build_history_backup_zip
+
+        empty = self.root / "empty"
+        empty.mkdir()
+        backup, *_ = build_history_backup_zip(
+            self.store, relay_store=None, operator="admin", now_epoch=self.store.now(),
+            include_assets=True, asset_dirs={"corpus": empty},
+        )
+        with zipfile.ZipFile(io.BytesIO(backup)) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        manifest = json.loads(entries["backup-manifest.json"])
+        manifest["includes_assets"] = False
+        entries["backup-manifest.json"] = json.dumps(manifest).encode()
+        self.assertIn("result=history-restore-corrupt", self._restore_backup(_make_zip_bytes(entries)))
+        self.assertTrue((self.dynamic_corpus_dir / "0. 常见问题.md").exists())
+
+        self.assertIn("result=history-restored", self._restore_backup(backup))
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertFalse(list(self.dynamic_corpus_dir.glob("*.md")))
+        self.assertTrue((self.dynamic_presets_dir / "1. 开馆时间.md").exists())
         self.assertEqual(len(self.rebuild_calls), 1)
 
     def test_corpus_edits_wait_for_restore_snapshot_and_publish_or_rollback(self) -> None:
@@ -1843,7 +1872,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         markdown = "# Handbook\n\nA guide to library services.\n"
         database = self.root / "restore-corpus.sqlite"
         self.store.export_sqlite_backup(database)
-        archive = _make_zip_bytes({
+        archive = _make_asset_backup({
             "support.sqlite": database.read_bytes(), f"assets/corpus/{archived}": markdown.encode(),
         })
         body, content_type = _multipart_body(
@@ -1935,24 +1964,63 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
                 self.assertEqual((corpus / archived).exists(), final_phase == "publish")
                 self.manager.wait_for_idle(timeout=5.0)
 
-    def test_truncated_legacy_assets_do_not_replace_live_files(self) -> None:
+    def test_incomplete_legacy_assets_allow_only_history_restore(self) -> None:
         database = self.root / "backup.sqlite"
         self.store.export_sqlite_backup(database)
-        archive = _make_zip_bytes({
-            "support.sqlite": database.read_bytes(),
-            "assets/corpus/9. 本馆简介.md": b"background",
-            "backup-manifest.json": b'{"asset_truncated":true,"asset_omitted_count":1}',
-        })
-        for restore_assets, expected in (("yes", "history-restore-corrupt"), ("no", "history-restored")):
-            body, content_type = _multipart_body(
-                {"confirm": "yes", "restore_assets": restore_assets}, [("backup_file", "old.zip", archive)]
-            )
-            result = self.client.https_request(
-                "POST", "/dashboard/admin/history/restore", body=body,
-                headers={**self.admin_post_headers, "content-type": content_type},
-            )
-            self.assertIn(f"result={expected}", result.headers["location"])
-            self.assertTrue((self.dynamic_corpus_dir / "0. 常见问题.md").exists())
+        entries = {"support.sqlite": database.read_bytes(), "assets/corpus/9. 本馆简介.md": b"background"}
+        live = {path: path.read_bytes() for path in self.dynamic_corpus_dir.glob("*.md")}
+        for manifest in (None, b'{"asset_truncated":true,"asset_omitted_count":1}'):
+            with self.subTest(manifest=manifest):
+                if manifest is not None:
+                    entries["backup-manifest.json"] = manifest
+                archive = _make_zip_bytes(entries)
+                epoch = self.store.maintenance_epoch
+                self.assertIn("result=history-restore-corrupt", self._restore_backup(archive))
+                self.assertEqual(self.store.maintenance_epoch, epoch)
+                self.assertEqual({path: path.read_bytes() for path in live}, live)
+                self.assertIn("result=history-restored", self._restore_backup(archive, restore_assets=False))
+                self.assertGreater(self.store.maintenance_epoch, epoch)
+                self.assertEqual({path: path.read_bytes() for path in live}, live)
+        self.assertFalse(self.rebuild_calls)
+
+    def test_ambiguous_or_inconsistent_asset_manifest_rejects_entire_restore(self) -> None:
+        database = self.root / "backup.sqlite"
+        self.store.export_sqlite_backup(database)
+        entries = {"support.sqlite": database.read_bytes(), "assets/corpus/9. 本馆简介.md": b"background"}
+        with zipfile.ZipFile(io.BytesIO(_make_asset_backup(entries))) as archive:
+            raw = archive.read("backup-manifest.json")
+        manifest = json.loads(raw)
+        epoch = self.store.maintenance_epoch
+
+        def reject(data: bytes) -> None:
+            entries["backup-manifest.json"] = data
+            self.assertIn("result=history-restore-corrupt", self._restore_backup(_make_zip_bytes(entries)))
+            self.assertEqual(self.store.maintenance_epoch, epoch)
+
+        reject(b"{invalid")
+        reject(b'{"asset_truncated":true,' + raw[1:])
+        for field in manifest:
+            with self.subTest(missing=field):
+                reject(json.dumps({k: v for k, v in manifest.items() if k != field}).encode())
+        for field, value in (
+            ("includes_assets", False), ("asset_truncated", True), ("asset_omitted_count", 1),
+            ("asset_file_count", 2), ("asset_total_bytes", 0), ("asset_file_count", True),
+            ("asset_omitted_count", False), ("asset_truncated", 0), ("asset_total_bytes", 10.0),
+            ("empty_asset_categories", None), ("empty_asset_categories", ["corpus"]),
+            ("empty_asset_categories", ["presets", "presets"]), ("empty_asset_categories", ["eval"]),
+            ("empty_asset_categories", ["unknown"]),
+        ):
+            with self.subTest(field=field, value=value):
+                reject(json.dumps({**manifest, field: value}).encode())
+
+        entries["backup-manifest.json"] = raw
+        duplicate = io.BytesIO(_make_zip_bytes(entries))
+        with zipfile.ZipFile(duplicate, "a") as archive, self.assertWarns(UserWarning):
+            archive.writestr("backup-manifest.json", raw)
+        self.assertIn("result=history-restore-corrupt", self._restore_backup(duplicate.getvalue()))
+        self.assertEqual(self.store.maintenance_epoch, epoch)
+        self.assertTrue((self.dynamic_corpus_dir / "0. 常见问题.md").exists())
+        self.assertTrue((self.dynamic_presets_dir / "1. 开馆时间.md").exists())
 
     def test_history_backup_and_restore_assets_round_trip(self) -> None:
         # 1) Customize a template and verify admin panel exposes both asset checkboxes.
@@ -2190,7 +2258,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(backup_zip_bytes), "r") as orig:
             entries = {info.filename: orig.read(info.filename) for info in orig.infolist() if not info.is_dir()}
         entries["assets/templates/broken_tpl.md"] = b"---\nid: [unclosed\n---\nbad\n"
-        bad_zip = _make_zip_bytes(entries)
+        bad_zip = _make_asset_backup(entries)
         mp_bad, ct_bad = _multipart_body(
             {"confirm": "yes", "restore_assets": "yes"},
             [("backup_file", "bad_assets.zip", bad_zip)],

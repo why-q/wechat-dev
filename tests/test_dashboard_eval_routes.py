@@ -28,6 +28,7 @@ from support_backend.eval_schema import (
     serialize_eval_cases_jsonl,
 )
 from support_backend.eval_workspace import EvalWorkspace
+from tests.test_history_restore_transaction import _write_asset_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
@@ -366,6 +367,7 @@ if (!question.required) throw Error('text messages must require a question');
             with zipfile.ZipFile(buffer, "w") as archive:
                 archive.write(sqlite_backup, "support.sqlite")
                 archive.writestr("assets/eval/cases.jsonl", serialize_eval_cases_jsonl([backup]))
+                _write_asset_manifest(archive)
             backup_zip = buffer.getvalue()
         self.workspace.runtime_dir.mkdir()
         new_question = "可以帮我联系馆员吗？"

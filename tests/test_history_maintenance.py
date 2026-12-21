@@ -36,6 +36,7 @@ from support_backend.dashboard import CLEAR_HISTORY_CONFIRM_PHRASE, create_dashb
 from support_backend.db import OPERATIONAL_HISTORY_TABLES
 from support_backend.filters import FilterDecision
 from tests.test_dashboard import _ASGIClient, _basic_auth
+from tests.test_history_restore_transaction import _write_asset_manifest
 
 
 def _seed_full_store(store: SupportStore) -> dict[str, int]:
@@ -2515,6 +2516,7 @@ with SupportStore(root / "support.sqlite") as store:
             backup.writestr("assets/templates/greeting.md", template("greeting", archived_greeting))
             backup.writestr("assets/templates/zz_archive.md", template("zz_archive", "备份新增模板"))
             backup.writestr("assets/.seed-state.json", '{"snapshot":"archive"}')
+            _write_asset_manifest(backup)
 
         for boundary, use_archive in (
             ("before_commit", False), ("after_commit", True), ("mid_assets", True),

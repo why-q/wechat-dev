@@ -39,6 +39,7 @@ from support_backend.eval_schema import (
 )
 from support_backend.eval_workspace import EvalWorkspace
 from support_backend.filter_rules import FilterRuleCatalog, FilterRuleDocument
+from tests.test_history_restore_transaction import _make_asset_backup
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CORPUS_DIR = REPO_ROOT / "rag-poc" / "corpus"
@@ -54,14 +55,6 @@ def _basic_auth(username: str, password: str) -> str:
 def _write_cases(path: Path, cases: list[EvalCase]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(serialize_eval_cases_jsonl(cases), encoding="utf-8")
-
-
-def _make_zip_bytes(entries: dict[str, bytes]) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for name, raw in entries.items():
-            zf.writestr(name, raw)
-    return buf.getvalue()
 
 
 class TestUnifiedEvalBank(unittest.TestCase):
@@ -550,7 +543,7 @@ class TestUnifiedEvalBank(unittest.TestCase):
                         if not info.is_dir()
                     }
                 entries[f"assets/eval/{EVAL_CASES_FILENAME}"] = b"{not valid json\n"
-                bad_zip = _make_zip_bytes(entries)
+                bad_zip = _make_asset_backup(entries)
                 bad_resp = client.post(
                     "/dashboard/admin/history/restore",
                     headers=admin_headers,

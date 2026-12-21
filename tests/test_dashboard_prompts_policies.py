@@ -43,6 +43,7 @@ from support_backend.prompts import (
 )
 from support_backend.rag_pipeline import RagPromotionManager
 from support_backend.templates import TemplateCatalog
+from tests.test_history_restore_transaction import _make_asset_backup
 
 try:
     from tests.test_dashboard_rag import _HttpsASGIClient, _editor_revision, _multipart_body
@@ -1146,7 +1147,7 @@ class DashboardPromptsPoliciesTests(unittest.TestCase):
             enabled=True,
             config={"patterns": [r"(a+)+$"]},
         ).encode("utf-8")
-        bad_zip = _make_zip_bytes(entries)
+        bad_zip = _make_asset_backup(entries)
         mp_bad, ct_bad = _multipart_body(
             {"confirm": "yes", "restore_assets": "yes"},
             [("backup_file", "bad.zip", bad_zip)],

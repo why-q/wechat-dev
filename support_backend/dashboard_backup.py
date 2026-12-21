@@ -163,6 +163,7 @@ def build_history_backup_zip(
                         asset_snapshot[arcname] = raw_asset
                         asset_bytes_total += len(raw_asset)
         asset_count = len(asset_snapshot)
+        includes_assets = bool(asset_count or empty_categories)
         if sqlite_path.stat().st_size > MAX_BACKUP_SQLITE_BYTES:
             raise ValueError("backup_too_large")
         includes_relay = relay_bytes is not None
@@ -243,7 +244,7 @@ def build_history_backup_zip(
                 "media_total_bytes": media_bytes_total,
                 "media_truncated": bool(media_omitted_count > 0),
                 "media_omitted_count": media_omitted_count,
-                "includes_assets": bool(include_assets and asset_count > 0),
+                "includes_assets": includes_assets,
                 "asset_file_count": asset_count,
                 "asset_total_bytes": asset_bytes_total,
                 "empty_asset_categories": empty_categories,
@@ -258,6 +259,7 @@ def build_history_backup_zip(
             raise ValueError("backup_too_large")
         zip_bytes = zip_path.read_bytes()
     if asset_stats is not None:
+        asset_stats["includes_assets"] = includes_assets
         asset_stats["asset_file_count"] = asset_count
         asset_stats["asset_total_bytes"] = asset_bytes_total
     return zip_bytes, counts, includes_relay, media_count, media_omitted_count
@@ -296,6 +298,44 @@ def _validate_relay_jsonl_bytes(raw_bytes: bytes) -> None:
 
 
 _BACKUP_ASSET_CATEGORIES = frozenset(ASSET_CATEGORIES)
+
+
+def _unique_manifest_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("invalid_backup_assets")
+    return fields
+
+
+def _validate_asset_manifest(raw: bytes, assets: Mapping[str, zipfile.ZipInfo]) -> set[str]:
+    try:
+        manifest = json.loads(raw, object_pairs_hook=_unique_manifest_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid_backup_assets") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("invalid_backup_assets")
+
+    empty = manifest.get("empty_asset_categories")
+    if not isinstance(empty, list) or any(cat not in ASSET_CATEGORIES or cat == "eval" for cat in empty):
+        raise ValueError("invalid_backup_assets")
+    empty_categories = set(empty)
+    if len(empty_categories) != len(empty) or (
+        empty_categories and any(key.partition("/")[0] in empty_categories for key in assets)
+    ):
+        raise ValueError("invalid_backup_assets")
+
+    for field, expected in (
+        ("includes_assets", bool(assets or empty_categories)),
+        ("asset_file_count", len(assets)),
+        ("asset_total_bytes", sum(info.file_size for info in assets.values())),
+        ("asset_truncated", False),
+        ("asset_omitted_count", 0),
+    ):
+        value = manifest.get(field)
+        # JSON booleans must not stand in for integer counts, or vice versa.
+        if type(value) is not type(expected) or value != expected:
+            raise ValueError("incomplete_backup_assets")
+    return empty_categories
 
 
 def extract_backup_upload(
@@ -340,6 +380,7 @@ def extract_backup_upload(
             infos = [info for info in all_infos if not info.is_dir()]
             sqlite_info: zipfile.ZipInfo | None = None
             relay_info: zipfile.ZipInfo | None = None
+            manifest_info: zipfile.ZipInfo | None = None
             flat_sqlites: list[zipfile.ZipInfo] = []
             media_infos: dict[str, zipfile.ZipInfo] = {}
             asset_infos: dict[str, zipfile.ZipInfo] = {}
@@ -353,6 +394,10 @@ def extract_backup_upload(
                     if relay_info is not None:
                         raise ValueError("duplicate_relay_log")
                     relay_info = info
+                elif name == "backup-manifest.json" and extracted_assets is not None:
+                    if manifest_info is not None:
+                        raise ValueError("invalid_backup_assets")
+                    manifest_info = info
                 elif name.startswith("media/"):
                     parts = PurePosixPath(name).parts
                     if len(parts) != 2 or parts[0] != "media" or not is_safe_storage_name(parts[1]):
@@ -389,21 +434,13 @@ def extract_backup_upload(
                     sqlite_info = flat_sqlites[0]
                 else:
                     raise ValueError("missing_backup_sqlite")
-            if extracted_assets is not None and "backup-manifest.json" in zf.namelist():
-                manifest = json.loads(_read_zip_member_bounded(
-                    zf, zf.getinfo("backup-manifest.json"), max_bytes=64 * 1024
-                ))
-                if (not isinstance(manifest, dict) or manifest.get("asset_truncated")
-                        or manifest.get("asset_omitted_count")
-                        or manifest.get("asset_file_count", len(asset_infos)) != len(asset_infos)):
-                    raise ValueError("incomplete_backup_assets")
-                empty = manifest.get("empty_asset_categories", [])
-                if not isinstance(empty, list) or any(
-                    cat not in ASSET_CATEGORIES or cat == "eval" for cat in empty
-                ):
-                    raise ValueError("invalid_backup_assets")
+            if manifest_info is not None:
+                raw_manifest = _read_zip_member_bounded(zf, manifest_info, max_bytes=64 * 1024)
+                empty = _validate_asset_manifest(raw_manifest, asset_infos)
                 if empty_categories is not None:
                     empty_categories.update(empty)
+            elif extracted_assets is not None and asset_infos:
+                raise ValueError("incomplete_backup_assets")
             sqlite_bytes = _read_zip_member_bounded(zf, sqlite_info, max_bytes=MAX_BACKUP_SQLITE_BYTES)
             if not sqlite_bytes.startswith(_SQLITE_MAGIC):
                 raise ValueError("invalid_sqlite_header")
@@ -438,7 +475,7 @@ def extract_backup_upload(
                 max_entry = 64 * 1024 if rel_key == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
                 per_file_cap = min(max_entry, remaining_asset_budget)
                 raw_asset = _read_zip_member_bounded(zf, ainfo, max_bytes=per_file_cap)
-                if b"\x00" in raw_asset:
+                if len(raw_asset) != ainfo.file_size or b"\x00" in raw_asset:
                     raise ValueError("invalid_backup_assets")
                 try:
                     decoded_asset = raw_asset.decode("utf-8")
