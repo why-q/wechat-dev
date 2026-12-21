@@ -52,6 +52,52 @@ class DispatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await pipeline.stop()
 
+    async def test_due_supplement_uses_next_slot_before_immediate_backlog(self):
+        with self._store(merge_enabled=False, max_preempts=None) as store:
+            started = asyncio.Queue()
+            release_blocker = asyncio.Event()
+
+            async def triage(outcome, *, allow_wait=True):
+                reader = outcome.batch.reader_id
+                started.put_nowait((reader, allow_wait))
+                if reader == "waiting" and allow_wait:
+                    raise WaitForSupplement
+                if reader == "blocker":
+                    await release_blocker.wait()
+
+            pipeline = SupportPipeline(store, triage_fn=triage, max_concurrent_triage=1,
+                                       stale_recovery_interval_seconds=0)
+
+            async def ingest(payload):
+                await pipeline.process_ingest_side_effects(pipeline.ingest_sync(payload), payload)
+
+            await pipeline.start()
+            try:
+                # Delay the older batch's callback so FIFO alone cannot give the timeout priority.
+                older = _text("older", reader="older")
+                pending = pipeline.ingest_sync(older)
+                await ingest(_text("wait", "请问如何", reader="waiting"))
+                await pipeline.wait_for_idle()
+                self.assertEqual(started.get_nowait(), ("waiting", True))
+
+                await ingest(_text("blocker", reader="blocker"))
+                self.assertEqual(await asyncio.wait_for(started.get(), 2), ("blocker", True))
+                await pipeline.process_ingest_side_effects(pending, older)
+                await ingest(_text("newer", reader="newer"))
+                self.now += 30
+                pipeline.notify_scheduler()
+                self.assertEqual(await pipeline.recover_stale_processing_now(), 0)
+                self.assertEqual(pipeline._background_slots(), 0)
+                release_blocker.set()
+
+                self.assertEqual(await asyncio.wait_for(started.get(), 2), ("waiting", False))
+                await pipeline.wait_for_idle()
+                self.assertEqual([started.get_nowait(), started.get_nowait()], [("older", True), ("newer", True)])
+                self.assertTrue(started.empty())
+            finally:
+                release_blocker.set()
+                await pipeline.stop(drain_timeout_seconds=1)
+
     async def test_supplement_wait_survives_restart_and_times_out_once(self):
         with self._store(merge_enabled=False, max_preempts=None) as store:
             calls = []

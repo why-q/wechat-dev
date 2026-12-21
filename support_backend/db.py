@@ -2939,20 +2939,41 @@ class SupportStore:
                 (self.now() + 30, batch.batch_id, batch.generation),
             )
 
-    def resume_due_supplements(self, now: float) -> float | None:
-        """Return the first deadline, promoting expired waits for immediate dispatch."""
+    def resume_due_supplements(
+        self, limit: int, *, excluded: tuple[int, ...], blocked_readers: tuple[tuple[str, str], ...],
+    ) -> tuple[list[BatchSnapshot], float | None]:
+        """Claim up to limit eligible timeouts and return the next eligible wait deadline."""
+        placeholders = ", ".join("?" for _ in excluded)
+        reader_filter = """
+            AND (account_id, reader_id) NOT IN (
+                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+            )
+        """ if blocked_readers else ""
+        reader_params = (json.dumps(blocked_readers),) if blocked_readers else ()
         with self._lock, self._conn:
-            deadline = self._conn.execute(
-                """SELECT MIN(flush_at_epoch) FROM merge_batches
-                   WHERE status = 'processing' AND route_stage = 'waiting_supplement'"""
-            ).fetchone()[0]
-            if deadline is not None and deadline <= now:
-                self._conn.execute(
-                    """UPDATE merge_batches SET route_stage = 'supplement_timeout'
-                       WHERE status = 'processing' AND route_stage = 'waiting_supplement' AND flush_at_epoch <= ?""",
-                    (now,),
-                )
-            return deadline
+            rows = self._conn.execute(
+                f"""SELECT * FROM merge_batches WHERE status = 'processing'
+                       AND route_stage IN ('waiting_supplement', 'supplement_timeout')
+                       AND batch_id NOT IN ({placeholders}) {reader_filter}
+                    ORDER BY route_stage = 'waiting_supplement', flush_at_epoch, batch_id LIMIT ?""",
+                (*excluded, *reader_params, limit),
+            ).fetchall()
+            now = self.now()
+            due = []
+            for row in rows:
+                if row["route_stage"] == "waiting_supplement":
+                    if row["flush_at_epoch"] > now:
+                        return due, row["flush_at_epoch"]
+                    row = self._conn.execute(
+                        """UPDATE merge_batches SET route_stage = 'supplement_timeout'
+                           WHERE batch_id = ? AND status = 'processing' AND route_stage = 'waiting_supplement'
+                             AND flush_at_epoch <= ? RETURNING *""",
+                        (row["batch_id"], now),
+                    ).fetchone()
+                    if row is None:
+                        continue
+                due.append(self._row_to_batch(row))
+            return due, None
 
     def prepare_immediate_generation(
         self, batch_id: int, expected_generation: int, *, now_epoch: float | None = None

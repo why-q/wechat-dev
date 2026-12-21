@@ -561,7 +561,7 @@ class SupportPipeline:
         self._last_stale_recovery_epoch = now_epoch
         self._start_recovery_readers(recovery, epoch)
         self._defer_immediate_batches(epoch=self.store.maintenance_epoch)
-        recovered_immediate = await self._refill_immediate_tasks()
+        recovered_immediate, _ = await self._refill_immediate_tasks()
         self._scheduler_task = self._loop.create_task(
             self._scheduler_loop(recovery, epoch), name="support-merge-scheduler",
         )
@@ -1411,11 +1411,9 @@ class SupportPipeline:
             self._defer_immediate_batches(epoch=epoch, first_id=batch_id)
             return False
         if (
-            (batch.account_id, batch.reader_id) in self._startup_recovery_readers
+            not from_backlog
+            or (batch.account_id, batch.reader_id) in self._startup_recovery_readers
             or self._background_slots() <= 0
-            or not from_backlog and (
-                self._immediate_backlog is not None or (self._flush_lock is not None and self._flush_lock.locked())
-            )
         ):
             self._defer_immediate_batches(epoch=epoch, first_id=batch_id)
             return False
@@ -1463,7 +1461,7 @@ class SupportPipeline:
                 WHERE b.batch_id >= ? AND (? IS NULL OR b.last_received_at_epoch <= ?)
                   AND b.batch_id NOT IN ({placeholders})
                   {reader_filter}
-                  AND ((b.status = 'processing' AND b.route_stage <> 'waiting_supplement') OR (
+                  AND ((b.status = 'processing' AND b.route_stage NOT IN ('waiting_supplement', 'supplement_timeout')) OR (
                       b.status = 'queued' AND NOT EXISTS (
                           SELECT 1 FROM merge_batches AS active
                           WHERE active.account_id = b.account_id AND active.reader_id = b.reader_id
@@ -1486,33 +1484,55 @@ class SupportPipeline:
                     ).fetchone()
             return [store._row_to_batch(row) for row in rows]
 
-    async def _refill_immediate_tasks(self) -> int:
-        if (
-            self._immediate_backlog is None or self._stop_requested
-            or self._history_maintenance_active or self._flush_lock is None
-        ):
-            return 0
-        async with self._flush_lock:
-            backlog = self._immediate_backlog
-            if backlog is None or self._stop_requested or self._history_maintenance_active:
-                return 0
-            epoch, first_id, cutoff = backlog
+    def _load_immediate_work(
+        self, epoch: int, backlog: tuple[int, int, float | None] | None, excluded: tuple[int, ...], slots: int,
+        blocked_readers: tuple[tuple[str, str], ...],
+    ) -> tuple[list[BatchSnapshot], list[BatchSnapshot], float | None]:
+        with self.store._lock:
             if epoch != self.store.maintenance_epoch:
-                self._immediate_backlog = None
-                return 0
+                return [], [], None
+            due, deadline = self.store.resume_due_supplements(slots, excluded=excluded, blocked_readers=blocked_readers)
+            page = []
+            if backlog is not None and len(due) < slots:
+                _, first_id, cutoff = backlog
+                page = self._load_immediate_page(epoch, first_id, cutoff, excluded, slots - len(due),
+                                                 blocked_readers=blocked_readers)
+            return due, page, deadline
+
+    async def _refill_immediate_tasks(self, *, stale_grace: float | None = None) -> tuple[int, float | None]:
+        if self._stop_requested or self._history_maintenance_active or self._flush_lock is None:
+            return 0, None
+        async with self._flush_lock:
+            if self._stop_requested or self._history_maintenance_active:
+                return 0, None
+            epoch = self.store.maintenance_epoch
+            backlog = self._immediate_backlog
+            if backlog is not None and backlog[0] != epoch:
+                self._immediate_backlog = backlog = None
+            if backlog is None and stale_grace is not None:
+                cutoff = self.store.now() - stale_grace if stale_grace > 0.0 else None
+                self._immediate_backlog = backlog = (epoch, 0, cutoff)
             slots = self._background_slots()
             if slots <= 0:
-                return 0
+                return 0, None
             excluded = tuple(self._active_tasks.keys() | self._pending_promoted_batches)
-            page = await self._call_store_with_sqlite_retry(
-                self._load_immediate_page, epoch, first_id, cutoff, excluded, slots,
-                blocked_readers=tuple(self._startup_recovery_readers),
+            due, page, deadline = await self._call_store_with_sqlite_retry(
+                self._load_immediate_work, epoch, backlog, excluded, slots, tuple(self._startup_recovery_readers),
             )
-            if self._stop_requested or epoch != self.store.maintenance_epoch:
-                return 0
-            if self._immediate_backlog is backlog:
-                self._immediate_backlog = (epoch, page[-1].batch_id + 1, cutoff) if len(page) == slots else None
-            spawned = 0
+            if self._stop_requested or self._history_maintenance_active or epoch != self.store.maintenance_epoch:
+                return 0, None
+            spawned = sum(self._spawn_immediate_task(batch, epoch=epoch, from_backlog=True) for batch in due)
+            ordinary_slots = slots - len(due)
+            if ordinary_slots and deadline is not None and deadline <= self.store.now():
+                self.notify_scheduler()
+                return spawned, deadline
+            cutoff = None
+            if backlog is not None:
+                cutoff = backlog[2]
+                if ordinary_slots and self._immediate_backlog is backlog:
+                    self._immediate_backlog = (
+                        (epoch, page[-1].batch_id + 1, cutoff) if len(page) == ordinary_slots else None
+                    )
             for batch in page:
                 if not self._spawn_immediate_task(batch, epoch=epoch, from_backlog=True):
                     continue
@@ -1528,7 +1548,7 @@ class SupportPipeline:
                         detail={"gen": batch.generation, "age_s": round(age, 1)},
                         store=self.store,
                     )
-            return spawned
+            return spawned, deadline
 
     async def recover_stale_processing_now(self, *, min_age_seconds: float | None = None) -> int:
         """Schedule orphaned batches after their grace period, within available immediate slots."""
@@ -1539,11 +1559,8 @@ class SupportPipeline:
             if min_age_seconds is None
             else max(0.0, float(min_age_seconds))
         )
-        epoch = self.store.maintenance_epoch
-        if self._immediate_backlog is None or self._immediate_backlog[0] != epoch:
-            cutoff = self.store.now() - grace if grace > 0.0 else None
-            self._immediate_backlog = (epoch, 0, cutoff)
-        return await self._refill_immediate_tasks()
+        spawned, _ = await self._refill_immediate_tasks(stale_grace=grace)
+        return spawned
 
     async def _call_store_with_sqlite_retry(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         try:
@@ -1892,31 +1909,30 @@ class SupportPipeline:
                 and now_epoch - self._last_stale_recovery_epoch >= self.stale_recovery_interval_seconds
             )
             immediate_failed = False
-            if recover_stale or self._immediate_backlog is not None:
-                try:
-                    if recover_stale:
-                        await self.recover_stale_processing_now()
-                    else:
-                        await self._refill_immediate_tasks()
-                except Exception as exc:
-                    immediate_failed = True
-                    log_error(
-                        "pipeline",
-                        "scheduler.stale_recovery_failed",
-                        f"调度器恢复滞留批次异常：{type(exc).__name__}",
-                        flow_stage="调度循环 → 恢复异常",
-                        detail=format_exception_detail(exc),
-                        store=self.store,
-                        also_stdlib=False,
-                    )
-                    _LOGGER.warning(
-                        "Support scheduler stale processing recovery failed: reason=%s",
-                        type(exc).__name__,
-                        extra={"_runtime_log_recorded": True},
-                    )
-                if recover_stale:
-                    self._last_stale_recovery_epoch = self.store.now()
-                    now_epoch = self._last_stale_recovery_epoch
+            supplement_deadline: float | None = None
+            try:
+                spawned, supplement_deadline = await self._refill_immediate_tasks(
+                    stale_grace=self.stale_processing_grace_seconds if recover_stale else None,
+                )
+                made_progress |= spawned > 0
+            except Exception as exc:
+                immediate_failed = True
+                log_error(
+                    "pipeline",
+                    "scheduler.stale_recovery_failed",
+                    f"调度器恢复滞留批次异常：{type(exc).__name__}",
+                    flow_stage="调度循环 → 恢复异常",
+                    detail=format_exception_detail(exc),
+                    store=self.store,
+                    also_stdlib=False,
+                )
+                _LOGGER.warning(
+                    "Support scheduler stale processing recovery failed: reason=%s",
+                    type(exc).__name__,
+                    extra={"_runtime_log_recorded": True},
+                )
+            if recover_stale:
+                self._last_stale_recovery_epoch = self.store.now()
 
             if self._stop_requested:
                 break
@@ -1930,12 +1946,8 @@ class SupportPipeline:
                         next_deadline = await asyncio.to_thread(self.store._next_eligible_open_deadline, blocked)
                     else:
                         next_deadline = await asyncio.to_thread(self.store.next_open_deadline)
-                    supplement = await asyncio.to_thread(self.store.resume_due_supplements, now_epoch)
-                    if supplement is not None:
-                        if supplement <= now_epoch:
-                            self._defer_immediate_batches(epoch=self.store.maintenance_epoch)
-                            continue
-                        next_deadline = supplement if next_deadline is None else min(next_deadline, supplement)
+                    if supplement_deadline is not None:
+                        next_deadline = supplement_deadline if next_deadline is None else min(next_deadline, supplement_deadline)
             except Exception as exc:
                 deadline_failed = True
                 log_error(
@@ -1953,6 +1965,7 @@ class SupportPipeline:
                     extra={"_runtime_log_recorded": True},
                 )
 
+            now_epoch = self.store.now()
             delay: float | None = None
             if deadline_failed:
                 delay = backoff
