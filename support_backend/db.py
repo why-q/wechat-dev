@@ -5963,6 +5963,51 @@ class SupportStore:
                 history.append(turn)
             return history
 
+    def get_reply_updates(
+        self, event_seq: int, after_seq: int, *, case_id: int | None, department: str | None,
+        include_actions: bool,
+    ) -> dict[str, Any] | None:
+        """Poll an open composer. Only rebuild the session when the reader wrote again."""
+        with self._lock:
+            case = self.get_staff_case_target(case_id) if case_id is not None else None
+            if case_id is not None and (not case or (department is not None and case["department"] != department)):
+                return None
+            clauses, params = self._retained_inbox_clauses(float(self._clock()))
+            if not event_seq:
+                if not case:
+                    return None
+                # A case without retained history needs its first linked message as anchor.
+                anchor = self._conn.execute(
+                    f"""SELECT ie.seq FROM inbound_events ie
+                        WHERE ie.account_id = ? AND ie.reader_id = ? AND ie.seq > ?
+                          AND {' AND '.join(clauses)} AND {_UNIQUE_EVENT_CASE_SQL} = ?
+                        ORDER BY ie.seq LIMIT 1""",
+                    (case["account_id"], case["reader_id"], after_seq, *params, case_id),
+                ).fetchone()
+                if not anchor:
+                    return {}
+                event_seq = anchor["seq"]
+                after_seq = event_seq - 1
+            else:
+                anchor = self._conn.execute(
+                    f"SELECT account_id, reader_id FROM inbound_events ie WHERE seq = ? AND {' AND '.join(clauses)}",
+                    (event_seq, *params),
+                ).fetchone()
+                if not anchor or (case and (
+                    anchor["account_id"] != case["account_id"] or anchor["reader_id"] != case["reader_id"]
+                )):
+                    return None
+                if self.latest_reader_event_seq(anchor["account_id"], anchor["reader_id"]) <= after_seq:
+                    return {}
+            history = self.get_inbox_message_history(
+                event_seq, department=department, include_actions=include_actions, scope="session",
+            )
+            if history is None:
+                return None
+            history["items"] = [item for item in history["items"]
+                                if item["role"] == "reader" and item["seq"] > after_seq]
+            return history if history["items"] else {}
+
     def get_inbox_message_history(
         self, event_seq: int, *, department: str | None = None, include_actions: bool = False,
         scope: str = "topic",

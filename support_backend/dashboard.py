@@ -1391,29 +1391,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "details.appendChild(fm);wrap.appendChild(details);"
     "return wrap;"
     "}"
-    "function renderHistoryData(data,opts){"
-    "opts=opts||{};"
-    "clearNode(histMeta);clearNode(histBody);"
-    "if(!data||typeof data!=='object'){"
-    "histBody.appendChild(mkEl('p','inbox-history-state','暂无历史记录。'));"
-    "renderHistoryReply(null,null);"
-    "return;"
-    "}"
-    "if(data.topic_label){"
-    "var topicTone=data.is_new_topic?'muted':(data.topic_kind==='staff_case'?'ochre':'good');"
-    "histMeta.appendChild(mkEl('span','badge '+topicTone,data.topic_label));"
-    "}"
-    "if(data.case_badge){"
-    "histMeta.appendChild(mkEl('span','badge '+safeTone(data.case_badge.status_tone),data.case_badge.status_label));"
-    "}"
-    "if(data.summary_text){histMeta.appendChild(mkEl('span','inbox-history-summary',data.summary_text));}"
-    "var items=Array.isArray(data.items)?data.items:[];"
-    "if(!items.length){"
-    "histBody.appendChild(mkEl('p','inbox-history-state','暂无历史记录。'));"
-    "}else{"
-    "var ol=mkEl('ol','inbox-history-list');"
-    "var curNode=null;"
-    "items.forEach(function(it){"
+    "function historyItem(it,reply){"
     "var role=it.role==='auto'?'auto':(it.role==='staff'?'staff':'reader');"
     "var st=it.status==='failed'||it.status==='note'||it.status==='sent'?it.status:'';"
     "var cls='inbox-history-item inbox-history-item--'+role;"
@@ -1424,7 +1402,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "var who=mkEl('div','inbox-history-item-who');"
     "who.appendChild(mkEl('strong','inbox-history-role',it.role_label||'读者'));"
     "if(it.sub_label){who.appendChild(mkEl('span','badge '+safeTone(it.badge_tone),it.sub_label));}"
-    "if(it.is_current){who.appendChild(mkEl('span','badge inbox-history-current-badge','当前消息'));curNode=li;}"
+    "if(it.is_current)who.appendChild(mkEl('span','badge inbox-history-current-badge','当前消息'));"
     "var tm=mkEl('time','inbox-history-time',it.time_short||'');"
     "if(it.time_full)tm.setAttribute('title',it.time_full);"
     "iHead.appendChild(who);iHead.appendChild(tm);"
@@ -1468,8 +1446,35 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "li.appendChild(mWrap);"
     "}"
-    "var operations=opts.readOnly?null:renderHistoryActions(it,data.reply);"
+    "var operations=reply?renderHistoryActions(it,reply):null;"
     "if(operations)li.appendChild(operations);"
+    "return li;"
+    "}"
+    "function renderHistoryData(data,opts){"
+    "opts=opts||{};"
+    "clearNode(histMeta);clearNode(histBody);"
+    "if(!data||typeof data!=='object'){"
+    "histBody.appendChild(mkEl('p','inbox-history-state','暂无历史记录。'));"
+    "renderHistoryReply(null,null);"
+    "return;"
+    "}"
+    "if(data.topic_label){"
+    "var topicTone=data.is_new_topic?'muted':(data.topic_kind==='staff_case'?'ochre':'good');"
+    "histMeta.appendChild(mkEl('span','badge '+topicTone,data.topic_label));"
+    "}"
+    "if(data.case_badge){"
+    "histMeta.appendChild(mkEl('span','badge '+safeTone(data.case_badge.status_tone),data.case_badge.status_label));"
+    "}"
+    "if(data.summary_text){histMeta.appendChild(mkEl('span','inbox-history-summary',data.summary_text));}"
+    "var items=Array.isArray(data.items)?data.items:[];"
+    "if(!items.length){"
+    "histBody.appendChild(mkEl('p','inbox-history-state','暂无历史记录。'));"
+    "}else{"
+    "var ol=mkEl('ol','inbox-history-list');"
+    "var curNode=null;"
+    "items.forEach(function(it){"
+    "var li=historyItem(it,opts.readOnly?null:data.reply);"
+    "if(it.is_current)curNode=li;"
     "ol.appendChild(li);"
     "});"
     "histBody.appendChild(ol);"
@@ -1483,6 +1488,9 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "}"
     "renderHistoryReply(opts.readOnly?null:data,opts);"
+    "if(!opts.readOnly&&ol&&data.reply&&data.reply.can_reply){"
+    "watchReaderMessages(histDlg,histReply.querySelector('form'),ol,histBody,histSeq,histCaseId,data);"
+    "}"
     "if(histFootNote){"
     "if(opts.readOnly){histFootNote.textContent='此会话不在当前列表中。请从私信列表打开会话后回复。';}"
     "else if(data.case&&data.case.case_id){"
@@ -1592,6 +1600,96 @@ _LIBRARIAN_TABS_SCRIPT = (
     "}"
     "});"
     "}"
+    r"""
+    function watchReaderMessages(dlg,form,list,body,anchor,caseId,data){
+      if(!form)return;
+      const snapshot=form.querySelector('input[name="reader_event_snapshot"]');
+      if(!snapshot)return;
+      const header=dlg.querySelector('.inbox-history-head-main')||dlg.querySelector('.inbox-history-head div');
+      const bar=mkEl('div','inbox-history-meta reply-updates');
+      const notice=mkEl('span','inbox-history-summary');
+      notice.setAttribute('role','status');
+      const jump=mkEl('button','button button--quiet button--xs','查看新消息');
+      const include=mkEl('button','button button--xs','纳入本次回复');
+      jump.type=include.type='button';
+      bar.appendChild(notice);bar.appendChild(jump);bar.appendChild(include);
+      bar.hidden=true;header.appendChild(bar);
+      let cursor=Number(snapshot.value), count=0, timer, stopped=false;
+      const pending=new Map();
+      const controller=new AbortController();
+      function stop(){
+        stopped=true;clearTimeout(timer);controller.abort();
+        dlg.removeEventListener('close',stop);
+        if(dlg.stopReaderWatch===stop)dlg.stopReaderWatch=null;
+        bar.remove();
+        if(!data){list.remove();snapshot.value='0';}
+      }
+      dlg.stopReaderWatch=stop;
+      dlg.addEventListener('close',stop);
+      function status(error){
+        const label=count?'收到 '+count+' 条新消息':'';
+        const text=[label,error].filter(Boolean).join('。');
+        if(notice.textContent!==text)notice.textContent=text;
+        bar.hidden=!text;jump.hidden=include.hidden=!count;
+      }
+      jump.addEventListener('click',()=>list.lastElementChild.scrollIntoView({block:'nearest'}));
+      include.addEventListener('click',()=>{
+        if(histReplying)return;
+        snapshot.value=String(cursor);count=0;status();
+        form.querySelector('textarea').focus();
+      });
+      function append(update){
+        anchor=update.anchor;
+        const atEnd=body.scrollHeight-body.clientHeight-body.scrollTop<32;
+        const previous=cursor;
+        for(const item of update.items){
+          const old=pending.get(item.seq);
+          const loading=item.attachment&&item.attachment.fetch_status==='pending';
+          if(item.seq<=previous&&(!old||loading))continue;
+          item.is_current=false;
+          const row=historyItem(item,data&&data.reply);
+          if(old){
+            const media=old.querySelector('.msg-media-wrap'), replacement=row.querySelector('.msg-media-wrap');
+            if(replacement)media.replaceWith(replacement);else media.remove();
+            pending.delete(item.seq);
+          }else{
+            list.appendChild(row);count++;
+            cursor=Math.max(cursor,item.seq);
+            if(loading)pending.set(item.seq,row);
+          }
+        }
+        if(data&&count){
+          const summary=histMeta.querySelector('.inbox-history-summary');
+          if(summary)summary.textContent='共 '+list.querySelectorAll('.inbox-history-item--reader').length+' 条读者消息 · '+list.children.length+' 条记录';
+        }
+        status();
+        if(atEnd)body.scrollTop=body.scrollHeight;
+      }
+      async function poll(){
+        if(stopped||!dlg.open||!form.isConnected){stop();return;}
+        if(!document.hidden&&!histReplying){
+          let after=cursor;
+          for(const seq of pending.keys())after=Math.min(after,seq-1);
+          const url='/dashboard/librarian/reply-updates?event_seq='+anchor+'&after_seq='+after+(caseId?'&case_id='+caseId:'');
+          try{
+            const res=await fetch(url,{credentials:'same-origin',cache:'no-store',signal:controller.signal,headers:{'X-Requested-With':'fetch'}});
+            if(stopped)return;
+            if([401,403,404].includes(res.status)){
+              status('无法继续更新，请保留草稿并刷新页面');return;
+            }
+            if(!res.ok)throw new Error('http '+res.status);
+            if(res.status===204)status();
+            else{
+              const update=await res.json();
+              if(!stopped&&!histReplying&&dlg.open&&form.isConnected)append(update);
+            }
+          }catch(err){if(!stopped)status('新消息同步中断，正在重试');}
+        }
+        if(!stopped)timer=setTimeout(poll,2000);
+      }
+      timer=setTimeout(poll,2000);
+    }
+    """
     "var histCaseId='';"
     "function openInboxHistory(seq,triggerEl,opts){"
     "opts=opts||{};"
@@ -1599,6 +1697,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "if(!isFinite(seqNum)||seqNum<1)return;"
     "var dlg=ensureHistoryDialog();"
     "if(!dlg)return;"
+    "if(dlg.stopReaderWatch)dlg.stopReaderWatch();"
     "histSeq=seqNum;"
     "histCaseId=opts.caseId||'';"
     "if(!opts.keepOpen){"
@@ -1660,7 +1759,12 @@ _LIBRARIAN_TABS_SCRIPT = (
     "},{once:true});"
     "}"
     "var ta=dlg.querySelector('textarea[name=\"reply_text\"]');"
-    "if(ta){addTemplatePicker(fm,ta,function(){syncInlineReplyForm(fm);});ta.focus();}"
+    "if(ta){"
+    "addTemplatePicker(fm,ta,function(){syncInlineReplyForm(fm);});ta.focus();"
+    "var list=mkEl('ol','inbox-history-list');"
+    "fm.parentNode.insertBefore(list,fm);"
+    "watchReaderMessages(dlg,fm,list,list,0,fm.action.split('/').slice(-2)[0],null);"
+    "}"
     "}"
     "function handleOperation(target){"
     "var operation=target.closest('button.inbox-operation-trigger');"
@@ -6453,6 +6557,34 @@ def create_dashboard_router(
             ),
             headers=_SECURITY_HEADERS,
         )
+
+    @router.get("/dashboard/librarian/reply-updates")
+    async def librarian_reply_updates(
+        request: Request, event_seq: int, after_seq: int, case_id: int | None = None,
+    ) -> Response:
+        principal, error = await _auth(request, required_permission=PERM_VIEW_WORKBENCH)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "permission denied")
+        if not principal.has_permission(PERM_REPLY_READER):
+            return _plain_error(403, "permission denied")
+        if (not 0 <= event_seq <= _MAX_SQLITE_INTEGER or not 0 <= after_seq <= _MAX_SQLITE_INTEGER
+                or (case_id is not None and not 0 < case_id <= _MAX_SQLITE_INTEGER)
+                or (not event_seq and not case_id)):
+            return _plain_error(400, "invalid cursor")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        can_ignore = principal.has_permission(PERM_CLOSE_CASE)
+        updates = await asyncio.to_thread(
+            store.get_reply_updates, event_seq, after_seq, case_id=case_id,
+            department=None if principal.is_admin else (principal.department or ""), include_actions=can_ignore,
+        )
+        if updates is None:
+            return _plain_error(404, "not found")
+        if not updates:
+            return Response(status_code=204, headers=_SECURITY_HEADERS)
+        payload = format_inbox_history_payload(updates, can_reply=True, can_ignore=can_ignore)
+        return JSONResponse({"anchor": updates["seq"], "items": payload["items"]}, headers=_SECURITY_HEADERS)
 
     @router.get("/dashboard/librarian/inbox-fragment")
     async def librarian_inbox_fragment(request: Request) -> Response:

@@ -177,6 +177,46 @@ class SessionHistoryTests(unittest.TestCase):
         self.assertIsNone(self.store.get_inbox_message_history(first.seq, scope="session"))
         self.assertEqual([item["content"] for item in self.history(recent)["items"]], ["保留留言"])
 
+    def test_reply_updates_only_return_new_reader_messages_in_the_open_session(self):
+        first = self.message("开馆时间？")
+        app = FastAPI()
+        app.include_router(create_dashboard_router(admin_password="admin-password", public_origin="https://dashboard.example"))
+        app.state.support_pipeline = SupportPipeline(self.store, auto_reply_enabled=False)
+        self.store.create_dashboard_user(
+            username="circulation_user", password="test-password", display_name="流通馆员",
+            role="librarian", department="circulation", permissions=ALL_LIBRARIAN_PERMISSIONS,
+        )
+        client = self.enterContext(TestClient(app, base_url="https://dashboard.example"))
+        client.auth = ("circulation_user", "test-password")
+
+        def poll(after, case_id=None, anchor=first.seq):
+            params = {"event_seq": anchor, "after_seq": after}
+            if case_id is not None:
+                params["case_id"] = case_id
+            return client.get("/dashboard/librarian/reply-updates", params=params)
+
+        self.assertEqual(poll(first.seq).status_code, 204)
+        self.now += 1
+        self.reply("staff_dashboard_reply", first.seq, "馆员回复")
+        self.message("别的读者", reader="other")
+        self.message("别的公众号", account="other")
+        self.assertEqual(poll(first.seq).status_code, 204)
+        self.now += 1
+        second = self.message("周末呢？")
+        private = self.message("enrollment-secret", category="gray_enroll")
+        response = poll(first.seq)
+        self.assertEqual([i["seq"] for i in response.json()["items"]], [second.seq, private.seq])
+        self.assertNotIn("enrollment-secret", response.text)
+        self.assertEqual(poll(private.seq).status_code, 204)
+        case = self.case(second, "周末开馆")
+        self.assertEqual(poll(0, case.case_id, 0).json()["anchor"], second.seq)
+        self.store.transfer_staff_case(case.case_id, expected_department="circulation", target_department="subject",
+                                       actor="manager", reason="转派")
+        self.assertEqual(poll(first.seq, case.case_id).status_code, 404)
+        self.now += DAY + 1
+        self.message("隔天的新话题")
+        self.assertEqual(poll(private.seq).status_code, 204)
+
     def test_session_endpoint_department_visibility_and_message_scoped_actions(self):
         first = self.message("第一张工单")
         self.now += 1

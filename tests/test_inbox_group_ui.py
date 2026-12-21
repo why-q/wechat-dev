@@ -136,6 +136,9 @@ class El {
   appendChild(child) {this.children.push(child); child.parentNode = this; return child;}
   removeChild(child) {this.children.splice(this.children.indexOf(child), 1); child.parentNode = null;}
   addEventListener(ev, fn) {(this.listeners[ev] ??= []).push(fn);}
+  removeEventListener(ev, fn) {this.listeners[ev] = this.listeners[ev].filter(f => f !== fn);}
+  get isConnected() {return body.contains(this);}
+  remove() {this.parentNode?.removeChild(this);}
   dispatch(ev, data) {for (const fn of this.listeners[ev] || []) fn(data);}
   contains(node) {return node === this || this.children.some(c => c.contains(node));}
   matches(selector) {
@@ -176,6 +179,7 @@ function row(seq, batch, previousSeq) {
   return {reply, previous};
 }
 const group = row(latest, batchSeqs, older), standalone = row(single, '', singleOlder);
+let tick, updates = [];
 const posts = [];
 global.document = {
   body, hidden: false, addEventListener() {}, contains: n => body.contains(n),
@@ -192,13 +196,18 @@ global.window = {
       posts.push({url, fields: Object.fromEntries(new URLSearchParams(options.body))});
       return Promise.resolve({ok: false, status: 400, json: () => Promise.resolve({ok: false, message: '未发送'})});
     }
+    if (url.includes('/reply-updates?')) {
+      const after = Number(new URL(url, location.href).searchParams.get('after_seq'));
+      const items = updates.filter(item => item.seq > after);
+      return Promise.resolve({ok: true, status: items.length ? 200 : 204, json: async () => ({anchor: latest, items})});
+    }
     const seq = url.split('/').at(-2);
     return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(histories[seq])});
   },
 };
 global.fetch = window.fetch;
 global.DOMParser = window.DOMParser;
-global.setTimeout = () => 1; global.clearTimeout = () => {};
+global.setTimeout = (fn, delay) => {if (delay === 2000) tick = fn; return 1;}; global.clearTimeout = () => {};
 eval(script);
 const flush = async () => {for (let i = 0; i < 12; i++) await Promise.resolve();};
 async function open(trigger) {
@@ -242,6 +251,23 @@ function assertFeedbackActions(dlg, seqs) {
   assert.equal(posts[2].url, `/dashboard/librarian/inbox/${single}/reply`);
   assert.equal(posts[2].fields.batch_seqs, undefined);
   assert.equal(posts[2].fields.reader_event_snapshot, String(single));
+  dlg.querySelector('.inbox-history-close').dispatch('click', {});
+  dlg = await open(group.reply);
+  const text = dlg.querySelector('textarea');
+  text.value = '输入中的回复'; text.focus();
+  updates = [{role: 'reader', seq: 30, content: '手机呢？'}, {role: 'reader', seq: 31, content: '校外可以吗？'}];
+  await tick(); await tick();
+  assert.equal(dlg.querySelector('textarea'), text);
+  assert.equal(document.activeElement, text);
+  assert.equal(text.value, '输入中的回复');
+  assert.deepEqual(dlg.querySelectorAll('.inbox-history-item-body').map(el => el.textContent).slice(3), ['手机呢？', '校外可以吗？']);
+  await submit(dlg);
+  assert.equal(posts[3].fields.reader_event_snapshot, String(latest));
+  dlg.querySelector('.reply-updates').querySelectorAll('button')[1].dispatch('click', {});
+  updates.push({role: 'reader', seq: 32, content: '还有一个问题'});
+  await tick(); await submit(dlg);
+  assert.equal(posts[4].fields.reader_event_snapshot, '31');
+  assert.equal(posts[4].fields.batch_seqs, batchSeqs);
 })().catch(err => {console.error(err); process.exitCode = 1;});
 """
         subprocess.run(

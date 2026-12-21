@@ -2963,6 +2963,20 @@ button.inbox-session-case-label {
   gap: 6px 8px;
 }
 
+.reply-updates:not([hidden]) {
+  margin-top: 6px;
+}
+
+.reply-updates[hidden] {
+  display: none;
+}
+
+.inbox-operation-body > .inbox-history-list:not(:empty) {
+  margin-block: 8px;
+  max-height: 26dvh;
+  overflow-y: auto;
+}
+
 .inbox-history-summary {
   color: var(--muted);
   font-size: 12px;
