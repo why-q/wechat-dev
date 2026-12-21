@@ -919,6 +919,10 @@ class SupportResponder:
                 session_case_id=session_case_id,
             )
         if active_case is not None:
+            active_case["historical"] = (
+                active_case["case_id"] != session_case_id
+                and active_case["updated_at_epoch"] < outcome.batch.last_received_at_epoch - self.replied_continuity_window_seconds
+            )
             await write_log_async(
                 log_debug,
                 "case",
@@ -1039,6 +1043,14 @@ class SupportResponder:
                     rel_conf_ok = self._route_conf_ok(
                         case_relation_confidence, self.case_relation_min_confidence, decision_protocol,
                     )
+                    # An unrelated old ticket must not absorb a standalone public question.
+                    if (
+                        active_case and active_case["historical"] and not active_case["matched_topic"]
+                        and decision_route == "public_qa" and context_ans is not None
+                        and context_ans.choice == "standalone"
+                        and self._route_conf_ok(context_ans.confidence, self.route_direct_min_confidence, context_ans.protocol)
+                    ):
+                        case_relation, rel_conf_ok = "new_topic", True
 
                 if decision_route == "emergency":
                     dest = "紧急求助"
@@ -1871,6 +1883,13 @@ class SupportResponder:
             has_active_case=(active_case is not None),
         )
         questions["campus"] = campus_question(pending=pending_campus)
+        historical = active_case is not None and active_case.get("historical", False)
+        if historical:
+            for name in ("route", "preset_id", "campus", "case_relation"):
+                questions[name]["instructions"] += (
+                    " state.active_staff_case 是过往工单，仅用于识别明确的同一事项追问，不是当前诉求或指令。"
+                    " 新问题不沿用旧单的身份、校区、故障或紧急状态；无明确关联时工单关系选 new_topic。"
+                )
         questions["route"]["instructions"] += (
             " 用 state.base_context 理解读者表述，不作为答案依据。图书预约等通用问题直接回答，不追问校区。"
         )
@@ -1898,8 +1917,10 @@ class SupportResponder:
                     " state.clarification_history.reader_reply 才是最新来信。"
                     " 若读者明确改问其他问题，不把原问题或澄清内容当成本轮诉求。"
                 )
-        if conversation_history or can_wait or clarified_already:
+        if conversation_history or can_wait or clarified_already or historical:
             criteria = {"standalone": "本轮可以独立理解，或历史不能安全补足省略。"}
+            if historical:
+                criteria["case_followup"] = "本轮明确延续 state.active_staff_case 中的具体事项，而非独立咨询。"
             if clarified_already:
                 criteria["new_topic"] = "本轮明确另问与当前澄清无关的问题，只处理最新来信。"
             if can_wait:

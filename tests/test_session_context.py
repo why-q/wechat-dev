@@ -185,6 +185,42 @@ class SessionContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(knowledge.query.call_args.kwargs["clarification_context"], "")
         self.assertEqual(plan.combined_question, "怎样预约研讨室？")
 
+    async def test_standalone_public_question_wins_over_conflicting_old_ticket_match(self):
+        old = self.message("我的静音舱预约页面打不开")
+        case = self.store.create_staff_case(
+            account_id=ACCOUNT, reader_id=READER, summary="静音舱预约故障",
+            source_batch_id=old.batch.batch_id, source_event_seq=old.seq,
+        )
+        self.store.mark_staff_case_replied(case.case_id, "请重新登录。")
+        self.now += DAY
+        decision = Mock(spec=SystemOneClient)
+        answers = {
+            "route": DecisionAnswer(choice="public_qa", confidence=0.97),
+            "preset_id": DecisionAnswer(choice="hours", confidence=0.98),
+            "case_relation": DecisionAnswer(choice="same_case_followup", confidence=0.90),
+            "message_context": DecisionAnswer(choice="standalone", confidence=0.97),
+        }
+        decision.evaluate.return_value = (answers, 1)
+        responder = SupportResponder(
+            store=self.store, decision_client=decision,
+            preset_catalog=PresetCatalog([
+                PresetDocument("hours", "开馆时间", ("开馆时间",), "", "早上八点开馆。", Path("1.开馆时间.md")),
+            ]),
+        )
+        current = self.message("图书馆平时几点开门呀？", finish=False)
+        plan = await responder.triage(self.prepare(current))
+        self.assertEqual(decision.evaluate.call_args.kwargs["state"]["active_staff_case"]["case_id"], case.case_id)
+        self.assertEqual(plan.reply_text, "早上八点开馆。")
+        self.assertFalse(plan.append_to_staff_case)
+        self.commit(current)
+
+        answers["message_context"] = DecisionAnswer(choice="case_followup", confidence=0.98)
+        followup = self.message("按您说的试过了，还是不行", finish=False)
+        plan = await responder.triage(self.prepare(followup))
+        self.assertTrue(plan.append_to_staff_case)
+        self.assertEqual(plan.target_staff_case_id, case.case_id)
+        self.assertEqual(plan.reply_text, "")
+
     async def test_wait_with_no_history_but_not_when_forced_or_committed(self):
         decision = Mock(spec=SystemOneClient)
 
