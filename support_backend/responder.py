@@ -2320,6 +2320,7 @@ class SupportResponder:
             shadow_reasons=shadow_reasons,
         )
         if committed is None:
+            # A stale or handled source is terminal; target loss propagates to the dispatcher.
             return
 
         created_case_id = committed["case_id"]

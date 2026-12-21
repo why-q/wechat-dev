@@ -61,6 +61,21 @@ class TriageAtomicCommitTests(unittest.IsolatedAsyncioTestCase):
     def responder(store):
         return SupportResponder(store=store, preset_catalog=PresetCatalog([]))
 
+    @staticmethod
+    def followup_to(outcome, case_id):
+        return TriagePlan(
+            stage_path="decision_case_followup", clarified_already=False, combined_question=outcome.batch.merged_text,
+            target_staff_case_id=case_id, append_to_staff_case=True, trigger_kind="staff_case_reopened",
+        )
+
+    def triage_pipeline(self, store, triage):
+        responder = self.responder(store)
+        pipeline = SupportPipeline(store, triage_fn=triage)
+        pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
+            outcome, plan, deliver_reply_fn=pipeline.deliver_reply,
+        )
+        return pipeline
+
     @contextmanager
     def pause_before_write(self, store, previous_method):
         loop = asyncio.get_running_loop()
@@ -168,6 +183,146 @@ class TriageAtomicCommitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(store.list_triage_runs()), 1)
         self.assertEqual(len(store.list_outbound_replies()), 1)
         self.assertEqual(sent, [("reader", "已确认开放时间")])
+
+    async def test_ignored_target_retriages_live_followup_without_send_lock(self):
+        for merge_enabled in (False, True):
+            with self.subTest(merge_enabled=merge_enabled):
+                store = self.new_store(merge_enabled=merge_enabled)
+                original = self.flushed(store, "original")
+                target = store.create_staff_case(
+                    account_id="library", reader_id="reader", summary="预约系统异常",
+                    source_batch_id=original.batch.batch_id, source_event_seq=original.event_seqs[-1],
+                )
+                followup = self.ingest(store, "live-followup", "重新登录后还是无法预约")
+                if merge_enabled:
+                    store.flush_batch(followup.batch.batch_id)
+                attempts = []
+
+                async def can_send():
+                    async with pipeline.staff_reply_context("library", "reader") as epoch:
+                        return epoch is not None
+
+                async def triage(outcome):
+                    attempts.append(outcome.event_seqs)
+                    if len(attempts) == 1:
+                        plan = self.followup_to(outcome, target.case_id)
+                        store.ignore_staff_case(target.case_id)
+                        return plan
+                    if await asyncio.wait_for(can_send(), 1):
+                        return self.fallback(outcome)
+
+                pipeline = self.triage_pipeline(store, triage)
+                try:
+                    await pipeline.start()
+                    await pipeline.wait_for_idle(timeout=2)
+                finally:
+                    await pipeline.stop()
+                self.assertEqual(attempts, [(followup.seq,), (followup.seq,)])
+                [run] = store.list_triage_runs()
+                self.assertEqual(run["batch_id"], followup.batch.batch_id)
+                self.assertNotEqual(run["staff_case_id"], target.case_id)
+                [reply] = store.list_outbound_replies()
+                self.assertEqual(reply["content"], "已登记馆员跟进")
+                self.assertEqual(reply["trigger_ref_id"], run["staff_case_id"])
+                self.assertEqual(store.get_staff_case_target(target.case_id)["status"], "ignored")
+                events = {event["seq"]: event for event in store.list_events()}
+                self.assertEqual(events[original.event_seqs[-1]]["staff_case_id"], target.case_id)
+                self.assertEqual(events[followup.seq]["staff_case_id"], run["staff_case_id"])
+
+    async def test_ignored_target_does_not_retriage_ignored_or_expired_followup(self):
+        for discard in ("ignore", "expire"):
+            with self.subTest(discard=discard):
+                store = self.new_store()
+                target = store.create_staff_case(account_id="library", reader_id="reader", summary="原工单")
+                self.flushed(store, "discarded-followup")
+                attempts = []
+
+                async def triage(outcome):
+                    attempts.append(outcome.event_seqs)
+                    plan = self.followup_to(outcome, target.case_id)
+                    store.ignore_staff_case(target.case_id)
+                    if discard == "ignore":
+                        store.ignore_inbox_event(outcome.event_seqs[-1])
+                    else:
+                        with closing(sqlite3.connect(store.db_path)) as conn:
+                            conn.execute("UPDATE inbound_events SET expires_at_epoch = ? WHERE seq = ?",
+                                         (store.now(), outcome.event_seqs[-1]))
+                            conn.commit()
+                    return plan
+
+                pipeline = self.triage_pipeline(store, triage)
+                try:
+                    await pipeline.start()
+                    await pipeline.wait_for_idle(timeout=2)
+                finally:
+                    await pipeline.stop()
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(store.list_triage_runs(), [])
+                self.assertEqual(store.list_outbound_replies(), [])
+                self.assertEqual([(case["case_id"], case["status"]) for case in store.list_staff_cases()],
+                                 [(target.case_id, "ignored")])
+
+    async def test_second_ignored_target_uses_atomic_fallback(self):
+        store = self.new_store()
+        targets = [store.create_staff_case(account_id="library", reader_id="reader", summary=summary)
+                   for summary in ("原工单", "另一工单")]
+        followup = self.flushed(store, "two-conflicts")
+        attempts = []
+
+        async def triage(outcome):
+            attempts.append(outcome.event_seqs)
+            target = targets[len(attempts) - 1]
+            plan = self.followup_to(outcome, target.case_id)
+            store.ignore_staff_case(target.case_id)
+            return plan
+
+        pipeline = self.triage_pipeline(store, triage)
+        try:
+            await pipeline.start()
+            await pipeline.wait_for_idle(timeout=2)
+        finally:
+            await pipeline.stop()
+        self.assertEqual(attempts, [followup.event_seqs, followup.event_seqs])
+        [run] = store.list_triage_runs()
+        self.assertEqual(run["stage_path"], "tier2_error_fallback")
+        [reply] = store.list_outbound_replies()
+        self.assertEqual(reply["trigger_ref_id"], run["staff_case_id"])
+        self.assertEqual(store.get_batch(followup.batch.batch_id).staff_case_id, run["staff_case_id"])
+
+    async def test_stop_during_target_retry_leaves_followup_for_startup_recovery(self):
+        store = self.new_store()
+        target = store.create_staff_case(account_id="library", reader_id="reader", summary="原工单")
+        followup = self.flushed(store, "retry-after-restart")
+        retry_started = asyncio.Event()
+        attempts = []
+
+        async def triage(outcome):
+            attempts.append(outcome.event_seqs)
+            if len(attempts) == 1:
+                plan = self.followup_to(outcome, target.case_id)
+                store.ignore_staff_case(target.case_id)
+                return plan
+            if len(attempts) == 2:
+                retry_started.set()
+                await asyncio.Event().wait()
+            return self.fallback(outcome)
+
+        pipeline = self.triage_pipeline(store, triage)
+        try:
+            await pipeline.start(wait_for_recovery=False)
+            await asyncio.wait_for(retry_started.wait(), 2)
+            await pipeline.stop(drain_timeout_seconds=0)
+            self.assertEqual(store.list_triage_runs(), [])
+            self.assertEqual(store.list_outbound_replies(), [])
+            await pipeline.start()
+            await pipeline.wait_for_idle(timeout=2)
+        finally:
+            await pipeline.stop(drain_timeout_seconds=0)
+        self.assertEqual(attempts, [followup.event_seqs] * 3)
+        [run] = store.list_triage_runs()
+        self.assertEqual(run["batch_id"], followup.batch.batch_id)
+        [reply] = store.list_outbound_replies()
+        self.assertEqual(reply["trigger_ref_id"], run["staff_case_id"])
 
     async def test_old_immediate_feedback_cannot_write_after_clear(self):
         store = self.new_store()

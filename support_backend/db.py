@@ -705,6 +705,10 @@ class StaleIgnoreConfirmation(ValueError):
     """The case or its conversation changed after the confirmation form was rendered."""
 
 
+class TriageTargetUnavailable(Exception):
+    """A live follow-up cannot attach to the case selected during triage."""
+
+
 class LastActiveAdminError(ValueError):
     """Raised when an update would remove the last active database administrator."""
 
@@ -7177,6 +7181,40 @@ class SupportStore:
                     )
                 return run_id
 
+    def is_current_triage_source(
+        self, outcome: FlushOutcome, expected_maintenance_epoch: int | None, *, now_epoch: float | None = None,
+    ) -> bool:
+        """Check that the precise batch generation and its events still await triage."""
+        batch = outcome.batch
+        if not outcome.event_seqs:
+            return False
+        account_id = batch.account_id or "default"
+        with self._lock:
+            if expected_maintenance_epoch is not None and self._maintenance_epoch != expected_maintenance_epoch:
+                return False
+            if self._conn.execute(
+                f"""SELECT 1 FROM merge_batches AS mb
+                    WHERE batch_id = ? AND account_id = ? AND reader_id = ? AND generation = ?
+                      AND {_UNCOMMITTED_FLUSH_SQL}""",
+                (batch.batch_id, account_id, batch.reader_id, batch.generation),
+            ).fetchone() is None:
+                return False
+            now_val = float(self._clock() if now_epoch is None else now_epoch)
+            current_events = self._conn.execute(
+                """SELECT ie.seq, ie.batch_id, ie.account_id, ie.reader_id, ie.staff_case_id,
+                          ie.feedback_id, ie.ignored_at_epoch, ie.expires_at_epoch
+                   FROM batch_messages AS bm JOIN inbound_events AS ie ON ie.seq = bm.event_seq
+                   WHERE bm.batch_id = ? ORDER BY ie.seq""",
+                (batch.batch_id,),
+            ).fetchall()
+            return tuple(int(event["seq"]) for event in current_events) == outcome.event_seqs and not any(
+                event["batch_id"] != batch.batch_id or event["account_id"] != account_id
+                or event["reader_id"] != batch.reader_id or event["staff_case_id"] is not None
+                or event["feedback_id"] is not None or event["ignored_at_epoch"] is not None
+                or (event["expires_at_epoch"] is not None and event["expires_at_epoch"] <= now_val)
+                for event in current_events
+            )
+
     def commit_triage_plan(
         self,
         *,
@@ -7196,44 +7234,12 @@ class SupportStore:
         account_id = outcome.batch.account_id or "default"
         reader_id = outcome.batch.reader_id
         generation = outcome.batch.generation
-        event_seqs = tuple(outcome.event_seqs)
+        event_seqs = outcome.event_seqs
         source_event_seq = event_seqs[-1] if event_seqs else None
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            if expected_maintenance_epoch is not None and self._maintenance_epoch != expected_maintenance_epoch:
-                return None
-            batch = self._conn.execute(
-                """SELECT status, generation, route_stage, staff_case_id
-                   FROM merge_batches WHERE batch_id = ? AND account_id = ? AND reader_id = ?""",
-                (batch_id, account_id, reader_id),
-            ).fetchone()
-            if (
-                batch is None or batch["status"] != "flushed" or batch["generation"] != generation
-                or batch["route_stage"] != "ready_for_triage" or batch["staff_case_id"] is not None
-                or self._conn.execute(
-                    "SELECT 1 FROM triage_runs WHERE batch_id = ? AND generation = ? LIMIT 1", (batch_id, generation),
-                ).fetchone() is not None
-            ):
-                return None
             now_val = float(self._clock() if now_epoch is None else now_epoch)
-            current_events = self._conn.execute(
-                """SELECT ie.seq, ie.batch_id, ie.account_id, ie.reader_id, ie.staff_case_id,
-                          ie.feedback_id, ie.ignored_at_epoch, ie.expires_at_epoch
-                   FROM batch_messages AS bm JOIN inbound_events AS ie ON ie.seq = bm.event_seq
-                   WHERE bm.batch_id = ? ORDER BY ie.seq""",
-                (batch_id,),
-            ).fetchall()
-            if (
-                not event_seqs
-                or tuple(int(event["seq"]) for event in current_events) != event_seqs
-                or any(
-                    event["batch_id"] != batch_id or event["account_id"] != account_id
-                    or event["reader_id"] != reader_id or event["staff_case_id"] is not None
-                    or event["feedback_id"] is not None or event["ignored_at_epoch"] is not None
-                    or (event["expires_at_epoch"] is not None and event["expires_at_epoch"] <= now_val)
-                    for event in current_events
-                )
-            ):
+            if not self.is_current_triage_source(outcome, expected_maintenance_epoch, now_epoch=now_val):
                 return None
 
             if plan.target_staff_case_id is not None and self._conn.execute(
@@ -7241,6 +7247,8 @@ class SupportStore:
                    AND status IN ('open', 'replied', 'closed')""",
                 (plan.target_staff_case_id, account_id, reader_id),
             ).fetchone() is None:
+                if plan.append_to_staff_case or plan.campus_issue:
+                    raise TriageTargetUnavailable(plan.target_staff_case_id)
                 return None
             if (reply_preview or plan.set_clarification_prompt) and plan.trigger_kind not in ("emergency", "feedback") and (
                 self._session_human_case_locked(account_id, reader_id, source_event_seq, now_epoch=now_val) is not None

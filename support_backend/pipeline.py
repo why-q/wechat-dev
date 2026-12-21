@@ -25,6 +25,7 @@ from .db import (
     FlushOutcome,
     IngestResult,
     SupportStore,
+    TriageTargetUnavailable,
 )
 from .filters import (
     DEFAULT_GRAY_ENROLL_KEYWORD,
@@ -1560,10 +1561,15 @@ class SupportPipeline:
             self._triage_sem_loop = loop
         return self._triage_sem
 
-    async def _run_triage(self, outcome: FlushOutcome) -> Any:
+    async def _run_triage(self, outcome: FlushOutcome, *, retry_epoch: int | None = None) -> Any:
         if outcome.route_stage == "ready_for_triage" and self.triage_fn is not None:
             sem = self._get_triage_semaphore()
             async with sem:
+                if retry_epoch is not None and (
+                    not await asyncio.to_thread(self.store.is_current_triage_source, outcome, retry_epoch)
+                    or self._stop_requested
+                ):
+                    return None
                 if outcome.batch.route_stage == 'supplement_timeout':
                     res = self.triage_fn(outcome, allow_wait=False)
                 else:
@@ -2077,67 +2083,79 @@ class SupportPipeline:
         )
         current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
         handoff_won = current_batch is not None and current_batch.route_stage == "staff_case_appended"
-        if run_triage and not handoff_won:
-            try:
-                triage_result = await self._run_triage(outcome)
-            except Exception as exc:
-                triage_failed = True
-                log_error(
-                    "pipeline",
-                    "batch.triage_failed",
-                    f"批次分诊异常，升级人工兜底（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
-                    flow_stage="分诊异常 → 升级人工兜底",
-                    seq=source_seq,
-                    batch_id=outcome.batch.batch_id,
-                    detail={**format_exception_detail(exc), "mode": "debounce"},
-                    store=self.store,
-                    also_stdlib=False,
-                )
-                _LOGGER.warning(
-                    "Support batch triage failed: batch_id=%d reason=%s",
-                    outcome.batch.batch_id,
-                    type(exc).__name__,
-                    extra={"_runtime_log_recorded": True},
-                )
-        async with self.staff_reply_context(
-            outcome.batch.account_id, outcome.batch.reader_id, epoch,
-        ) as admitted_epoch:
-            if admitted_epoch is None:
-                return False
-            if not handoff_won:
-                current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
-                if current_batch is None or current_batch.generation != outcome.batch.generation:
+        for attempt in ("initial", "retry", "fallback"):
+            if attempt != "initial":
+                if self._stop_requested:
                     return False
-                handoff_won = current_batch.route_stage == "staff_case_appended"
-            if epoch != self.store.maintenance_epoch:
-                return False
-            commit_failed = False
-            if self.commit_handler is not None and not handoff_won:
+                triage_result = None  # Use the commit handler's atomic staff fallback without a target.
+            if not handoff_won and (attempt == "retry" or (attempt == "initial" and run_triage)):
                 try:
-                    commit_res = self.commit_handler(outcome, triage_result)
-                    if inspect.isawaitable(commit_res):
-                        await commit_res
+                    triage_result = await self._run_triage(outcome, retry_epoch=epoch if attempt == "retry" else None)
                 except Exception as exc:
-                    commit_failed = True
+                    triage_failed = True
                     log_error(
                         "pipeline",
-                        "batch.commit_failed",
-                        f"分诊结果提交异常，升级人工兜底（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
-                        flow_stage="提交异常 → 升级人工兜底",
+                        "batch.triage_failed",
+                        f"批次分诊异常，升级人工兜底（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
+                        flow_stage="分诊异常 → 升级人工兜底",
                         seq=source_seq,
                         batch_id=outcome.batch.batch_id,
-                        detail=format_exception_detail(exc),
+                        detail={**format_exception_detail(exc), "mode": "debounce"},
                         store=self.store,
                         also_stdlib=False,
                     )
                     _LOGGER.warning(
-                        "Support batch commit handler failed: batch_id=%d reason=%s",
+                        "Support batch triage failed: batch_id=%d reason=%s",
                         outcome.batch.batch_id,
                         type(exc).__name__,
                         extra={"_runtime_log_recorded": True},
                     )
-            if (triage_failed or commit_failed) and not handoff_won:
-                await self._escalate_failed_batch(outcome, expected_epoch=epoch)
+            async with self.staff_reply_context(
+                outcome.batch.account_id, outcome.batch.reader_id, epoch,
+            ) as admitted_epoch:
+                if admitted_epoch is None:
+                    return False
+                if not handoff_won:
+                    current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
+                    if current_batch is None or current_batch.generation != outcome.batch.generation:
+                        return False
+                    handoff_won = current_batch.route_stage == "staff_case_appended"
+                if epoch != self.store.maintenance_epoch or (attempt != "initial" and self._stop_requested):
+                    return False
+                commit_failed = False
+                if self.commit_handler is not None and not handoff_won:
+                    try:
+                        commit_res = self.commit_handler(outcome, triage_result)
+                        if inspect.isawaitable(commit_res):
+                            await commit_res
+                    except TriageTargetUnavailable:
+                        continue  # Release the send lock before redoing triage.
+                    except Exception as exc:
+                        commit_failed = True
+                        log_error(
+                            "pipeline",
+                            "batch.commit_failed",
+                            f"分诊结果提交异常，升级人工兜底（batch #{outcome.batch.batch_id}：{type(exc).__name__}）",
+                            flow_stage="提交异常 → 升级人工兜底",
+                            seq=source_seq,
+                            batch_id=outcome.batch.batch_id,
+                            detail=format_exception_detail(exc),
+                            store=self.store,
+                            also_stdlib=False,
+                        )
+                        _LOGGER.warning(
+                            "Support batch commit handler failed: batch_id=%d reason=%s",
+                            outcome.batch.batch_id,
+                            type(exc).__name__,
+                            extra={"_runtime_log_recorded": True},
+                        )
+                if attempt == "retry" and commit_failed:
+                    continue
+                if attempt == "initial" and (triage_failed or commit_failed) and not handoff_won:
+                    await self._escalate_failed_batch(outcome, expected_epoch=epoch)
+            break
+        else:
+            return False
         if self.on_batch_flushed is not None:
             try:
                 hook_result = self.on_batch_flushed(outcome)
