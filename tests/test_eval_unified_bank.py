@@ -18,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from support_backend.__main__ import main as cli_main
+from support_backend.asset_restore import pending_corpus_index_rebuild
 from support_backend.assets_migration import (
     EVAL_CASES_FILENAME,
     is_category_seeded,
@@ -39,6 +40,8 @@ from support_backend.eval_schema import (
 )
 from support_backend.eval_workspace import EvalWorkspace
 from support_backend.filter_rules import FilterRuleCatalog, FilterRuleDocument
+from support_backend.knowledge import list_tier2_source_files
+from support_backend.rag_pipeline import RagPromotionManager
 from tests.test_history_restore_transaction import _make_asset_backup
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -462,9 +465,26 @@ class TestUnifiedEvalBank(unittest.TestCase):
                     policies_dir=policies_dir,
                     runtime_index_dir=root / "runtime_idx",
                 )
-                app.state.rag_promotion_manager = SimpleNamespace(
-                    trigger_index_rebuild=lambda **kw: None
+
+                def build_offline_index(
+                    *, corpus_dir: Path, index_dir: Path, dynamic_corpus_dir: Path | None = None,
+                ) -> tuple[int, int]:
+                    files = list_tier2_source_files(corpus_dir, dynamic_corpus_dir)
+                    index_dir.mkdir(exist_ok=True)
+                    (index_dir / "docstore.json").write_text(
+                        json.dumps({"files": [path.name for path in files]}), encoding="utf-8",
+                    )
+                    return len(files), len(files)
+
+                manager = RagPromotionManager(
+                    corpus_dir=CORPUS_DIR,
+                    dynamic_corpus_dir=corpus_dyn,
+                    runtime_index_dir=app.state.support_responder.runtime_index_dir,
+                    staged_dir=runtime_root / "articles",
+                    build_index_fn=build_offline_index,
+                    reload_index_fn=lambda path: (path / "docstore.json").is_file(),
                 )
+                app.state.rag_promotion_manager = manager
                 app.state.eval_dir = eval_dir
                 app.state.eval_workspace = ws
                 app.include_router(
@@ -524,15 +544,20 @@ class TestUnifiedEvalBank(unittest.TestCase):
                 ws.delete_case("eval_rt_filter_001")
                 self.assertNotIn("eval_rt_filter_001", {c.case_id for c in ws.load_cases(split="all")})
 
-                r_resp = client.post(
-                    "/dashboard/admin/history/restore",
-                    headers=admin_headers,
-                    data={"confirm": "yes", "restore_assets": "yes"},
-                    files={"backup_file": ("backup.zip", backup_zip, "application/zip")},
-                    follow_redirects=False,
-                )
+                try:
+                    r_resp = client.post(
+                        "/dashboard/admin/history/restore",
+                        headers=admin_headers,
+                        data={"confirm": "yes", "restore_assets": "yes"},
+                        files={"backup_file": ("backup.zip", backup_zip, "application/zip")},
+                        follow_redirects=False,
+                    )
+                finally:
+                    rebuild = manager.wait_for_idle(timeout=5.0)
                 self.assertEqual(r_resp.status_code, 303)
                 self.assertIn("result=history-restored", r_resp.headers["location"])
+                self.assertEqual(rebuild.state, "succeeded", rebuild.error_message)
+                self.assertIsNone(pending_corpus_index_rebuild(db_path))
                 self.assertIn("eval_rt_filter_001", {c.case_id for c in ws.load_cases(split="all")})
 
                 # Corrupt JSONL inside assets/eval/cases.jsonl is rejected without mutating live cases
