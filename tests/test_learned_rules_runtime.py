@@ -115,6 +115,72 @@ class LearnedRulesRuntimeTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_learning_requires_standalone_context_across_routes(self) -> None:
+        for text, route, target, stage in (
+            ("啥时候开馆", "public_qa", "preset", "decision_preset"),
+            ("早上好呀", "greeting", "greeting", "decision_greeting"),
+            ("系统太差了", "vague_complaint", "vague_complaint", "decision_vague_complaint"),
+            ("今天天气咋样", "unknown", "unknown", "decision_unknown_fallback"),
+            ("图书馆好热", "staff_action", "onsite", "campus_staff"),
+        ):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                with SupportStore(tmp_path / "support.db", merge_enabled=True) as store:
+                    stub = _StubDecisionClient({})
+                    responder = SupportResponder(
+                        store=store, preset_catalog=_make_catalog(tmp_path), decision_client=stub,
+                        auto_learn_enabled=True, learn_auto_min_readers=2,
+                    )
+
+                    def flush(reader: str, message: str, suffix: str):
+                        store.ingest_event(
+                            {"to_user": "acc1", "from_user": reader, "msg_id": f"{reader}-{suffix}",
+                             "msg_type": "text", "content": message},
+                            classify_message("text", message),
+                        )
+                        return store.flush_due_batches(now_epoch=store.now() + 30.0)[0]
+
+                    async def deliver(**kwargs):
+                        return 1
+
+                    async def ask(reader: str, context: DecisionAnswer | None, *, with_history: bool = True):
+                        if with_history:
+                            flush(reader, "周末能进图书馆吗？", "prior")
+                        stub.answers = {
+                            "route": DecisionAnswer(choice=route, confidence=0.96),
+                            "preset_id": DecisionAnswer(
+                                choice="preset_opening_hours" if target == "preset" else "none", confidence=0.96,
+                            ),
+                            "campus": DecisionAnswer(choice="onsite_unknown" if target == "onsite" else "none",
+                                                     confidence=0.96),
+                        }
+                        if context is not None:
+                            stub.answers["message_context"] = context
+                        outcome = flush(reader, text, "current")
+                        plan = await responder.triage(outcome)
+                        self.assertEqual(plan.stage_path, stage)
+                        await responder.apply_committed_plan(outcome, plan, deliver_reply_fn=deliver)
+
+                    for index, context in enumerate((
+                        None,
+                        DecisionAnswer(choice="1", confidence=0.99),
+                        DecisionAnswer(choice="invalid", confidence=0.99),
+                        DecisionAnswer(choice="standalone"),
+                        DecisionAnswer(choice="standalone", confidence=0.85),
+                        DecisionAnswer(choice="standalone", confidence=1.01),
+                        DecisionAnswer(choice="standalone", confidence=0.99, protocol="openai_chat"),
+                    )):
+                        with self.subTest(context=context):
+                            asyncio.run(ask(f"blocked-{index}", context))
+                            self.assertEqual(store.list_learned_rules(), [])
+
+                    asyncio.run(ask("first", None, with_history=False))
+                    asyncio.run(ask("standalone", DecisionAnswer(choice="standalone", confidence=0.99)))
+                    rule, = store.list_learned_rules()
+                    self.assertEqual(rule.target_kind, target)
+                    self.assertEqual(rule.distinct_readers_count, 2)
+                    self.assertEqual(rule.status, "candidate" if target == "onsite" else "active")
+
     def test_mixed_preset_route_confidence_requires_qualified_readers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -132,6 +198,7 @@ class LearnedRulesRuntimeTests(unittest.TestCase):
                     stub.answers = {
                         "route": DecisionAnswer(choice="public_qa", confidence=route_confidence),
                         "preset_id": DecisionAnswer(choice="preset_opening_hours", confidence=0.95),
+                        "message_context": DecisionAnswer(choice="standalone", confidence=0.96),
                     }
                     text = "啥时候开馆"
                     store.ingest_event(

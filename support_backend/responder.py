@@ -185,6 +185,7 @@ class TriagePlan:
     campus: str | None = None
     decision_protocol: str = ""
     source_file_name: str | None = None
+    learn_context_ok: bool = False
 
 
 class SupportResponder:
@@ -720,6 +721,7 @@ class SupportResponder:
         route_confidence: float | None = None,
         decision_has_active_case: bool = False,
         decision_protocol: str = "",
+        learn_context_ok: bool = False,
     ) -> TriagePlan:
         effective_reply = (
             reply_text
@@ -752,6 +754,7 @@ class SupportResponder:
             route_confidence=route_confidence,
             decision_has_active_case=decision_has_active_case,
             decision_protocol=decision_protocol,
+            learn_context_ok=learn_context_ok,
         )
 
     async def triage(self, outcome: FlushOutcome, *, allow_wait: bool = True) -> TriagePlan:
@@ -961,6 +964,7 @@ class SupportResponder:
         pending = None
         retrieval_question = combined_question
         wait_for_supplement = False
+        learn_context_ok = False
         if has_decision_router:
             can_wait = (
                 allow_wait and outcome.batch.status == "processing" and not self.store.merge_enabled
@@ -999,6 +1003,12 @@ class SupportResponder:
                     decision_error_code = "invalid_route"
                 route_confidence = route_ans.confidence if route_ans else None
                 context_ans = answers.get("message_context")
+                learn_context_ok = not (conversation_history or clarified_already) or (
+                    context_ans is not None
+                    and context_ans.choice == "standalone"
+                    and context_ans.protocol == PROTOCOL_SYSTEMONE
+                    and self._route_conf_ok(context_ans.confidence, self.learn_auto_min_confidence, PROTOCOL_SYSTEMONE)
+                )
                 if (
                     decision_route in ("public_qa", "clarify") and context_ans is not None
                     and isinstance(context_ans.choice, str)
@@ -1243,6 +1253,7 @@ class SupportResponder:
             plan = self._onsite_plan(
                 merged_text, campus=campus, clarified=clarified_already, has_active_case=active_case is not None,
                 confidence=campus_confidence, duration_ms=decision_duration_ms, decision_protocol=decision_protocol,
+                learn_context_ok=learn_context_ok,
             )
             return replace(plan, reply_text="") if session_takeover else plan
         if decision_route in ("public_qa", "clarify"):
@@ -1491,6 +1502,7 @@ class SupportResponder:
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
                     decision_protocol=decision_protocol,
+                    learn_context_ok=learn_context_ok,
                 )
             await write_log_async(
                 log_warning,
@@ -1536,6 +1548,7 @@ class SupportResponder:
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
                     decision_protocol=decision_protocol,
+                    learn_context_ok=learn_context_ok,
                 )
             await write_log_async(
                 log_warning,
@@ -1581,6 +1594,7 @@ class SupportResponder:
                     route_confidence=route_confidence,
                     decision_has_active_case=(active_case is not None),
                     decision_protocol=decision_protocol,
+                    learn_context_ok=learn_context_ok,
                 )
             await write_log_async(
                 log_warning,
@@ -1758,6 +1772,7 @@ class SupportResponder:
                 route_confidence=route_confidence,
                 decision_has_active_case=(active_case is not None),
                 decision_protocol=decision_protocol,
+                learn_context_ok=learn_context_ok,
             )
 
         # Tier 2: Public `0.` corpus RAG (also catches Tier 1 timeout/error/none).
@@ -1785,7 +1800,7 @@ class SupportResponder:
     def _onsite_plan(
         text: str, *, campus: str | None, clarified: bool = False, has_active_case: bool = False,
         confidence: float | None = None, duration_ms: int | None = None, learned_rule_id: int | None = None,
-        decision_protocol: str = "",
+        decision_protocol: str = "", learn_context_ok: bool = False,
     ) -> TriagePlan:
         return TriagePlan(
             stage_path="campus_staff", clarified_already=clarified, combined_question=text,
@@ -1796,6 +1811,7 @@ class SupportResponder:
             decision_has_active_case=has_active_case, learned_rule_id=learned_rule_id,
             campus_issue=True, campus=campus,
             decision_protocol=decision_protocol,
+            learn_context_ok=learn_context_ok,
         )
 
     def _call_decision_model(
@@ -2657,7 +2673,7 @@ class SupportResponder:
         plan: TriagePlan,
         source_seq: int | None,
     ) -> None:
-        if outcome.batch.message_count != 1:
+        if not plan.learn_context_ok or outcome.batch.message_count != 1:
             return
         if plan.clarified_already or plan.decision_has_active_case:
             return
