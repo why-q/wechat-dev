@@ -21,6 +21,7 @@ from .assets_migration import (
     ensure_external_seed_state,
     is_category_seeded,
     mark_category_seeded,
+    read_seed_state,
 )
 from .shared import atomic_write_text
 
@@ -58,6 +59,31 @@ def _ensure_asset_directory(path: Path) -> None:
         fsync_asset_directory(path.parent)
 
 
+def _merge_backup_seed_state(
+    seed_state_text: str, runtime_root: Path, restored_categories: set[str],
+) -> str:
+    backup_state = json.loads(seed_state_text)
+    backup_categories = backup_state.get("seeded_categories")
+    if not isinstance(backup_categories, dict):
+        backup_categories = {}
+    local_categories = read_seed_state(runtime_root).get("seeded_categories")
+    merged = {
+        cat: marker for cat, marker in backup_categories.items() if cat in restored_categories
+    }
+    if isinstance(local_categories, dict):
+        merged.update(
+            (cat, marker) for cat, marker in local_categories.items() if cat not in restored_categories
+        )
+    # Python equality conflates JSON booleans and numbers; migration requires a literal true.
+    if merged.keys() == backup_categories.keys() and all(
+        json.dumps(marker, sort_keys=True) == json.dumps(backup_categories[cat], sort_keys=True)
+        for cat, marker in merged.items() if cat not in restored_categories
+    ):
+        return seed_state_text
+    backup_state["seeded_categories"] = merged
+    return json.dumps(backup_state, ensure_ascii=False, indent=2) + "\n"
+
+
 def write_validated_backup_assets(
     by_category: Mapping[str, Mapping[str, str]],
     seed_state_text: str | None,
@@ -92,7 +118,8 @@ def write_validated_backup_assets(
 
     seed_path = runtime_root / SEED_STATE_FILENAME
     if seed_state_text is not None and not seed_path.is_symlink():
-        atomic_write_text(seed_path, seed_state_text, mode=0o600, dir_mode=0o700)
+        merged_seed_state = _merge_backup_seed_state(seed_state_text, runtime_root, restored_categories)
+        atomic_write_text(seed_path, merged_seed_state, mode=0o600, dir_mode=0o700)
         restored_count += 1
         changed_dirs.add(runtime_root)
     for cat in sorted(restored_categories):

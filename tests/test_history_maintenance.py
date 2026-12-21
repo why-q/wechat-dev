@@ -2493,6 +2493,110 @@ with SupportStore(root / "support.sqlite") as store:
                 ):
                     asyncio.run(check_restarts())
 
+    def test_partial_template_restore_preserves_local_seed_state(self) -> None:
+        self._assert_partial_template_restore_seed_state(interrupted=False)
+
+    def test_partial_template_restore_replay_preserves_local_seed_state(self) -> None:
+        self._assert_partial_template_restore_seed_state(interrupted=True)
+
+    def _assert_partial_template_restore_seed_state(self, *, interrupted: bool) -> None:
+        from support_backend.assets_migration import migrate_runtime_assets
+        from support_backend.templates import render_template_markdown
+
+        root = self.root / "runtime"
+        db_path = root / "support.sqlite"
+        static_corpus = root / "static-corpus"
+        static_corpus.mkdir(parents=True)
+        source_document = static_corpus / "0.retired.md"
+        source_document.write_text("# 已删除的语料\n", encoding="utf-8")
+        migrate_runtime_assets(runtime_root=root, static_corpus_dir=static_corpus, categories=("corpus",))
+        retired_document = root / "corpus" / source_document.name
+        retired_document.unlink()
+        seed_path = root / ".seed-state.json"
+        local_corpus = json.loads(seed_path.read_bytes())["seeded_categories"]["corpus"]
+
+        archive_db = self.root / "partial-assets-archive.sqlite"
+        with SupportStore(self.root / "partial-assets-source.sqlite") as source:
+            source.export_sqlite_backup(archive_db)
+        greeting = "备份问候文案"
+        template = render_template_markdown(
+            template_id="greeting", title="问候", slot="greeting", required=True, enabled=True, body=greeting,
+        )
+        archived_template = {"seeded": True, "source": "archive"}
+        backup_state = {
+            "snapshot": "备份",
+            "seeded_categories": {"templates": archived_template, "eval": {"seeded": True}},
+        }
+        expected_categories = {"templates": archived_template, "corpus": local_corpus}
+        app = FastAPI()
+        app.include_router(create_dashboard_router(
+            admin_password="admin-test-password", public_origin="https://dashboard.example",
+        ))
+        client = _ASGIClient(app)
+
+        def restore(seed_text: str):
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as backup:
+                backup.write(archive_db, "support.sqlite")
+                backup.writestr("assets/templates/greeting.md", template)
+                backup.writestr("assets/.seed-state.json", seed_text)
+                _write_asset_manifest(backup)
+            body, content_type = self._multipart_body(
+                {"confirm": "yes", "restore_assets": "yes"}, ("backup_file", "history.zip", archive.getvalue()),
+            )
+            return client.request("POST", "/dashboard/admin/history/restore", body=body, headers={
+                **self._admin_headers(same_origin=True), "content-type": content_type,
+            })
+
+        async def check_restart() -> None:
+            restarted = FastAPI()
+            async with relay_receiver._lifespan(restarted):
+                catalog = restarted.state.support_responder.get_template_catalog()
+                self.assertEqual(catalog.get_reply("greeting"), greeting)
+                self.assertFalse(retired_document.exists())
+                state = json.loads(seed_path.read_bytes())
+                self.assertEqual(state["snapshot"], backup_state["snapshot"])
+                self.assertEqual(state["seeded_categories"]["corpus"], local_corpus)
+                self.assertEqual(state["seeded_categories"]["templates"], archived_template)
+                self.assertNotIn("eval", state["seeded_categories"])
+
+        with patch.dict(os.environ, {"SUPPORT_SEED_ASSETS_DIR": str(root / "empty-seed")}, clear=True):
+            with SupportStore(db_path) as store:
+                app.state.support_pipeline = SupportPipeline(store)
+                if interrupted:
+                    class Interrupted(BaseException):
+                        pass
+
+                    with (
+                        patch.object(dashboard_module, "_write_validated_backup_assets", side_effect=Interrupted),
+                        self.assertRaises(Interrupted),
+                    ):
+                        restore(json.dumps(backup_state))
+                    self.assertEqual(store.maintenance_epoch, 1)
+                    self.assertFalse((root / "templates" / "greeting.md").exists())
+                else:
+                    response = restore(json.dumps(backup_state))
+                    self.assertIn("result=history-restored", response.headers["location"])
+                    self.assertEqual(json.loads(seed_path.read_bytes()), {
+                        **backup_state, "seeded_categories": expected_categories,
+                    })
+                    unchanged_text = "  " + json.dumps({
+                        **backup_state, "seeded_categories": expected_categories,
+                    }, ensure_ascii=False) + " \n"
+                    response = restore(unchanged_text)
+                    self.assertIn("result=history-restored", response.headers["location"])
+                    self.assertEqual(seed_path.read_bytes(), unchanged_text.encode("utf-8"))
+
+            with patch.multiple(
+                relay_receiver, _LOG_PATH=root / "relay.jsonl", _SUPPORT_DB_PATH_RAW=str(db_path),
+                _SUPPORT_CORPUS_DIR_RAW=str(static_corpus), _SUPPORT_ARTICLES_DIR_RAW=str(root / "articles"),
+                _SUPPORT_MEDIA_DIR_RAW=str(root / "media"), _SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW=str(root / "staff-media"),
+                _SUPPORT_INDEX_DIR_RAW=str(root / "index-static"), _SUPPORT_TIER2_ENABLED=False,
+                _SUPPORT_MONITOR_ENABLED=False, _SUPPORT_AUTO_REPLY_ENABLED=False, _INGEST_TOKEN="history-test-ingest",
+                _APP_ID="", _APP_SECRET="",
+            ):
+                asyncio.run(check_restart())
+
     def test_zip_restore_recovers_assets_after_process_exit(self) -> None:
         from support_backend.templates import render_template_markdown
 
