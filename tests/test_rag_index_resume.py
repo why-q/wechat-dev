@@ -21,6 +21,7 @@ import relay_receiver
 from support_backend import knowledge, rag_pipeline
 from support_backend.asset_restore import stage_asset_restore
 from support_backend.dashboard import create_dashboard_router
+from support_backend.dashboard_backup import build_history_backup_zip
 from support_backend.db import SupportStore
 from support_backend.responder import SupportResponder
 from tests.test_dashboard import _basic_auth
@@ -28,6 +29,7 @@ from tests.test_history_restore_transaction import _write_asset_manifest
 
 
 _OLD_TEXT = "旧资料最多借阅二十册。"
+_OLD_PHONE = "0754-00000000"
 _FIRST_TEXT = "首份备份最多借阅三十册。"
 _SECOND_TEXT = "次份备份最多借阅四十册。"
 _NEW_FILE = "0. 备份借阅规则.md"
@@ -49,7 +51,10 @@ class CorpusRestoreIndexResumeTests(unittest.IsolatedAsyncioTestCase):
         self.index = self.root / "index_v2"
         self.static_corpus.mkdir()
         self.corpus.mkdir()
-        (self.corpus / "0. 已移除借阅规则.md").write_text(_markdown(_OLD_TEXT), encoding="utf-8")
+        (self.corpus / "0. 已移除借阅规则.md").write_text(
+            f"{_markdown(_OLD_TEXT)}\n## 联系方式\n\n- 服务台(东海岸)电话：{_OLD_PHONE}\n",
+            encoding="utf-8",
+        )
         self.enterContext(patch.multiple(
             relay_receiver,
             _LOG_PATH=self.root / "relay.jsonl",
@@ -88,12 +93,15 @@ class CorpusRestoreIndexResumeTests(unittest.IsolatedAsyncioTestCase):
             archive.write(self.archive_db, "support.sqlite")
             archive.writestr(f"assets/corpus/{_NEW_FILE}", _markdown(text))
             _write_asset_manifest(archive)
+        await self._upload_restore(app, stream.getvalue(), expected_result=expected_result)
+
+    async def _upload_restore(self, app: FastAPI, backup: bytes, *, expected_result: str = "history-restored") -> None:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=_ORIGIN) as client:
             response = await client.post(
                 "/dashboard/admin/history/restore",
                 headers={"authorization": _basic_auth("admin", _PASSWORD), "origin": _ORIGIN},
                 data={"confirm": "yes", "restore_assets": "yes"},
-                files={"backup_file": ("history.zip", stream.getvalue(), "application/zip")},
+                files={"backup_file": ("history.zip", backup, "application/zip")},
             )
         self.assertEqual(response.status_code, 303)
         self.assertIn(f"result={expected_result}", response.headers["location"])
@@ -114,6 +122,30 @@ class CorpusRestoreIndexResumeTests(unittest.IsolatedAsyncioTestCase):
     def _assert_no_pending_rebuild(self) -> None:
         request = self.db.with_name(f".{self.db.name}.corpus-index-request")
         self.assertFalse(request.exists(), f"unfinished index request: {request.read_text() if request.exists() else ''}")
+
+    async def test_restore_explicitly_empty_corpus_clears_live_and_persisted_answers(self) -> None:
+        with SupportStore(self.archive_db) as source:
+            backup, *_ = build_history_backup_zip(
+                source, relay_store=None, operator="admin", now_epoch=source.now(),
+                include_assets=True, asset_dirs={"corpus": self.static_corpus},
+            )
+        question = "东海岸校区服务台电话是多少？"
+        app = self._app()
+        async with relay_receiver._lifespan(app):
+            responder = app.state.support_responder
+            self.assertIn(_OLD_PHONE, responder.knowledge_responder.query(question).reply_text)
+            await self._upload_restore(app, backup)
+            self.assertEqual(await self._wait_for_index(app), "succeeded")
+            status = app.state.rag_promotion_manager.get_rebuild_status()
+            self.assertEqual((status.doc_count, status.chunk_count), (0, 0))
+            self._assert_no_pending_rebuild()
+            self.assertEqual(responder.knowledge_responder.query(question).outcome, "unsupported")
+
+        restarted = self._app()
+        async with relay_receiver._lifespan(restarted):
+            self.assertEqual(await self._wait_for_index(restarted), "idle")
+            responder = restarted.state.support_responder
+            self.assertEqual(responder.knowledge_responder.query(question).outcome, "unsupported")
 
     async def test_online_restore_is_retried_after_publication_failure(self) -> None:
         rename = Path.rename

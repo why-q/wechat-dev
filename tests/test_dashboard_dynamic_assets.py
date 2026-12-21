@@ -31,12 +31,14 @@ from fastapi import FastAPI
 
 from relay_receiver import RelayEventStore
 from support_backend import dashboard as dashboard_module
+from support_backend.asset_restore import pending_corpus_index_rebuild
 from support_backend.assets_migration import EVAL_CASES_FILENAME, is_category_seeded, migrate_runtime_assets
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
 from support_backend.eval_workspace import EvalWorkspace
 from support_backend.filter_rules import FilterRuleCatalog, render_filter_rule_markdown
 from support_backend.filters import FilterDecision
+from support_backend.knowledge import KnowledgeError, list_tier2_source_files
 from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog
 from support_backend.rag_pipeline import RagPromotionManager
@@ -192,15 +194,28 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
 
         self.rebuild_calls: list[dict[str, object]] = []
 
-        def fake_build_index(corpus_dir: Path, index_dir: Path, dynamic_corpus_dir: Path | None = None):
+        def fake_build_index(
+            corpus_dir: Path,
+            index_dir: Path,
+            dynamic_corpus_dir: Path | None = None,
+            *,
+            restore_generation: int | None = None,
+        ) -> tuple[int, int]:
             self.rebuild_calls.append(
                 {
                     "corpus_dir": Path(corpus_dir),
                     "index_dir": Path(index_dir),
                     "dynamic_corpus_dir": Path(dynamic_corpus_dir) if dynamic_corpus_dir else None,
+                    "restore_generation": restore_generation,
                 }
             )
-            return 2, 4
+            try:
+                count = len(list_tier2_source_files(corpus_dir, dynamic_corpus_dir))
+            except KnowledgeError as exc:
+                if exc.code != "corpus_empty":
+                    raise
+                count = 0
+            return count, count
 
         self.manager = RagPromotionManager(
             corpus_dir=self.static_corpus_dir,
@@ -1839,10 +1854,14 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         for path in (corpus, preset):
             path.write_text("新增内容", encoding="utf-8")
         self.assertIn("result=history-restored", self._restore_backup(backup.body))
-        self.manager.wait_for_idle(timeout=5.0)
+        status = self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(status.state, "succeeded", status.error_message)
+        self.assertEqual((status.doc_count, status.chunk_count), (0, 0))
+        self.assertIsNone(pending_corpus_index_rebuild(self.store.db_path))
         self.assertFalse(corpus.exists())
         self.assertFalse(preset.exists())
         self.assertEqual(len(self.rebuild_calls), 1)
+        self.assertIsNotNone(self.rebuild_calls[0]["restore_generation"])
 
     def test_only_explicitly_empty_categories_are_cleared_without_asset_files(self) -> None:
         from support_backend.dashboard_backup import build_history_backup_zip
@@ -1862,10 +1881,14 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertTrue((self.dynamic_corpus_dir / "0. 常见问题.md").exists())
 
         self.assertIn("result=history-restored", self._restore_backup(backup))
-        self.manager.wait_for_idle(timeout=5.0)
+        status = self.manager.wait_for_idle(timeout=5.0)
+        self.assertEqual(status.state, "succeeded", status.error_message)
+        self.assertEqual((status.doc_count, status.chunk_count), (0, 0))
+        self.assertIsNone(pending_corpus_index_rebuild(self.store.db_path))
         self.assertFalse(list(self.dynamic_corpus_dir.glob("*.md")))
         self.assertTrue((self.dynamic_presets_dir / "1. 开馆时间.md").exists())
         self.assertEqual(len(self.rebuild_calls), 1)
+        self.assertIsNotNone(self.rebuild_calls[0]["restore_generation"])
 
     def test_corpus_edits_wait_for_restore_snapshot_and_publish_or_rollback(self) -> None:
         archived = "9. Archived.md"
