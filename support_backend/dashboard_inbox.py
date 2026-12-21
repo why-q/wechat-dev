@@ -548,6 +548,7 @@ def format_inbox_history_payload(
         "permitted": bool(can_reply),
         "can_reply": bool(can_reply and quota_can_reply and seq > 0),
         "action": f"/dashboard/librarian/inbox/{seq}/reply" if seq > 0 else "",
+        "reader_event_snapshot": str(raw.get("reader_event_snapshot", seq)) if can_reply else "",
         "can_draft_preset": bool(can_reply and can_draft_preset),
         "remaining_quota": remaining_quota,
         "quota_badge": quota_badge,
@@ -1333,12 +1334,8 @@ def _render_inbox_batch(
     )
     session_meta = cases_html = previous_html = ""
     if session:
-        auto_replied = bool(row["session_auto_handled"] and row["auto_replied"] and all(
-            batch["auto_replied"] for batch in previous_batches
-        ))
-        staff_replied = bool(row["session_handled"] and row["staff_replied"] and all(
-            batch["staff_replied"] for batch in previous_batches
-        ))
+        auto_replied = bool(row["session_auto_handled"] and not row["session_ignored"])
+        staff_replied = bool(row["session_handled"] and row["session_staff_replied"])
         session_state = _render_session_state(row, auto_replied=auto_replied, staff_replied=staff_replied)
         if previous_batches:
             state_html = '<span class="inbox-batch-label">最新批次</span>' + (

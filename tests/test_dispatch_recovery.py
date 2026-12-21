@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from support_backend import SupportPipeline, SupportStore
 from support_backend.filters import FEEDBACK_RECEIVED_REPLY
+from support_backend.responder import WaitForSupplement
 from test_support_backend import _async_asgi_request, relay_receiver
 
 
@@ -28,6 +29,60 @@ class DispatchRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     def _store(self, **kwargs):
         return SupportStore(self.db_path, quiet_seconds=2, clock=lambda: self.now, **kwargs)
+
+    async def test_supplement_wait_does_not_hold_slot_and_new_input_restarts_triage(self):
+        with self._store(merge_enabled=False, max_preempts=None) as store:
+            completed = []
+
+            def triage(outcome):
+                if outcome.batch.merged_text == "请问如何":
+                    raise WaitForSupplement
+                return outcome.batch.merged_text
+
+            pipeline = SupportPipeline(store, triage_fn=triage, max_concurrent_triage=1,
+                                       commit_handler=lambda _, text: completed.append(text))
+            await pipeline.start()
+            try:
+                for payload in (_text("1", "请问如何"), _text("2", "查找期刊", reader="other"), _text("3", "借书")):
+                    event = pipeline.ingest_sync(payload)
+                    await pipeline.process_ingest_side_effects(event, payload)
+                    await pipeline.wait_for_idle()
+                    self.now += 10
+                self.assertEqual(completed, ["查找期刊", "请问如何\n借书"])
+            finally:
+                await pipeline.stop()
+
+    async def test_supplement_wait_survives_restart_and_times_out_once(self):
+        with self._store(merge_enabled=False, max_preempts=None) as store:
+            calls = []
+            answered = asyncio.Event()
+
+            def triage(outcome, *, allow_wait=True):
+                calls.append((outcome.batch.merged_text, allow_wait))
+                if allow_wait:
+                    raise WaitForSupplement
+                return "请补充具体问题"
+
+            pipeline = SupportPipeline(store, triage_fn=triage, commit_handler=lambda *_: answered.set())
+            await pipeline.start()
+            try:
+                payload = _text("wait", "请问如何")
+                await pipeline.process_ingest_side_effects(pipeline.ingest_sync(payload), payload)
+                await pipeline.wait_for_idle()
+            finally:
+                await pipeline.stop()
+            self.now += 29
+            await pipeline.start()
+            try:
+                await pipeline.wait_for_idle()
+                self.assertEqual(calls, [("请问如何", True)])
+                self.now += 1
+                pipeline.notify_scheduler()
+                await asyncio.wait_for(answered.wait(), 2)
+                await pipeline.wait_for_idle()
+                self.assertEqual(calls, [("请问如何", True), ("请问如何", False)])
+            finally:
+                await pipeline.stop()
 
     async def test_callbacks_resume_only_if_maintenance_leaves_their_epoch(self):
         for rollback in (True, False):

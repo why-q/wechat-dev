@@ -306,7 +306,7 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_inbox_event_target(event.seq)["staff_case_id"], linked)
         self.assertEqual(self.store.get_staff_case_target(linked)["department"], self.department)
 
-    async def test_reply_notice_tracks_pending_campus_for_case_and_inbox(self):
+    async def test_only_case_reply_reports_pending_campus(self):
         with patch.object(self.pipeline, "send_text_fn", return_value={"ok": True, "errcode": 0}):
             reply = await self.request(
                 "circulation_user", "POST", f"/dashboard/librarian/cases/{self.case.case_id}/reply",
@@ -316,13 +316,14 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(reply.json()["ok"])
             self.assertIn("仍待校区确认", reply.json()["message"])
             self.assertEqual(self.store.get_staff_case_target(self.case.case_id)["status"], "open")
+            before = self.store.get_staff_case_with_messages(self.case.case_id)
             inbox_reply = await self.request(
                 "circulation_user", "POST", f"/dashboard/librarian/inbox/{self.event.seq}/reply",
-                data={"reply_text": "another synthetic reply"},
+                data={"reply_text": "another synthetic reply"}, headers={"accept": "application/json"},
             )
-            self.assertIn("result=replied-campus-pending", inbox_reply.headers["location"])
-            page = await self.request("circulation_user", "GET", inbox_reply.headers["location"])
-            self.assertIn("仍待校区确认", page.text)
+            self.assertEqual(inbox_reply.json()["result"], "replied")
+            self.assertNotIn("仍待校区确认", inbox_reply.json()["message"])
+            self.assertEqual(self.store.get_staff_case_with_messages(self.case.case_id), before)
             self.store.ingest_event(
                 {"to_user": "library", "from_user": "reader-1", "msg_type": "text", "msg_id": "campus-answer", "content": "东海岸"},
                 FilterDecision(category="question", reason="test", normalized_text="东海岸"),

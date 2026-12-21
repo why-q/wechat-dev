@@ -611,9 +611,9 @@ class StickerAndLinkRoutingTests(unittest.TestCase):
             link_urls = [m["link_meta"]["url"] for m in reopened["messages"] if m["link_meta"]]
             self.assertEqual(link_urls, ["https://lib.stu.edu.cn/err1", "https://lib.stu.edu.cn/err2"])
 
-            # 5) Replied case BEYOND continuity window -> isolated link stays silent
+            # 5) After the rolling session ends an isolated link stays silent.
             self.assertTrue(store_db.mark_staff_case_replied(open_case.case_id, "再次回复", operator_username="lib1"))
-            self.clock.advance(4000.0)
+            self.clock.advance(86401.0)
             lp_stale = _link_payload(msg_id="lcase-stale", reader="r_case", url="https://lib.stu.edu.cn/err3")
             res_stale = store_db.ingest_event(lp_stale, classify_message("link", ""))
             self.assertIsNone(res_stale.staff_case_id)

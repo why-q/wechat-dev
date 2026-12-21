@@ -1169,7 +1169,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                     "operator_username, outbox_clear_ignored_seq FROM outbound_replies WHERE reply_id = ?",
                     (reply_ids["linked"],),
                 ).fetchone()
-                self.assertEqual(tuple(linked_outbox), (42, 7, "circulation", "lib_b", 42))
+                self.assertEqual(tuple(linked_outbox), (42, None, "circulation", "lib_b", 42))
 
                 # All unlinked inbox replies correlate under seq=42 with case_id=None and trace_id="seq:42".
                 for key, expected_event in (
@@ -1190,11 +1190,11 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                 self.assertEqual(error_row.detail["error_type"], "RuntimeError")
                 self.assertNotIn("synthetic-transport-request", _dump_all_logs_text([error_row]))
 
-                # Case-linked inbox reply correlates under both seq=42 and case_id=7 (never case_id=42).
+                # Only an explicit case reply may carry a case target.
                 linked_rows = store.query_system_logs(reply_id=reply_ids["linked"])["items"]
                 self.assertEqual(len(linked_rows), 1)
                 self.assertEqual(linked_rows[0].seq, 42)
-                self.assertEqual(linked_rows[0].case_id, 7)
+                self.assertIsNone(linked_rows[0].case_id)
                 self.assertEqual(linked_rows[0].trace_id, "seq:42")
 
                 # Explicit staff_case_reply correlates under case_id=42 with seq=None and trace_id="case:42".
@@ -1341,7 +1341,7 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                     self.assertEqual(s2_ok, 303)
                     c_after_ok = store.get_staff_case_target(case_c.case_id)
                     assert c_after_ok is not None
-                    self.assertEqual(c_after_ok["status"], "replied")
+                    self.assertEqual(c_after_ok["status"], "open")
 
                     # 3) Inbox reply to Reader D whose event has staff_case_id=None but reader has open case_d
                     s3, _, e3 = await _async_asgi_request(
@@ -1387,19 +1387,14 @@ class LogsInstrumentationFlowTests(unittest.TestCase):
                 self.assertEqual(a_case_logs[0].trace_id, f"case:{case_a.case_id}")
                 self.assertEqual(a_case_logs[0].detail["reader_hash"], mask_reader_id("o_reader_a_secret"))
 
-                # Reader C's linked inbox replies (both rejected and sent) correlate under seq=ev_c.seq AND case_id=case_c.case_id
-                c_case_logs = store.query_system_logs(case_id=case_c.case_id, component="outbound", order="asc")["items"]
-                self.assertEqual([x.event for x in c_case_logs], ["outbound.rejected", "outbound.sent"])
-                for entry in c_case_logs:
-                    self.assertEqual(entry.seq, ev_c_linked.seq)
-                    self.assertEqual(entry.case_id, case_c.case_id)
-                    self.assertNotEqual(entry.case_id, ev_c_linked.seq)
+                # Inbox sends stay on the conversation even when the source has a linked case.
+                self.assertEqual(store.query_system_logs(case_id=case_c.case_id, component="outbound")["items"], [])
+                c_logs = store.query_system_logs(seq=ev_c_linked.seq, component="outbound", order="asc")["items"]
+                self.assertEqual([x.event for x in c_logs], ["outbound.rejected", "outbound.sent"])
+                for entry in c_logs:
+                    self.assertIsNone(entry.case_id)
                     self.assertEqual(entry.trace_id, f"seq:{ev_c_linked.seq}")
                     self.assertEqual(entry.detail["reader_hash"], mask_reader_id("o_reader_c_secret"))
-                self.assertEqual(
-                    [x.log_id for x in store.query_system_logs(seq=ev_c_linked.seq, component="outbound", order="asc")["items"]],
-                    [x.log_id for x in c_case_logs],
-                )
 
                 # An open case alone does not link D's message, nor does C's matching sequence number.
                 self.assertEqual(store.query_system_logs(case_id=case_d.case_id, component="outbound")["items"], [])

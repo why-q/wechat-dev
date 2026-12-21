@@ -1266,6 +1266,7 @@ class DashboardRouteTests(unittest.TestCase):
                 "POST", f"/dashboard/librarian/cases/{case.case_id}/reply",
                 headers={**headers, "accept": "application/json"}, body=b"reply_text=case+followup",
             )
+            closed_before_inbox_reply = self.store.get_staff_case_with_messages(case.case_id)
             inbox_reply = self.client.request(
                 "POST", f"/dashboard/librarian/inbox/{event['seq']}/reply",
                 headers=headers, body=b"reply_text=inbox+followup&view=cases&show=all",
@@ -1277,7 +1278,9 @@ class DashboardRouteTests(unittest.TestCase):
         self.assertEqual(inbox_reply.status_code, 303)
         page = self.client.request("GET", inbox_reply.headers["location"], headers=headers)
         self.assertEqual(page.status_code, 200)
-        self.assertIn("工单仍为「已结案」", page.text)
+        self.assertIn("微信回复已发送。", page.text)
+        self.assertNotIn("工单仍为「已结案」", page.text)
+        self.assertEqual(self.store.get_staff_case_with_messages(case.case_id), closed_before_inbox_reply)
         self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "closed")
         self.assertEqual(send_text.call_count, 2)
 

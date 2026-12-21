@@ -598,24 +598,32 @@ def _parse_chat_decision_json(
     for qid, qspec in questions.items():
         criteria = qspec.get("criteria") if isinstance(qspec, Mapping) else {}
         allowed = set(criteria.keys()) if isinstance(criteria, Mapping) else set()
+        optional = isinstance(qspec, Mapping) and qspec.get("optional") is True
+        if optional and qid not in root:
+            continue
         entry = root.get(qid)
         choice_val: str | None = None
         conf_val: float | None = None
-        if isinstance(entry, str):
-            choice_val = entry.strip()
-        elif isinstance(entry, Mapping):
-            raw_c = entry.get("choice") or entry.get("answer") or entry.get("label")
-            if isinstance(raw_c, str):
-                choice_val = raw_c.strip()
-            if "confidence" in entry:
-                raw_conf = entry["confidence"]
-                if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float, str)):
-                    raise ValueError(f"invalid confidence for {qid}")
-                conf_val = float(raw_conf)
-                if not 0.0 <= conf_val <= 1.0:
-                    raise ValueError(f"invalid confidence for {qid}")
-        if allowed and choice_val not in allowed:
-            raise ValueError(f"invalid choice for {qid}: {choice_val!r}")
+        try:
+            if isinstance(entry, str):
+                choice_val = entry.strip()
+            elif isinstance(entry, Mapping):
+                raw_c = entry.get("choice") or entry.get("answer") or entry.get("label")
+                if isinstance(raw_c, str):
+                    choice_val = raw_c.strip()
+                if "confidence" in entry:
+                    raw_conf = entry["confidence"]
+                    if isinstance(raw_conf, bool) or not isinstance(raw_conf, (int, float, str)):
+                        raise ValueError(f"invalid confidence for {qid}")
+                    conf_val = float(raw_conf)
+                    if not 0.0 <= conf_val <= 1.0:
+                        raise ValueError(f"invalid confidence for {qid}")
+            if allowed and choice_val not in allowed:
+                raise ValueError(f"invalid choice for {qid}: {choice_val!r}")
+        except (ValueError, OverflowError):
+            if optional:
+                continue
+            raise
         answers[qid] = DecisionAnswer(choice=choice_val, confidence=conf_val, protocol=protocol)
     return answers
 

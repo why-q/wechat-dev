@@ -75,6 +75,11 @@ class InboxGroupReplyTests(unittest.IsolatedAsyncioTestCase):
             headers={"accept": "application/json"} if action == "reply" else {},
         )
 
+    async def compose_snapshot(self, event):
+        response = await self.client.get(f"/dashboard/librarian/inbox/{event.seq}/history?scope=session")
+        self.assertEqual(response.status_code, 200)
+        return response.json()["reply"]["reader_event_snapshot"]
+
     def ignored_flags(self, *events):
         return [self.store._conn.execute(
             "SELECT ignored_at_epoch FROM inbound_events WHERE seq = ?", (event.seq,),
@@ -140,13 +145,12 @@ class InboxGroupReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(first_flag)
         self.assertIsNotNone(latest_flag)
 
-    async def test_stale_invalid_and_foreign_membership_never_sends_or_transfers(self):
+    async def test_only_reply_accepts_complete_original_membership_after_a_batch_grows(self):
         first, latest = self.group()
         current = self.ingest("还有一个问题")
         other_reader = self.ingest(reader="other-reader")
         other_account = self.ingest(account="other-library")
         for anchor, members in (
-            (latest, self.membership(first, latest)),  # Group grew after page load.
             (current, self.membership(first, current)),  # Omitted member.
             (other_reader, self.membership(first, other_reader)),
             (other_account, self.membership(first, other_account)),
@@ -176,23 +180,50 @@ class InboxGroupReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.list_outbound_replies(), [])
         self.assertEqual(self.store.list_staff_cases(), [])
 
-    async def test_group_reply_rechecks_membership_at_send_reservation(self):
+        reply = await self.post(latest, "reply", {**stale, "reply_text": "回复"})
+        self.assertEqual(reply.json()["result"], "replied")
+        self.assertEqual(self.sent, [("reader", "回复")])
+        row = next(row for row in self.store.list_librarian_inbox(group_sessions=True) if row["seq"] == current.seq)
+        self.assertEqual([(msg["seq"], msg["staff_replied"]) for msg in row["messages"]], [
+            (first.seq, True), (latest.seq, True), (current.seq, False),
+        ])
+
+    async def test_group_reply_accepts_compose_snapshot_without_clearing_new_members(self):
         first, latest = self.group()
+        boundary = await self.compose_snapshot(latest)
+        appended = self.ingest("馆员编辑时补充的消息", tick=0)
+        other = self.ingest("另一位读者的问题", reader="other-reader")
         record = self.store.record_outbound_reply
+        for target, members, snapshot in (
+            (latest, self.membership(first, latest), other.seq),
+            (appended, self.membership(first, appended), appended.seq),
+        ):
+            response = await self.post(target, "reply", {
+                "batch_seqs": members, "reader_event_snapshot": str(snapshot), "reply_text": "回复",
+            })
+            self.assertEqual(response.json()["result"], "not-found")
+        self.assertEqual(self.sent, [])
+
+        admitted = []
 
         def ingest_before_reservation(**kwargs):
-            self.ingest("刚刚补充的消息")
+            admitted.append(self.ingest("刚刚补充的消息", tick=0))
             return record(**kwargs)
 
         with patch.object(self.store, "record_outbound_reply", side_effect=ingest_before_reservation):
             response = await self.post(latest, "reply", {
                 "batch_seqs": self.membership(first, latest), "reply_text": "回复",
+                "reader_event_snapshot": boundary,
             })
-        self.assertEqual(response.json()["result"], "not-found")
-        self.assertEqual(self.sent, [])
-        self.assertEqual(self.store.list_outbound_replies(), [])
+        self.assertEqual(response.json()["result"], "replied")
+        self.assertEqual(self.sent, [("reader", "回复")])
+        rows = self.store.list_librarian_inbox(group_sessions=True, inbox_filter="hide_replied")
+        row = next(row for row in rows if row["seq"] == admitted[0].seq)
+        self.assertEqual([(item["seq"], item["staff_replied"]) for item in row["messages"]], [
+            (first.seq, True), (latest.seq, True), (appended.seq, False), (admitted[0].seq, False),
+        ])
 
-    async def test_new_member_during_text_delivery_blocks_remaining_image_and_keeps_group_unanswered(self):
+    async def test_new_member_during_text_delivery_does_not_block_image_or_clear_new_work(self):
         first, latest = self.group()
         new_events = []
         sent_images = []
@@ -212,13 +243,78 @@ class InboxGroupReplyTests(unittest.IsolatedAsyncioTestCase):
         response = await self.post(latest, "reply", {
             "batch_seqs": self.membership(first, latest), "reply_text": "回复",
         }, files=[("reply_image", ("reply.jpg", _JPEG, "image/jpeg"))])
-        self.assertEqual(response.json()["result"], "partial-sent")
+        self.assertEqual(response.json()["result"], "replied")
         self.assertEqual(self.sent, [("reader", "回复")])
-        self.assertEqual(sent_images, [])
+        self.assertEqual(sent_images, [("reader", _JPEG)])
         self.assertEqual(new_events[0].batch.batch_id, first.batch.batch_id)
-        self.assertEqual(len(self.store.list_outbound_replies()), 1)
-        visible = self.store.list_librarian_inbox(inbox_filter="hide_replied", group_batches=True)
-        self.assertEqual([(row["seq"], row["message_count"]) for row in visible], [(new_events[0].seq, 3)])
+        self.assertEqual(len(self.store.list_outbound_replies()), 2)
+        [session] = self.store.list_librarian_inbox(inbox_filter="hide_replied", group_sessions=True)
+        self.assertEqual([(msg["seq"], msg["staff_replied"]) for msg in session["messages"]], [
+            (first.seq, True), (latest.seq, True), (new_events[0].seq, False),
+        ])
+
+    async def test_singleton_compose_snapshot_covers_only_seen_session_messages_and_never_updates_tickets(self):
+        first = self.ingest("借书证怎么补办？")
+        self.store.flush_batch(first.batch.batch_id)
+        case = self.store.create_staff_case(
+            account_id="library", reader_id="reader", summary="借书证问题", source_event_seq=first.seq,
+        )
+        before = self.store.get_staff_case_with_messages(case.case_id)
+        visible = self.ingest("请问周末可以来吗？")
+        boundary = await self.compose_snapshot(first)
+        self.assertEqual(boundary, str(visible.seq))
+        self.store.flush_batch(visible.batch.batch_id)
+        unseen = self.ingest("需要预约吗？", tick=0)
+
+        sent = await self.post(first, "reply", {"reader_event_snapshot": boundary, "reply_text": "周末有工作人员。"})
+        self.assertEqual(sent.json()["result"], "replied")
+        self.assertEqual(self.sent, [("reader", "周末有工作人员。")])
+        self.assertEqual(self.store.get_staff_case_with_messages(case.case_id), before)
+        [row] = self.store.list_librarian_inbox(group_sessions=True, inbox_filter="hide_replied")
+        self.assertEqual(row["seq"], unseen.seq)
+        self.assertFalse(row["staff_replied"])
+        self.assertEqual([(batch["seq"], batch["staff_replied"]) for batch in row["previous_batches"]], [
+            (first.seq, True), (visible.seq, True),
+        ])
+
+    async def test_case_reply_covers_seen_messages_but_updates_only_its_ticket(self):
+        first = self.ingest("借书证问题")
+        self.store.flush_batch(first.batch.batch_id)
+        visible = self.ingest("校园网问题")
+        self.store.flush_batch(visible.batch.batch_id)
+        case, other = [self.store.create_staff_case(
+            account_id="library", reader_id="reader", summary="人工处理", source_event_seq=event.seq,
+        ) for event in (first, visible)]
+        other_before = self.store.get_staff_case_with_messages(other.case_id)
+        boundary = await self.compose_snapshot(first)
+        followup = self.ingest("原工单的新追问", tick=0)
+        self.store.append_followup_to_staff_case(case.case_id, merged_text="原工单的新追问", source_event_seq=followup.seq)
+        response = await self.client.post(
+            f"/dashboard/librarian/cases/{case.case_id}/reply",
+            data={"reader_event_snapshot": boundary, "reply_text": "旧工单答复"}, headers={"accept": "application/json"},
+        )
+        self.assertEqual(response.json()["result"], "reply-sent-followup")
+        self.assertEqual(self.sent, [("reader", "旧工单答复")])
+        [row] = self.store.list_librarian_inbox(group_sessions=True, inbox_filter="hide_replied")
+        self.assertEqual(row["seq"], followup.seq)
+        self.assertEqual([(batch["seq"], batch["staff_replied"]) for batch in row["previous_batches"]], [
+            (first.seq, True), (visible.seq, True),
+        ])
+        self.assertEqual(self.store.get_staff_case_with_messages(other.case_id), other_before)
+        case_after = self.store.get_staff_case_with_messages(case.case_id)
+        self.assertEqual(case_after["status"], "open")
+        self.assertEqual([msg["content"] for msg in case_after["messages"] if msg["sender_role"] == "staff"], ["旧工单答复"])
+        self.assertEqual(row["staff_replies"], [])
+
+        fresh = await self.client.post(
+            f"/dashboard/librarian/cases/{case.case_id}/reply",
+            data={"reader_event_snapshot": await self.compose_snapshot(followup), "reply_text": "追问答复"},
+            headers={"accept": "application/json"},
+        )
+        self.assertEqual(fresh.json()["result"], "replied")
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "replied")
+        self.assertEqual(self.store.get_staff_case_with_messages(other.case_id), other_before)
+        self.assertEqual(self.store.list_librarian_inbox(group_sessions=True, inbox_filter="hide_replied"), [])
 
     async def test_group_transfer_creates_one_case_for_all_members(self):
         first, latest = self.group()
@@ -292,13 +388,13 @@ class InboxGroupReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "ignored")
         self.assertEqual(self.ignored_flags(first, latest), before)
 
-    async def test_shadow_send_accepts_draft_anchored_to_earlier_group_member(self):
+    async def test_shadow_send_rejects_draft_for_earlier_same_tick_member(self):
         first = self.ingest()
         draft_id = self.store.record_outbound_reply(
             account_id="library", reader_id="reader", trigger_kind="tier2_short",
             trigger_ref_id=first.batch.batch_id, content="参考回复", delivery_mode="shadow", status="shadow",
         )
-        latest = self.ingest("补充")
+        latest = self.ingest("补充", tick=0)
         case_id = self.ignored_private_ticket(first, latest)
         case_before = self.store.get_staff_case_with_messages(case_id)
         self.assertIsNone(self.store.get_inbox_shadow_reply_target(latest.seq, draft_id))
@@ -307,13 +403,46 @@ class InboxGroupReplyTests(unittest.IsolatedAsyncioTestCase):
         unconfirmed = await self.post(latest, action, form)
         self.assertIn("result=invalid", unconfirmed.headers["location"])
         response = await self.post(latest, action, {**form, "confirm": "yes"})
-        self.assertIn("result=shadow-sent", response.headers["location"])
-        repeated = await self.post(latest, action, {**form, "confirm": "yes"})
-        self.assertIn("result=shadow-already-sent", repeated.headers["location"])
-        self.assertEqual(self.sent, [("reader", "参考回复")])
-        self.assertEqual([row["status"] for row in self.store.list_outbound_replies()], ["sent"])
-        self.assertEqual(self.ignored_flags(first, latest), [None, None])
+        self.assertIn("result=shadow-stale", response.headers["location"])
+        self.assertEqual(self.sent, [])
+        self.assertEqual([row["status"] for row in self.store.list_outbound_replies()], ["shadow"])
+        self.assertTrue(all(flag is not None for flag in self.ignored_flags(first, latest)))
         self.assertEqual(self.store.get_staff_case_with_messages(case_id), case_before)
+
+    async def test_singleton_shadow_claim_rejects_new_consultation_in_separate_batch(self):
+        first = self.ingest()
+        self.store.flush_batch(first.batch.batch_id)
+        draft_id = self.store.record_outbound_reply(
+            account_id="library", reader_id="reader", trigger_kind="tier2_short", outbox_event_seq=first.seq,
+            trigger_ref_id=first.batch.batch_id, content="参考回复", delivery_mode="shadow", status="shadow",
+        )
+        claim = self.store.claim_shadow_reply
+
+        def ingest_before_claim(*args, **kwargs):
+            new = self.ingest("还有一个问题", tick=0)
+            self.assertNotEqual(new.batch.batch_id, first.batch.batch_id)
+            return claim(*args, **kwargs)
+
+        with patch.object(self.store, "claim_shadow_reply", side_effect=ingest_before_claim):
+            response = await self.post(first, f"shadow/{draft_id}/send", {"confirm": "yes"})
+        self.assertIn("result=shadow-stale", response.headers["location"])
+        self.assertEqual(self.sent, [])
+        self.assertEqual([row["status"] for row in self.store.list_outbound_replies()], ["shadow"])
+
+    async def test_shadow_claim_rejects_answer_already_covered_by_staff(self):
+        first = self.ingest()
+        draft_id = self.store.record_outbound_reply(
+            account_id="library", reader_id="reader", trigger_kind="tier2_short", outbox_event_seq=first.seq,
+            trigger_ref_id=first.batch.batch_id, content="参考回复", delivery_mode="shadow", status="shadow",
+        )
+        self.store.record_outbound_reply(
+            account_id="library", reader_id="reader", trigger_kind="staff_dashboard_reply",
+            trigger_ref_id=first.seq, content="馆员已答复。", delivery_mode="direct_https", status="sent",
+        )
+        response = await self.post(first, f"shadow/{draft_id}/send", {"confirm": "yes"})
+        self.assertIn("result=shadow-stale", response.headers["location"])
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.store.get_reader_reply_quota("library", "reader")["sent_in_window"], 1)
 
     async def test_shadow_claim_rejects_membership_change_before_transport(self):
         first, latest = self.group()

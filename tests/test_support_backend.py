@@ -854,6 +854,8 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                 await asyncio.wait_for(preflush, 2)
                 if "flush" in locals():
                     await asyncio.wait_for(flush, 2)
+            # A busy reader can be skipped until the next scheduler pass.
+            await pipeline.flush_due_now()
             self.assertEqual(seen_case, [True])
             self.assertEqual(committed, ["其他读者的问题", "第一条消息", "后来的补充问题"])
 
@@ -935,11 +937,11 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                     )
                 )
 
-            self.assertTrue(store.has_open_explicit_handoff("gh_lib", "reply_handoff"))
+            self.assertTrue(store.session_has_human_case("gh_lib", "reply_handoff", outcome.event_seqs[-1]))
             self.assertEqual(delivered, [])
         finally:
             store.close()
-    def test_explicit_handoff_preempts_queued_batches_and_keeps_followups_off_ai(self):
+    def test_explicit_handoff_preempts_queued_batches_and_appends_followups_silently(self):
         started = asyncio.Event()
         cancelled = asyncio.Event()
         triaged: list[int] = []
@@ -955,7 +957,7 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                 raise
 
         catalog = PresetCatalog.from_corpus_dir(Path("rag-poc/corpus"))
-        store = SupportStore(self.db_path, merge_enabled=False, max_preempts=0)
+        store = SupportStore(self.db_path, merge_enabled=False, max_preempts=0, defer_case_routing_to_triage=True)
         pipeline = SupportPipeline(
             store,
             send_text_fn=lambda user, text: sent.append((user, text)) or {"ok": True, "errcode": 0},
@@ -1010,12 +1012,18 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
                 self.assertEqual(followup.staff_case_id, case_id)
                 await pipeline.process_ingest_side_effects(followup, followup_payload)
 
+                pipeline.triage_fn = responder.triage
+                pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
+                    outcome, plan, deliver_reply_fn=pipeline.deliver_reply,
+                )
                 detail_payload = {"to_user": "gh_lib", "from_user": "reader_handoff", "msg_type": "text", "msg_id": "handoff-detail", "content": "补充说明：系统显示仍可续借"}
                 detail = pipeline.ingest_sync(detail_payload)
-                self.assertEqual(detail.filter_decision.category, "human_request")
-                self.assertEqual(detail.staff_case_id, case_id)
-                self.assertIsNone(detail.batch)
+                self.assertEqual(detail.filter_decision.category, "question")
+                self.assertIsNotNone(detail.batch)
                 await pipeline.process_ingest_side_effects(detail, detail_payload)
+                await pipeline.wait_for_idle(timeout=2)
+                self.assertEqual(store.get_staff_case_target(case_id)["latest_message"], detail_payload["content"])
+                self.assertEqual(len(store.list_staff_cases(status="open")), 1)
                 self.assertTrue(all("不经过 AI 分诊" in text for user, text in sent if user == "reader_handoff"))
                 self.assertEqual(
                     sum("不经过 AI 分诊" in text for user, text in sent if user == "reader_handoff"),
@@ -1108,6 +1116,27 @@ class AsyncPipelineAndHttpTests(unittest.TestCase):
 
         asyncio.run(finish_recovery())
         self.assertEqual(flushed_texts, ["另外明天开馆吗"])
+
+    def test_immediate_unlimited_preemption_survives_legacy_count_and_time_caps(self):
+        clock = FakeClock()
+        parts = ("图书馆几点开门", "想问东海岸校区", "我周六过去", "要预约座位吗")
+        received = []
+        with SupportStore(self.db_path, merge_enabled=False, max_preempts=None, clock=clock) as store:
+            for msg_id, text in enumerate(parts, start=1):
+                received.append(store.ingest_event({
+                    "to_user": "gh_lib", "from_user": "o_r1", "msg_type": "text",
+                    "msg_id": str(msg_id), "content": text,
+                }, classify_message("text", text)))
+                clock.advance(16)
+
+            first, newest = received[0].batch, received[-1].batch
+            self.assertEqual(newest.batch_id, first.batch_id)
+            self.assertEqual(newest.status, "processing")
+            stale, _ = store.commit_batch_generation(first.batch_id, first.generation, route_stage="ready_for_triage")
+            self.assertIsNone(stale)
+            prepared = store.prepare_immediate_generation(newest.batch_id, newest.generation)
+            self.assertEqual(prepared.event_seqs, tuple(event.seq for event in received))
+            self.assertEqual(prepared.batch.merged_text, "\n".join(parts))
 
     def test_immediate_async_preempt_cancels_slow_triage_and_delivers_once(self):
         triage_started: list[str] = []

@@ -1,0 +1,213 @@
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+from support_backend import PresetCatalog, SupportResponder, SupportStore
+from support_backend.filters import classify_message
+from support_backend.presets import PresetDocument
+from support_backend.responder import TriagePlan
+
+
+class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = 1_800_000_000.0
+        self.store = SupportStore(
+            Path(":memory:"), clock=lambda: self.now, merge_enabled=True, defer_case_routing_to_triage=True,
+        )
+        self.addCleanup(self.store.close)
+        self.knowledge = Mock(spec=["query"])
+        self.responder = SupportResponder(
+            store=self.store,
+            preset_catalog=PresetCatalog([
+                PresetDocument("hours", "开馆时间", ("开馆时间",), "", "早上八点开馆。", Path("1.开馆时间.md")),
+            ]),
+            knowledge_responder=self.knowledge,
+        )
+        self.message_id = 0
+        self.sent = []
+
+    def ingest(self, text, *, reader="reader"):
+        self.message_id += 1
+        return self.store.ingest_event(
+            {"to_user": "library", "from_user": reader, "msg_type": "text",
+             "msg_id": str(self.message_id), "content": text},
+            classify_message("text", text),
+        )
+
+    def question(self, text, *, reader="reader"):
+        inbound = self.ingest(text, reader=reader)
+        return self.store.flush_batch(inbound.batch.batch_id)
+
+    def case_for(self, outcome):
+        return self.store.create_staff_case(
+            account_id="library", reader_id=outcome.batch.reader_id, summary=outcome.batch.merged_text,
+            source_batch_id=outcome.batch.batch_id, source_event_seq=outcome.event_seqs[-1],
+        )
+
+    async def route(self, outcome):
+        async def deliver(**reply):
+            self.sent.append(reply["content"])
+            return len(self.sent)
+
+        plan = await self.responder.triage(outcome)
+        await self.responder.apply_committed_plan(outcome, plan, deliver_reply_fn=deliver)
+        return plan
+
+    def commit(self, outcome, plan):
+        return self.store.commit_triage_plan(
+            outcome=outcome, plan=plan, expected_maintenance_epoch=self.store.maintenance_epoch,
+            stage_path=plan.stage_path, reply_preview=plan.reply_text, clarify_ttl_seconds=300,
+            closed_reopen_window_seconds=3600, persist_outbound=True, shadow_reasons={},
+        )
+
+    async def test_replied_case_blocks_greetings_exact_and_rag_until_every_case_ends(self):
+        first = self.case_for(self.question("储物柜无法识别人脸"))
+        self.store.mark_staff_case_replied(first.case_id, "已经联系馆员处理。")
+        self.assertFalse(self.ingest("你好").pending_direct_reply)
+
+        for text in ("开馆时间", "可以带水进入阅览室吗？"):
+            plan = await self.route(self.question(text))
+            self.assertTrue(plan.create_staff_todo)
+            self.assertEqual(plan.reply_text, "")
+        self.assertEqual(self.sent, [])
+        self.knowledge.query.assert_not_called()
+        cases = {row["summary"]: row["case_id"] for row in self.store.list_staff_cases(status="open")}
+        self.assertEqual(cases.keys(), {"开馆时间", "可以带水进入阅览室吗？"})
+        self.assertEqual(self.store.get_staff_case_target(first.case_id)["status"], "replied")
+
+        self.store.close_staff_case(first.case_id)
+        self.store.ignore_staff_case(cases["开馆时间"])
+        self.assertFalse(self.ingest("您好").pending_direct_reply)
+        self.store.close_staff_case(cases["可以带水进入阅览室吗？"])
+        self.assertTrue(self.ingest("你好").pending_direct_reply)
+        await self.route(self.question("开馆时间"))
+        self.assertEqual(self.sent, ["早上八点开馆。"])
+
+    async def test_old_explicit_case_only_reclaims_new_session_when_its_topic_returns(self):
+        self.ingest("校园卡验证异常：静音舱门禁刷卡故障")
+        handoff = self.ingest("人工")
+        self.assertTrue(handoff.pending_direct_reply)
+        self.store.mark_staff_case_replied(handoff.staff_case_id, "请重新刷校园卡。")
+        self.now += 24 * 3600 + 1
+
+        opening = self.question("开馆时间")
+        self.assertFalse(self.store.session_has_human_case("library", "reader", opening.event_seqs[-1]))
+        await self.route(opening)
+        self.assertEqual(self.sent, ["早上八点开馆。"])
+
+        other = self.case_for(self.question("校园卡验证异常：自助打印机扣费失败"))
+        continuation = self.question("校园卡验证异常，静音舱门禁刷卡还是不行")
+        plan = await self.route(continuation)
+        self.assertEqual(plan.target_staff_case_id, handoff.staff_case_id)
+        self.assertEqual(self.store.get_staff_case_target(handoff.staff_case_id)["status"], "open")
+        self.store.close_staff_case(other.case_id)
+        self.assertTrue(self.store.session_has_human_case("library", "reader", continuation.event_seqs[-1]))
+        self.assertFalse(self.ingest("你好").pending_direct_reply)
+        self.assertEqual(self.sent, ["早上八点开馆。"])
+
+        self.now += 24 * 3600 + 1
+        new_handoff = self.ingest("人工")
+        self.assertNotEqual(new_handoff.staff_case_id, handoff.staff_case_id)
+        self.assertTrue(new_handoff.pending_direct_reply)
+
+    def test_rolling_session_keeps_replied_case_after_multiple_days_of_contact(self):
+        case = self.case_for(self.question("自助借书机识别错误"))
+        self.store.mark_staff_case_replied(case.case_id, "正在核实。")
+        for _ in range(2):
+            self.now += 24 * 3600
+            greeting = self.ingest("你好")
+            self.assertTrue(self.store.session_has_human_case("library", "reader", greeting.seq))
+            self.assertFalse(greeting.pending_direct_reply)
+        self.now += 24 * 3600 + 1
+        self.assertTrue(self.ingest("你好").pending_direct_reply)
+        self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "replied")
+
+    def test_only_confirmed_staff_exchange_extends_rolling_takeover(self):
+        sources = {status: self.question("校园卡异常", reader=status) for status in ("sent", "failed", "shadow")}
+        cases = {status: self.case_for(source) for status, source in sources.items()}
+        self.now += 23 * 3600
+        for status, source in sources.items():
+            self.store.record_outbound_reply(
+                account_id="library", reader_id=status, trigger_kind="staff_case_reply",
+                trigger_ref_id=cases[status].case_id, content="请到服务台核实。", status=status,
+                delivery_mode="shadow" if status == "shadow" else "direct_https",
+                outbox_event_seq=source.event_seqs[-1],
+            )
+        self.now += 3601
+        for status in sources:
+            with self.subTest(status=status):
+                greeting = self.ingest("你好", reader=status)
+                self.assertEqual(greeting.pending_direct_reply, status != "sent")
+
+    def test_takeover_after_greeting_ingest_cancels_unclaimed_send(self):
+        greeting = self.ingest("你好")
+        self.assertTrue(greeting.pending_direct_reply)
+        handoff = self.ingest("人工")
+        self.assertTrue(handoff.pending_direct_reply)
+        self.assertEqual(self.store.record_outbound_reply(
+            account_id="library", reader_id="reader", trigger_kind="greeting", trigger_ref_id=greeting.seq,
+            content="你好。", delivery_mode="direct_https", status="sending", consume_inbound_event_seq=greeting.seq,
+        ), 0)
+        _, pending = self.store.pending_inbound_replies()
+        self.assertEqual([(row["event_seq"], row["reply_kind"]) for row in pending], [(handoff.seq, "fallback_staff")])
+
+    def test_takeover_between_triage_and_commit_creates_a_separate_silent_case(self):
+        outcome = self.question("校园卡怎么挂失？")
+        existing = self.case_for(self.question("自助打印机卡纸"))
+        committed = self.commit(outcome, TriagePlan(
+            stage_path="decision_clarify", clarified_already=False, combined_question="校园卡怎么挂失？",
+            reply_text="请问已登录系统了吗？", trigger_kind="clarify", set_clarification_prompt="请问已登录系统了吗？",
+        ))
+        self.assertIsNotNone(committed["case_id"])
+        self.assertNotEqual(committed["case_id"], existing.case_id)
+        self.assertEqual(committed["reply_preview"], "")
+        self.assertEqual(self.store.get_staff_case_target(committed["case_id"])["summary"], "校园卡怎么挂失？")
+        self.assertIsNone(self.store.get_active_clarification("library", "reader"))
+        self.assertEqual(self.store.list_outbound_replies(), [])
+
+    def test_first_case_ack_is_allowed_but_following_case_does_not_send_one(self):
+        first = self.question("自助借书机识别错误")
+        plan = TriagePlan(
+            stage_path="decision_staff", clarified_already=False, combined_question=first.batch.merged_text,
+            reply_text="已经登记给馆员。", trigger_kind="fallback_staff", create_staff_todo=True,
+        )
+        pending = self.commit(first, plan)
+        self.assertGreater(self.store.claim_triage_reply(
+            pending["run_id"], self.store.maintenance_epoch, recovering=False, shadow=False,
+        ), 0)
+        second = self.question("储物柜无法识别人脸")
+        committed = self.commit(second, TriagePlan(
+            stage_path="decision_staff", clarified_already=False, combined_question=second.batch.merged_text,
+            reply_text="已经登记给馆员。", trigger_kind="fallback_staff", create_staff_todo=True,
+        ))
+        self.assertNotEqual(committed["case_id"], pending["case_id"])
+        self.assertIsNone(committed["reply_id"])
+
+    def test_outbox_claim_rechecks_takeover_but_allows_emergency(self):
+        for recovering in (False, True):
+            with self.subTest(recovering=recovering):
+                reader = f"reader-{recovering}"
+                answer = self.question("开馆时间", reader=reader)
+                pending = self.commit(answer, TriagePlan(
+                    stage_path="exact_alias", clarified_already=False, combined_question="开馆时间",
+                    reply_text="早上八点开馆。", trigger_kind="preset_exact",
+                ))
+                self.assertEqual(pending["outbound_status"], "pending")
+                self.case_for(self.question("静音舱门禁刷卡故障", reader=reader))
+                self.assertEqual(self.store.claim_triage_reply(
+                    pending["run_id"], self.store.maintenance_epoch, recovering=recovering, shadow=False,
+                ), 0)
+                self.assertEqual(self.store.list_outbound_replies()[0]["status"], "cancelled")
+
+                emergency = self.question("四楼天井好像有焦味，工作人员快来看看", reader=reader)
+                emergency_reply = self.commit(emergency, TriagePlan(
+                    stage_path="decision_emergency", clarified_already=False, combined_question=emergency.batch.merged_text,
+                    reply_text="请立即联系急救服务。", trigger_kind="emergency",
+                    create_staff_todo=True, staff_case_kind="emergency",
+                ))
+                self.assertGreater(self.store.claim_triage_reply(
+                    emergency_reply["run_id"], self.store.maintenance_epoch, recovering=recovering, shadow=False,
+                ), 0)
+                feedback = self.ingest("反馈：建议增加自习插座", reader=reader)
+                self.assertEqual(feedback.filter_decision.category, "feedback")
+                self.assertTrue(feedback.pending_direct_reply)

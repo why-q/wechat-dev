@@ -3,7 +3,7 @@
 这是汕头大学图书馆微信公众号/服务号的 AI 自动客服、工单协同与运维评测系统，采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
 
 - **微信云托管入口（[app.py](app.py) / [Dockerfile](Dockerfile)）**：只接收微信 `/wechat` 推送（含 `CheckContainerPath` 探测），把消息通过 HTTPS 同步转发到自建后端，不跑大模型也不存读者数据。
-- **自建服务器全栈（[relay_receiver.py](relay_receiver.py) + [support_backend/](support_backend/)）**：仓库中的 `wechat-relay.service` 与 Nginx 配置样例指向 `wechat-dev.997881.xyz`，由该服务代码承载前置过滤、SQLite WAL（`SCHEMA_VERSION=20`）、即时抢占/防抖调度、Tier 1 别名/自学习词库/多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、直连微信 `custom/send` 回发，以及含 RBAC、多图直复、模板双审、6 类动态 Markdown 资产库、模型热配、分层评测、服务监控、四级日志、分流航图、公告板与馆员问题反馈的后台。
+- **自建服务器全栈（[relay_receiver.py](relay_receiver.py) + [support_backend/](support_backend/)）**：仓库中的 `wechat-relay.service` 与 Nginx 配置样例指向 `wechat-dev.997881.xyz`，由该服务代码承载前置过滤、SQLite WAL（`SCHEMA_VERSION=21`）、即时抢占/防抖调度、Tier 1 别名/自学习词库/多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、直连微信 `custom/send` 回发，以及含 RBAC、多图直复、模板双审、6 类动态 Markdown 资产库、模型热配、分层评测、服务监控、四级日志、分流航图、公告板与馆员问题反馈的后台。
 
 > [!NOTE]
 > 旧单机回滚服务（`wechat-dev-test.service`）与离线 PoC CLI（[rag-poc/README.md](rag-poc/README.md)）仅保留作应急回滚与参考，不参与日常流量。
@@ -68,7 +68,7 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 | 转发鉴权与云来源校验 | `RELAY_INGEST_TOKEN` / `RELAY_ADMIN_TOKEN`（未拆分时回退 `RELAY_AUTH_TOKEN`）、`WECHAT_CLOUD_EXPECTED_SOURCE` / `ENV` / `APPID` |
 | 微信直连回发 | `WECHAT_APP_ID`、`WECHAT_APP_SECRET` |
 | AI 模型与路由 | 统一在 `/dashboard/admin/models` 录入并落盘至 `models.json`（`0600`），冷启动无需在 `.env` 配模型密钥 |
-| 调度、灰度、续聊与学习 | `SUPPORT_AUTO_REPLY_ENABLED`、`SUPPORT_AUTO_REPLY_ALLOWLIST`、`SUPPORT_GRAY_ENROLL_KEYWORD`、`SUPPORT_MERGE_ENABLED`（默认 `true`；读者连续发消息时，等 5 秒没有新消息再一起处理。从第一条算起，最多等 15 秒）、`SUPPORT_MAX_CONCURRENT_TRIAGE`（默认 `4`）、`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS`（默认 `259200`）、`SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180`）、`SUPPORT_AUTO_LEARN_ENABLED`（默认 `true`）、`SUPPORT_RAG_PRESET_SCAN_ENABLED`（默认 `false`） |
+| 调度、灰度、续聊与学习 | `SUPPORT_AUTO_REPLY_ENABLED`、`SUPPORT_AUTO_REPLY_ALLOWLIST`、`SUPPORT_GRAY_ENROLL_KEYWORD`、`SUPPORT_MERGE_ENABLED`（默认 `false`，立即分诊；发送前收到补充就重新处理。显式设为 `true` 则保留旧防抖模式）、`SUPPORT_MAX_CONCURRENT_TRIAGE`（默认 `4`）、`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS`（默认 `259200`）、`SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180`）、`SUPPORT_AUTO_LEARN_ENABLED`（默认 `true`）、`SUPPORT_RAG_PRESET_SCAN_ENABLED`（默认 `false`） |
 | 后台认证与公网源 | `SUPPORT_DASHBOARD_ADMIN_PASSWORD`、`SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD`、`SUPPORT_DASHBOARD_PUBLIC_ORIGIN` |
 | 监控与日志留存 | `RELAY_LOG_RETENTION_DAYS`（原始回调，默认 `30`）、`SUPPORT_MONITOR_INTERVAL_SECONDS`（`300`）、`SUPPORT_MONITOR_RETENTION_DAYS`（`14`）、`SUPPORT_LOG_RETENTION_DAYS`（`7`）、`SUPPORT_LOG_DEBUG_RETENTION_DAYS`（`3`） |
 

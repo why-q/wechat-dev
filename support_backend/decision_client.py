@@ -186,10 +186,17 @@ class SystemOneClient:
             if timeout_seconds is None
             else _validate_timeout_seconds(timeout_seconds)
         )
+        provider_questions = questions
+        if any(question.get("optional") is True for question in questions.values()):
+            provider_questions = {
+                qid: {key: value for key, value in question.items() if key != "optional"}
+                if question.get("optional") is True else question
+                for qid, question in questions.items()
+            }
         payload = {
             "model": self.model,
             "state": state,
-            "questions": questions,
+            "questions": provider_questions,
         }
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         req = URLRequest(
@@ -248,10 +255,15 @@ class SystemOneClient:
 
         answers = {}
         for qid, question in questions.items():
-            if qid not in raw_answers:
-                raise DecisionClientError("missing_answers")
-            answer = _parse_answer(raw_answers[qid])
-            if question.get("type", "choice") == "choice" and answer.choice not in question["criteria"]:
-                raise DecisionClientError("invalid_choice")
+            try:
+                if qid not in raw_answers:
+                    raise DecisionClientError("missing_answers")
+                answer = _parse_answer(raw_answers[qid])
+                if question.get("type", "choice") == "choice" and answer.choice not in question["criteria"]:
+                    raise DecisionClientError("invalid_choice")
+            except (DecisionClientError, OverflowError):
+                if question.get("optional") is True:
+                    continue
+                raise
             answers[qid] = answer
         return answers, duration_ms

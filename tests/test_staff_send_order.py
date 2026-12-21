@@ -252,15 +252,15 @@ class StaffSendOrderTests(unittest.IsolatedAsyncioTestCase):
         ))
         try:
             await asyncio.wait_for(started.wait(), 2)
-            followup = self.pipeline.ingest_sync(_text_payload("新的追问", msg_id="new-text"))
-            self.assertEqual(followup.staff_case_id, self.case_id)
+            followup = self.pipeline.ingest_sync(_text_payload("补充一下，还是不行", msg_id="new-text"))
+            self.assertEqual(self.store.flush_batch(followup.batch.batch_id).staff_case_id, self.case_id)
         finally:
             release.set()
             delivery = await asyncio.wait_for(reply, 2)
         self.assertTrue(delivery["ok"])
         case = self._case()
         self.assertEqual(case["status"], "open")
-        self.assertEqual(case["latest_message"], "新的追问")
+        self.assertEqual(case["latest_message"], "补充一下，还是不行")
         attachments = [m["attachment"]["attachment_id"] for m in case["messages"] if m["sender_role"] == "staff"]
         self.assertEqual(attachments, [r["attachment_id"] for r in delivery["image_results"]])
 

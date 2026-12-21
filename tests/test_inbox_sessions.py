@@ -145,6 +145,65 @@ class InboxSessionTests(unittest.TestCase):
         third = self.receive('新的咨询')
         self.assertEqual([s['seq'] for s in self.sessions()], [third.seq, first.seq, second.seq])
 
+    def test_substantive_reply_covers_seen_batches_but_not_inflight_followup(self):
+        first = self.receive('借书卡异常怎么办？')
+        self.store.flush_batch(first.batch.batch_id)
+        self.now += 60
+        seen = self.receive('我需要带什么证件？')
+        draft = dict(
+            account_id='library', reader_id='reader', trigger_kind='tier2_short',
+            trigger_ref_id=seen.batch.batch_id, content='请带身份证前往总服务台。',
+            outbox_event_seq=seen.seq, delivery_mode='direct_https',
+        )
+        for status in ('shadow', 'sending', 'unknown', 'failed'):
+            self.store.record_outbound_reply(**draft, status=status)
+        [row] = self.sessions(inbox_filter='unreplied')
+        self.assertEqual(row['seq'], seen.seq)
+        self.assertFalse(row['session_handled'])
+
+        in_flight = self.store.record_outbound_reply(**draft, status='sending')
+        newest = self.receive('周六也能办理吗？')
+        self.assertTrue(self.store.finish_outbound_reply(in_flight, status='sent'))
+        [row] = self.sessions(inbox_filter='unreplied')
+        self.assertEqual(row['seq'], newest.seq)
+        self.assertTrue(row['previous_batches'][0]['auto_replied'])
+        self.assertEqual([(item['seq'], item['auto_replied']) for item in row['messages']], [
+            (seen.seq, True), (newest.seq, False),
+        ])
+        self.assertEqual(self.store.count_librarian_inbox(group_sessions=True, inbox_filter='hide_replied'), 1)
+        self.store.record_outbound_reply(**{**draft, 'outbox_event_seq': newest.seq}, status='sent')
+        self.assertEqual(self.sessions(inbox_filter='unreplied'), [])
+        self.assertEqual(self.store.count_librarian_inbox(group_sessions=True, inbox_filter='hide_replied'), 0)
+
+    def test_acknowledgements_do_not_answer_consultations(self):
+        question = self.receive('借书卡异常怎么办？')
+        self.reply(question, kind='staff_feedback_receipt')
+        self.store.record_outbound_reply(
+            account_id='library', reader_id='reader', trigger_kind='fallback_staff',
+            trigger_ref_id=question.batch.batch_id, outbox_event_seq=question.seq,
+            content='已转交馆员。', status='sent', delivery_mode='direct_https',
+        )
+        [row] = self.sessions(inbox_filter='hide_replied')
+        self.assertEqual(row['seq'], question.seq)
+        self.assertFalse(row['session_handled'])
+        self.assertTrue(row['staff_replies'])
+        self.assertTrue(row['auto_replies'])
+
+    def test_feedback_receipt_covers_its_record_only(self):
+        question = self.receive('借书卡坏了怎么办？')
+        self.store.flush_batch(question.batch.batch_id)
+        first = self.receive('请问饮水机在哪里？')
+        latest = self.receive('二楼有吗？')
+        record = self.store.convert_inbound_event_to_feedback(latest.seq, batch_seqs=(first.seq, latest.seq))
+        self.assertIsNotNone(record)
+        self.reply(first, kind='staff_feedback_receipt')
+        [row] = self.sessions(inbox_filter='hide_replied')
+        self.assertFalse(row['session_handled'])
+        self.assertFalse(row['previous_batches'][0]['staff_replied'])
+        self.assertEqual([(item['seq'], item['staff_replied']) for item in row['messages']], [
+            (first.seq, True), (latest.seq, True),
+        ])
+
     def test_unanswered_earlier_question_keeps_session_visible_after_greeting(self):
         self.receive('借书卡异常怎么办？')
         self.now += 60

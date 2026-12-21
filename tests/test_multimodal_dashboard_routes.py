@@ -494,9 +494,10 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         self.assertIn("3 条", insuff_data["message"])
         self.assertIn("仅剩 2 条", insuff_data["message"])
 
-        # 5) Pure 2 images via inbox with 2nd failing keeps the original open case in the todo list
+        # 5) Pure 2 images via inbox with 2nd failing leaves the ticket unchanged.
         case_id, seq = self._seed_reader_case_and_event("o_multi_img_partial")
         self.assertEqual(self.store.get_staff_case_target(case_id)["status"], "open")  # type: ignore[index]
+        case_before = self.store.get_staff_case_with_messages(case_id)
         call_n = {"n": 0}
         orig_send_image = self.pipeline.send_image_fn
 
@@ -527,7 +528,10 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         self.assertIn("1/2", part_data["message"])
         detail2 = self.store.get_staff_case_with_messages(case_id)
         assert detail2 is not None
-        self.assertEqual(len([m for m in detail2["messages"] if m["sender_role"] == "staff"]), 1)
+        self.assertEqual(detail2, case_before)
+        history = self.store.get_inbox_message_history(seq, scope="session")
+        [history_reply] = [item for item in history["items"] if item["role"] == "staff" and item["status"] == "sent"]
+        self.assertIsNotNone(history_reply["attachment"])
         self.assertEqual(detail2["status"], "open")
         self.assertIn(case_id, [item["case_id"] for item in self.store.list_staff_cases(status="open")])
 
@@ -610,7 +614,8 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         self.assertEqual(len(self.sent_images), 1)
         self.assertEqual(self.store.get_reader_reply_quota("gh_lib", "o_dual_reader")["sent_in_window"], 2)
 
-        # 5) Partial failure (text ok, image fails) via inbox route -> 502 partial-sent, text recorded on case!
+        # 5) Partial inbox reply persists confirmed text in history without writing to the ticket.
+        case_before_part = self.store.get_staff_case_with_messages(case_id)
         self.text_ok = True
         self.image_ok = False
         mp_part, mp_part_ctype = _multipart_body(
@@ -632,8 +637,9 @@ class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):
         self.assertEqual(self.store.get_reader_reply_quota("gh_lib", "o_dual_reader")["sent_in_window"], 3)
         case_after_part = self.store.get_staff_case_with_messages(case_id)
         assert case_after_part is not None
-        staff_texts = [m["content"] for m in case_after_part["messages"] if m["sender_role"] == "staff"]
-        self.assertIn("文字先发给您参考", staff_texts)
+        self.assertEqual(case_after_part, case_before_part)
+        history = self.store.get_inbox_message_history(seq, scope="session")
+        self.assertIn(("文字先发给您参考", "sent"), [(item["content"], item["status"]) for item in history["items"]])
 
         # 6) Send 1 more pure image via inbox so sent_in_window == 4 (remaining == 1)
         self.image_ok = True

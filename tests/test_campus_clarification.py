@@ -220,9 +220,9 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
 
         self.responder.knowledge_responder = Booking()
         await self.message("本部图书怎么预约？")
-        self.assertIn("提交预约", self.sent[-1][1])
+        self.assertEqual(len(self.sent), 1)
         self.assertIsNone(self.cases()[0]["campus"])
-        self.assertEqual(len(self.cases()), 1)
+        self.assertEqual(self.cases()[1]["latest_message"], "本部图书怎么预约？")
         self.assertIsNone(self.store.get_active_clarification("library", "reader"))
 
     async def test_independent_campus_questions_without_model_reach_triage(self):
@@ -253,8 +253,10 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
                 questions.clear()
                 result = await self.message(text, reader)
                 self.assertIsNotNone(result.batch)
-                self.assertEqual(questions, [text])
-                self.assertIn("提交预约", self.sent[-1][1])
+                self.assertEqual(questions, [])
+                self.assertEqual(self.cases()[-1]["latest_message"], text)
+                self.assertNotEqual(self.cases()[-1]["case_id"], case_id)
+                self.assertEqual(sum(r == reader for r, _ in self.sent), 1)
                 saved = self.store.get_staff_case_with_messages(case_id)
                 self.assertIsNone(saved["campus"])
                 self.assertEqual(saved["messages"], original["messages"])
@@ -299,11 +301,9 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
             )
             result = await self.message(text, reader)
             self.assertIsNotNone(result.batch)
-            self.assertEqual(answers, [
-                "东海岸校区怎么预约",
-                "东海岸校区，怎么预约？",
-                "东海岸图书怎么预约",
-            ][:index + 1])
+            self.assertEqual(answers, [])
+            self.assertEqual(self.cases()[-1]["latest_message"], text)
+            self.assertNotEqual(self.cases()[-1]["case_id"], case.case_id)
             saved = self.store.get_staff_case_with_messages(case.case_id)
             self.assertIsNone(saved["campus"])
             self.assertEqual(saved["messages"][-1]["content"], original_text)
@@ -451,8 +451,10 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(self.sent, [])
 
-    async def test_reply_with_new_topic_is_not_consumed_as_campus_answer(self):
+    async def test_reply_with_new_topic_is_a_separate_case_not_a_campus_answer(self):
         await self.message(EXAMPLE)
+        original_id = self.cases()[0]["case_id"]
+        sent_before = list(self.sent)
         questions = []
 
         class Answer:
@@ -464,9 +466,11 @@ class CampusPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.responder.knowledge_responder = Answer()
         result = await self.message("东海岸三楼，另外开馆时间是几点？")
         self.assertIsNotNone(result.batch)
-        original = self.cases()[0]
-        self.assertIsNone(original["campus"])
-        self.assertEqual(questions, ["开馆时间是几点？"])
+        self.assertEqual(len(self.cases()), 2)
+        self.assertIsNone(self.store.get_staff_case_target(original_id)["campus"])
+        self.assertEqual(self.cases()[1]["summary"], "开馆时间是几点？")
+        self.assertEqual(self.sent, sent_before)
+        self.assertEqual(questions, [])
 
     async def test_different_bare_campus_does_not_override_known_campus(self):
         self.responder.decision_client = CampusDecision("onsite_east_coast")

@@ -39,6 +39,7 @@ from .filters import (
     HUMAN_HANDOFF_REPLY,
 )
 from .media import MediaValidationError, finish_pending_uploads, validate_image_bytes
+from .responder import WaitForSupplement
 from .runtime_logs import (
     format_exception_detail,
     log_debug,
@@ -592,7 +593,7 @@ class SupportPipeline:
             also_stdlib=False,
         )
         _LOGGER.info(
-            "Support pipeline started: merge_enabled=%s max_preempts=%d recovered_flushed=%d recovered_open=%d recovered_immediate=%d pending_open_deadline=%s auto_reply=%s gray_enroll=%s",
+            "Support pipeline started: merge_enabled=%s max_preempts=%s recovered_flushed=%d recovered_open=%d recovered_immediate=%d pending_open_deadline=%s auto_reply=%s gray_enroll=%s",
             str(self.store.merge_enabled).lower(),
             self.store.max_preempts,
             len(recovered_flushed),
@@ -1461,7 +1462,7 @@ class SupportPipeline:
                 WHERE b.batch_id >= ? AND (? IS NULL OR b.last_received_at_epoch <= ?)
                   AND b.batch_id NOT IN ({placeholders})
                   {reader_filter}
-                  AND (b.status = 'processing' OR (
+                  AND ((b.status = 'processing' AND b.route_stage <> 'waiting_supplement') OR (
                       b.status = 'queued' AND NOT EXISTS (
                           SELECT 1 FROM merge_batches AS active
                           WHERE active.account_id = b.account_id AND active.reader_id = b.reader_id
@@ -1563,7 +1564,10 @@ class SupportPipeline:
         if outcome.route_stage == "ready_for_triage" and self.triage_fn is not None:
             sem = self._get_triage_semaphore()
             async with sem:
-                res = self.triage_fn(outcome)
+                if outcome.batch.route_stage == 'supplement_timeout':
+                    res = self.triage_fn(outcome, allow_wait=False)
+                else:
+                    res = self.triage_fn(outcome)
                 if inspect.isawaitable(res):
                     return await res
                 return res
@@ -1581,13 +1585,18 @@ class SupportPipeline:
             get_batch = getattr(self.store, "get_batch", None)
             if callable(get_batch):
                 latest = await asyncio.to_thread(get_batch, outcome.batch.batch_id)
-                if latest is not None and latest.staff_case_id is not None:
+                if latest is not None and (
+                    latest.staff_case_id is not None or latest.generation != outcome.batch.generation
+                ):
                     return
             if self.store.has_triage_reply(outcome.batch.batch_id):
                 return
             merged_text = (outcome.batch.merged_text or "").strip()
             summary = merged_text[:120] or "自动分流异常待人工核查"
             source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
+            already_managed = source_seq is not None and await asyncio.to_thread(
+                self.store.session_has_human_case, outcome.batch.account_id, outcome.batch.reader_id, source_seq,
+            )
             created_case = await asyncio.to_thread(
                 create_case,
                 account_id=outcome.batch.account_id,
@@ -1599,7 +1608,7 @@ class SupportPipeline:
                 case_kind="staff_todo",
                 expected_maintenance_epoch=epoch,
             )
-            if created_case is None:
+            if created_case is None or already_managed:
                 return
             created_case_id = created_case.case_id
             try:
@@ -1681,6 +1690,10 @@ class SupportPipeline:
             triage_failed = False
             try:
                 triage_result = await self._run_triage(prepared)
+            except WaitForSupplement:
+                await self._call_store_with_sqlite_retry(self.store.wait_for_supplement, prepared.batch)
+                self.notify_scheduler()
+                return
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1739,12 +1752,14 @@ class SupportPipeline:
                 self._pending_promoted_batches.add(promoted.batch_id)
             cancelled = False
             try:
-                await self._dispatch_flushed_outcome(
+                completed = await self._dispatch_flushed_outcome(
                     committed,
                     run_triage=False,
                     triage_result=triage_result,
                     triage_failed=triage_failed,
                 )
+                if completed and not self.store.merge_enabled and self.store.max_preempts is None:
+                    await asyncio.to_thread(self.store.finish_debounce_dispatch, committed.batch, maintenance_epoch)
             except asyncio.CancelledError:
                 cancelled = True
                 raise
@@ -1919,6 +1934,12 @@ class SupportPipeline:
                         next_deadline = await asyncio.to_thread(self.store._next_eligible_open_deadline, blocked)
                     else:
                         next_deadline = await asyncio.to_thread(self.store.next_open_deadline)
+                    supplement = await asyncio.to_thread(self.store.resume_due_supplements, now_epoch)
+                    if supplement is not None:
+                        if supplement <= now_epoch:
+                            self._defer_immediate_batches(epoch=self.store.maintenance_epoch)
+                            continue
+                        next_deadline = supplement if next_deadline is None else min(next_deadline, supplement)
             except Exception as exc:
                 deadline_failed = True
                 log_error(
@@ -2056,12 +2077,6 @@ class SupportPipeline:
         )
         current_batch = await asyncio.to_thread(self.store.get_batch, outcome.batch.batch_id)
         handoff_won = current_batch is not None and current_batch.route_stage == "staff_case_appended"
-        if not handoff_won:
-            handoff_won = await asyncio.to_thread(
-                self.store.has_open_explicit_handoff,
-                outcome.batch.account_id,
-                outcome.batch.reader_id,
-            )
         if run_triage and not handoff_won:
             try:
                 triage_result = await self._run_triage(outcome)
@@ -2094,12 +2109,6 @@ class SupportPipeline:
                 if current_batch is None or current_batch.generation != outcome.batch.generation:
                     return False
                 handoff_won = current_batch.route_stage == "staff_case_appended"
-                if not handoff_won:
-                    handoff_won = await asyncio.to_thread(
-                        self.store.has_open_explicit_handoff,
-                        outcome.batch.account_id,
-                        outcome.batch.reader_id,
-                    )
             if epoch != self.store.maintenance_epoch:
                 return False
             commit_failed = False
@@ -2337,15 +2346,7 @@ class SupportPipeline:
         batch_seqs: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         """Send an explicit librarian reply directly via custom/send, bypassing auto-reply allowlist gating."""
-        resolved_case_id = (
-            case_id
-            if type(case_id) is int
-            else (
-                trigger_ref_id
-                if trigger_kind == "staff_case_reply" and type(trigger_ref_id) is int
-                else None
-            )
-        )
+        resolved_case_id = (case_id or trigger_ref_id) if trigger_kind == "staff_case_reply" else None
         resolved_seq = (
             seq
             if type(seq) is int
@@ -2360,7 +2361,7 @@ class SupportPipeline:
         sender = self.send_text_fn
         if pending_reply_id is None:
             if reader_event_snapshot is None:
-                reader_event_snapshot = self.store.latest_reader_event_seq(account_id, reader_id)
+                reader_event_snapshot = resolved_seq if trigger_kind == "staff_dashboard_reply" else self.store.latest_reader_event_seq(account_id, reader_id)
             reply_id = self.store.record_outbound_reply(
                 account_id=account_id,
                 reader_id=reader_id,
@@ -2572,15 +2573,7 @@ class SupportPipeline:
         batch_seqs: tuple[int, ...] | None = None,
     ) -> dict[str, Any]:
         """Validate, deliver via WeChat custom/send image API, and locally persist a staff image reply."""
-        resolved_case_id = (
-            case_id
-            if type(case_id) is int
-            else (
-                trigger_ref_id
-                if trigger_kind == "staff_case_reply" and type(trigger_ref_id) is int
-                else None
-            )
-        )
+        resolved_case_id = (case_id or trigger_ref_id) if trigger_kind == "staff_case_reply" else None
         resolved_seq = (
             seq
             if type(seq) is int
@@ -2605,7 +2598,7 @@ class SupportPipeline:
                 "attachment_id": None,
             }
         if reader_event_snapshot is None:
-            reader_event_snapshot = self.store.latest_reader_event_seq(account_id, reader_id)
+            reader_event_snapshot = resolved_seq if trigger_kind == "staff_dashboard_reply" else self.store.latest_reader_event_seq(account_id, reader_id)
 
         def _record_reply(
             status: str, *, errmsg: str = "", errcode: int | None = None,
@@ -2902,6 +2895,7 @@ class SupportPipeline:
         case_id: int | None = None,
         expected_department: str | None = None,
         batch_seqs: tuple[int, ...] | None = None,
+        reader_event_snapshot: int | None = None,
     ) -> dict[str, Any]:
         """Deliver an optional staff text message followed by zero or more staff image messages."""
         clean_text = (text or "").strip()
@@ -2924,15 +2918,15 @@ class SupportPipeline:
         sent_count = 0
         unknown_count = 0
         partial_sent = False
-        reply_case_id = (
-            case_id if type(case_id) is int
-            else trigger_ref_id if trigger_kind == "staff_case_reply" and type(trigger_ref_id) is int
-            else None
-        )
+        reply_case_id = (case_id or trigger_ref_id) if trigger_kind == "staff_case_reply" else None
         if not expected_count:
             errs.append("empty_reply")
         else:
-            reader_event_snapshot = self.store.latest_reader_event_seq(account_id, reader_id)
+            if reader_event_snapshot is None:
+                reader_event_snapshot = (
+                    (seq or trigger_ref_id) if trigger_kind == "staff_dashboard_reply"
+                    else self.store.latest_reader_event_seq(account_id, reader_id)
+                )
             async with self.staff_reply_context(account_id, reader_id) as epoch:
                 if epoch is None:
                     errs.append("stale_reply_context")
@@ -3295,10 +3289,12 @@ class SupportPipeline:
             ):
                 return 0
 
-        if outbox_run_id is None and batch_id is not None and await asyncio.to_thread(
-            self.store.has_open_explicit_handoff, account_id, reader_id
-        ):
-            # Zero reply ID means this batch was suppressed after an explicit handoff.
+        if (outbox_run_id is None and batch_id is not None and seq is not None
+                and trigger_kind not in ('emergency', 'feedback')
+                and await asyncio.to_thread(
+                    self.store.session_has_human_case, account_id, reader_id, seq,
+                    exclude_case_id=case_id if trigger_kind in ('fallback_tier2_error', 'campus_clarify') else None,
+                )):
             return 0
         reader_hash = mask_reader_id(reader_id)
         log_debug(

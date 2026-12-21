@@ -1277,14 +1277,20 @@ class DashboardFlowStoreAndRouteTests(unittest.TestCase):
         self.assertEqual(light_history["items"], refreshed["items"])
 
     def test_explicit_handoff_shows_its_unconfirmed_ack_without_assigning_it_to_followup(self) -> None:
+        self.store.ingest_event(
+            {"to_user": "gh_acc", "from_user": "o_reader", "msg_type": "text", "msg_id": "issue", "content": "借阅记录有误"},
+            classify_message("text", "借阅记录有误"),
+        )
         first = self.store.ingest_event(
             {"to_user": "gh_acc", "from_user": "o_reader", "msg_type": "text", "msg_id": "ask-staff", "content": "人工"},
             classify_message("text", "人工"),
         )
         followup = self.store.ingest_event(
-            {"to_user": "gh_acc", "from_user": "o_reader", "msg_type": "text", "msg_id": "add-detail", "content": "借阅记录有误"},
-            classify_message("text", "借阅记录有误"),
+            {"to_user": "gh_acc", "from_user": "o_reader", "msg_type": "text", "msg_id": "add-detail", "content": "借阅记录还是有误"},
+            classify_message("text", "借阅记录还是有误"),
         )
+        outcome = self.store.flush_batch(followup.batch.batch_id)
+        self.assertEqual(outcome.staff_case_id, first.staff_case_id)
         self.store.record_outbound_reply(
             account_id="gh_acc", reader_id="o_reader", trigger_kind="fallback_staff",
             trigger_ref_id=first.staff_case_id, content="已转人工", delivery_mode="direct_https", status="unknown",

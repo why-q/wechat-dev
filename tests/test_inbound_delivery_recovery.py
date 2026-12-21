@@ -450,9 +450,9 @@ class InboundDeliveryRecoveryTests(unittest.IsolatedAsyncioTestCase):
             _, image_result, _ = delayed[1]
             old_image = restarted.store.get_media_attachment(image_result.pending_media_attachment_id)
             self.assertEqual(old_image["fetch_status"], "expired")
-            for payload in (_text("new-reply"), _image("new-image")):
+            for payload in (_text("during-takeover"), _text("new-reply", reader="greeting"), _image("new-image")):
                 await restarted.process_ingest_side_effects(restarted.ingest_sync(payload), payload)
-            self.assertEqual(self.sent, [("reader", GREETING_REPLY)])
+            self.assertEqual(self.sent, [("greeting", GREETING_REPLY)])
             self.assertEqual(self.fetched, [("wx-new-image", _PIC_URL)])
 
     async def test_clear_does_not_recover_inbound_media(self):

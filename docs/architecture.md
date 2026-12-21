@@ -30,7 +30,7 @@ flowchart TD
     B -->|emergency| EMG[建 emergency 工单 + 热线回复]
     B -->|feedback| FB[写 feedback_records + 回执]
     B -->|显式人工请求| HR[直接登记 staff_todo，不进入 AI 分诊]
-    B -->|question| SCH[防抖合批 / 可选即时抢占]
+    B -->|question| SCH[即时抢占 / 可选防抖合批]
 
     SCH --> T1A{"Tier 1a：1.* 别名 / 自学习词库"}
     T1A -->|命中| M[直返固定答案]
@@ -75,18 +75,19 @@ flowchart TD
 |---|---|---|
 | `unsupported` | 非文本（`event:VIEW`、图片、语音等）或孤立链接（纯 URL / `MsgType=link`）；图片静默入收件箱并待关联，孤立链接在 `SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS`（默认 `180s`）内自动并入后续文字分诊，已有活跃批次/澄清/工单时直接追加 | 仅入库审计 / 上下文关联 |
 | `invalid` | 空白、纯标点/Emoji（含变体选择符与 ZWJ）、微信表情包等不支持占位文本（`[收到不支持的消息类型，暂无法显示]` / `【…】` / 英文变体）、自学习无效短句与测试词 | 仅入库审计（不触发模板/AI/工单） |
-| `greeting` | 孤立问候（`你好`、`在吗`、`hi` 等，含自学习问候词） | 零延迟直返问候语，不建单 |
+| `greeting` | 孤立问候（`你好`、`在吗`、`hi` 等，含自学习问候词） | 未被人工接管时直接回复问候语，不建单 |
 | `gray_enroll` | 整句匹配服务端环境变量 `SUPPORT_GRAY_ENROLL_KEYWORD`（未设默认关闭） | 名单外加入、名单内退出；静态名单成员也可退出并重新加入，同一微信消息重试不会重复切换 |
 | `emergency` | 无歧义硬正则（火情、爆管、急救、人身被困，排除找书/储物柜/校园卡等） | 建 `emergency` 工单并立即回复热线 |
 | `feedback` | 非紧急建议、表扬；发送 `反馈：具体问题` 或 `反馈:具体问题` 时优先登记反馈，即使说明含问句，紧急情况仍优先 | 写入 `feedback_records` 并回执，不进入 AI 分诊 |
-| `human_request` | 用户发送「人工」等明确转人工口令 | 直接登记 `staff_todo`，绕过 AI；新显式请求回执一次，开放工单后续消息并入工单且不重复回执。私信时间线包含首次请求前 48 小时内仍保留、且在其他工单最后一条消息之后的同账号同读者记录及其回复。 |
+| `human_request` | 用户发送「人工」等明确转人工口令 | 直接登记 `staff_todo`，绕过 AI；新显式请求回执一次，同一会话的后续咨询由人工接管，不重复回执。私信时间线包含首次请求前 48 小时内仍保留、且在其他工单最后一条消息之后的同账号同读者记录及其回复。 |
 | `question` | 其余有效文本 | 进入问答调度管道 |
 
 ## 2. 调度合批与提交屏障（`pipeline.py`）
 
 - **去重**：按 `(account_id, MsgId)` 幂等去重；线上分诊受 `SUPPORT_MAX_CONCURRENT_TRIAGE`（默认 `4`）并发限流。
-- **即时抢占模式（可选，`SUPPORT_MERGE_ENABLED=false`）**：首条 `question` 立即启动分诊；提交前同读者连发消息且未超 `SUPPORT_IMMEDIATE_MAX_PREEMPTS`（默认 `2`，即单轮最多 3 条）与 `15s` 上限时，追加文本、递增 `generation` 并取消旧任务重跑；通过 `commit_batch_generation` 提交屏障防双发；超限后锁批并将后续消息排入 `queued` 接力。
-- **防抖合并模式（默认，`SUPPORT_MERGE_ENABLED=true`）**：读者连续发消息时，等 5 秒没有新消息再一起处理。从第一条算起，最多等 15 秒。不同读者的到期批次可以并行分诊，同一读者的批次按序处理。清空或恢复历史会等待在途合批分诊结束。
+- **即时抢占模式（默认，`SUPPORT_MERGE_ENABLED=false`）**：普通咨询立即分诊，发送前读者补充问题就合并重判。判断为明显没说完时，最多再等 30 秒；补充后立即重判，超时不再为同一版本等待。已交给微信发送的消息不能撤回。
+- 旧部署需检查环境变量。默认不限制抢占次数。显式配置 `SUPPORT_IMMEDIATE_MAX_PREEMPTS` 会保留次数和 15 秒限制，超限后新消息排队。设为 `0` 则不抢占。
+- **防抖合并模式（可选，`SUPPORT_MERGE_ENABLED=true`）**：读者连续发消息时，等 5 秒没有新消息再一起处理。从第一条算起，最多等 15 秒。不同读者的到期批次可以并行分诊，同一读者的批次按序处理。清空或恢复历史会等待在途合批分诊结束。
 - **停机与重启恢复**：中继进入停机流程后，客服管线默认给在途任务 5 秒完成，超时后请求取消。systemd 的服务停止超时为 30 秒。重启后自动恢复 `processing`/`queued` 及已 `flushed` 但缺失 `triage_runs` 的批次。
 - **回调日志**：日志旁的私有 SQLite 索引（默认 `.relay-events.jsonl.sqlite3`）保存消息编号、文件位置和待导入的原始回调。保留日志和索引，限制为服务账号读写。启动时补录当前历史代次中已落盘但未导入的回调。清空或恢复历史后，旧代次的回调不再补录。
 - **发送回执**：分诊结果与待发内容一起保存。重启时重新核对待发回复的上下文，已过期或已被人工接手的回复会取消。发送中断或回执不明时，先在微信后台核对，系统不会自动重发。恢复历史备份不会重发快照内的待发回复。
@@ -95,11 +96,12 @@ flowchart TD
 ## 3. 工单续接、分层问答与自学习词库
 
 ### 工单续接（`responder.py`）
-- **第 0 层**：短致谢正则自动结案；Tier 1a 精确别名直返，不被旧工单劫持。
-- **第 1 层（语义续接）**：读者存在 `open`、24h 内 `replied`（`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=86400`）或 72h 内 `closed`（`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=259200`）工单时，将工单摘要与最近 6 条对话并入同一次 Tier 1b 决策调用，由 `case_relation` 判定 `same_case_followup`（追加/重开）、`same_case_ack`（自动结案或忽略）或 `new_topic`（阈值 `SUPPORT_CASE_RELATION_MIN_CONFIDENCE=0.5`）。已忽略（`ignored`）工单与私信不参与 72h 续聊重开。
+- **会话接管**：同一会话有待办或等待读者的人工工单时，普通咨询不再自动答复。追问续接原单，新问题另建单。紧急求助仍优先处理。全部结案或忽略后恢复自动回复。超过 24 小时无有效交流的新会话也恢复，若续接旧单则再次接管。
+- **消息理解**：普通分诊可参考过去 24 小时的有效读者留言和成功回复，不限制轮数。已忽略内容、草稿和发送失败或未确认的回复不作历史依据。工单私有上下文只用于对应事项，不作为公共知识。
+- **第 1 层（语义续接）**：读者存在 `open`、24h 内 `replied`（`SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=86400`）或 72h 内 `closed`（`SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=259200`）工单时，将候选工单摘要及相关对话并入同一次 Tier 1b 决策调用，由 `case_relation` 判定 `same_case_followup`（追加/重开）、`same_case_ack`（自动结案或忽略）或 `new_topic`（阈值 `SUPPORT_CASE_RELATION_MIN_CONFIDENCE=0.5`）。已忽略（`ignored`）工单与私信不参与 72h 续聊重开。
 - **第 2 层（降级兜底）**：仅决策模型不可用时退回保守关键词/追问词匹配。
 
-续接分诊只使用读者留言和已确认发出的馆员回复作为近期对话。内部结案说明和转派理由不发送给模型，工单重开后也不例外。
+工单续接使用对应工单的读者留言和已确认发出的馆员回复；会话历史还包含已成功发送的智能客服答复。内部结案说明和转派理由不发送给模型，工单重开后也不例外。
 
 ### 部门账号与读者数据范围
 
@@ -140,7 +142,7 @@ flowchart TD
   - 自动回复与馆员回复共用最近一次读者消息开启的额度。额度耗尽或窗口关闭时，新的自动回复只保留为参考草稿。
 - **影子级别**：`SUPPORT_AUTO_REPLY_SHADOW_LEVEL` 留空沿用现有规则。`full` 不自动发送；`templates` 向灰度名单内的读者正常发送各类自动回复，名单外只自动发送无需追问的固定答案。名单外的 RAG 答复与追问只留草稿，追问不进入等待状态。重启恢复待发回复时也按当前级别和名单检查。
 
-## 5. SQLite 存储与留存（`SCHEMA_VERSION = 20`）
+## 5. SQLite 存储与留存（`SCHEMA_VERSION = 21`）
 
 默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；媒体附件分存同级 `media/`（`SUPPORT_MEDIA_DIR`）与 `staff-feedback-media/`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`），目录 `0700`、文件 `0600`。`staff_cases` 保存承办部门、可选校区及待确认状态；部门归属不由校区推断：
 

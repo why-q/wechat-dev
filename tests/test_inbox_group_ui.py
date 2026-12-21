@@ -227,18 +227,21 @@ function assertFeedbackActions(dlg, seqs) {
   await submit(dlg);
   assert.equal(posts[0].url, `/dashboard/librarian/inbox/${latest}/reply`);
   assert.equal(posts[0].fields.batch_seqs, batchSeqs);
+  assert.equal(posts[0].fields.reader_event_snapshot, String(latest));
   dlg.querySelector('.inbox-history-close').dispatch('click', {});
   dlg = await open(group.previous);
   assertFeedbackActions(dlg, [older, first, latest]);
   await submit(dlg);
   assert.equal(posts[1].url, `/dashboard/librarian/inbox/${latest}/reply`);
   assert.equal(posts[1].fields.batch_seqs, batchSeqs);
+  assert.equal(posts[1].fields.reader_event_snapshot, String(latest));
   dlg.querySelector('.inbox-history-close').dispatch('click', {});
   dlg = await open(standalone.previous);
   assertFeedbackActions(dlg, [singleOlder, single]);
   await submit(dlg);
   assert.equal(posts[2].url, `/dashboard/librarian/inbox/${single}/reply`);
   assert.equal(posts[2].fields.batch_seqs, undefined);
+  assert.equal(posts[2].fields.reader_event_snapshot, String(single));
 })().catch(err => {console.error(err); process.exitCode = 1;});
 """
         subprocess.run(
@@ -261,7 +264,8 @@ function assertFeedbackActions(dlg, seqs) {
         )
         rendered = render_inbox(self.store, inbox_filter="hide_replied")
         group = _row(rendered, latest.seq)
-        self.assertIn("部分已处理", group)
+        self.assertIn("未回复", group)
+        self.assertNotIn("部分已处理", group)
         self.assertIn('data-handled="0"', group)
         self.assertIn("自习区有插座吗？", group)
         self.assertEqual(group.count("已收录意见反馈"), 1)

@@ -7,6 +7,8 @@ import io
 import json
 import os
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -590,6 +592,27 @@ class WeChatDirectMediaUploadAndSendTests(unittest.TestCase):
 
 
 class StartupWiringAndDeployConfigTests(unittest.TestCase):
+    def test_scheduler_defaults_and_explicit_environment_overrides(self):
+        keys = ("SUPPORT_MERGE_ENABLED", "SUPPORT_IMMEDIATE_MAX_PREEMPTS")
+        scheduler_keys = (*keys, "SUPPORT_QUIET_SECONDS", "SUPPORT_MAX_WAIT_SECONDS")
+        env = {key: value for key, value in os.environ.items() if key not in scheduler_keys}
+        script = """
+import json
+from pathlib import Path
+import relay_receiver as relay
+
+kwargs = relay._build_support_store_kwargs(max_wait_seconds=relay._SUPPORT_MAX_WAIT_SECONDS, media_store=None)
+with relay.SupportStore(Path(":memory:"), **kwargs) as store:
+    print(json.dumps([store.merge_enabled, store.max_preempts, store.defer_case_routing_to_triage]))
+"""
+        for overrides, expected in (({}, [False, None, True]), (dict(zip(keys, ("true", "0"))), [True, 0, True])):
+            with self.subTest(overrides=overrides):
+                result = subprocess.run(
+                    [sys.executable, "-c", script], cwd=Path(relay_receiver.__file__).resolve().parent,
+                    env={**env, **overrides}, capture_output=True, text=True, check=True, timeout=10,
+                )
+                self.assertEqual(json.loads(result.stdout), expected)
+
     def test_resolve_media_dir_and_adaptive_kwargs_helpers(self):
         db_path = Path("/tmp/example-relay/library-support.db")
         with patch.object(relay_receiver, "_SUPPORT_MEDIA_DIR_RAW", ""):

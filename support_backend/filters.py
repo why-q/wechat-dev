@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import re
 from typing import Any
@@ -500,17 +501,47 @@ def default_same_case_matcher(
         new_topic_regexes = (_DISTINCT_NEW_TOPIC_RE,)
         stopword_re = _BIGRAM_STOPWORD_RE
 
-    for marker in strong_markers:
-        if marker in normalized:
-            return True, "follow_up_marker"
+    if any(marker in normalized for marker in strong_markers):
+        return True, "follow_up_marker"
 
     if any(rx.search(normalized) for rx in new_topic_regexes):
         return False, "distinct_new_topic"
 
-    for opener in generic_openers:
-        if opener in normalized:
-            return True, "follow_up_marker"
+    if any(opener in normalized for opener in generic_openers):
+        return True, "follow_up_marker"
 
+    terms = _extract_cjk_bigrams(normalized, stopword_re=stopword_re)
+    if _case_topic_overlap(terms, open_case, stopword_re) >= 2:
+        return True, "topic_overlap"
+    return False, "distinct_new_topic"
+
+
+def case_topic_scorer(
+    merged_text: str, *, rule_catalog: Any = None,
+) -> Callable[[dict[str, Any]], int] | None:
+    """Compare candidate tickets without giving generic follow-up markers a topic score."""
+    normalized = _normalize_for_match(merged_text)
+    cfg = rule_catalog.same_case_config() if rule_catalog is not None else None
+    new_topic_regexes = cfg.new_topic_regexes if cfg is not None else (_DISTINCT_NEW_TOPIC_RE,)
+    if any(rx.search(normalized) for rx in new_topic_regexes):
+        return None
+    stopword_re = cfg.bigram_stopword_re if cfg is not None else _BIGRAM_STOPWORD_RE
+    terms = _extract_cjk_bigrams(normalized, stopword_re=stopword_re)
+    if len(terms) < 2:
+        return None
+    new_campus_topic = has_explicit_new_topic(normalized)
+
+    def score(case: dict[str, Any]) -> int:
+        if new_campus_topic and case.get("needs_campus"):
+            return 0
+        return _case_topic_overlap(terms, case, stopword_re)
+
+    return score
+
+
+def _case_topic_overlap(
+    terms: set[str], open_case: dict[str, Any], stopword_re: re.Pattern[str] | None,
+) -> int:
     case_context = " ".join(
         part
         for part in (
@@ -520,10 +551,4 @@ def default_same_case_matcher(
         )
         if part
     )
-    msg_grams = _extract_cjk_bigrams(normalized, stopword_re=stopword_re)
-    case_grams = _extract_cjk_bigrams(case_context, stopword_re=stopword_re)
-    overlap = len(msg_grams & case_grams)
-    if overlap >= 2:
-        return True, "topic_overlap"
-
-    return False, "distinct_new_topic"
+    return sum(term in terms for term in _extract_cjk_bigrams(case_context, stopword_re=stopword_re))

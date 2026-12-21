@@ -1149,8 +1149,9 @@ _LIBRARIAN_TABS_SCRIPT = (
     "setReplyStatus(statusEl,'','');"
     "if(window.__dashboardFeedback)window.__dashboardFeedback.showLoading('正在发送微信回复','正在通过微信客服接口向读者发送回复内容（含图片上传），请稍候…');"
     "var pairs=collectReplyStateParams();"
-    "var batchField=fm.querySelector('input[name=\"batch_seqs\"]');"
-    "if(batchField&&batchField.value)pairs.push(['batch_seqs',batchField.value]);"
+    "['batch_seqs','reader_event_snapshot'].forEach(function(name){"
+    "var field=fm.querySelector('input[name=\"'+name+'\"]');"
+    "if(field&&field.value)pairs.push([name,field.value]);});"
     "var actionUrl=(fm&&fm.getAttribute('action'))||('/dashboard/librarian/inbox/'+encodeURIComponent(String(seqNum))+'/reply');"
     "var fetchHeaders={'Accept':'application/json','X-Requested-With':'fetch'};"
     "var reqBody;"
@@ -1256,6 +1257,7 @@ _LIBRARIAN_TABS_SCRIPT = (
     "fm.setAttribute('data-remaining-quota',String(remainingQuota));"
     "collectReplyStateParams().forEach(function(kv){appendHiddenField(fm,kv[0],kv[1]);});"
     "if(histBatchSeqs&&!opts.caseId)appendHiddenField(fm,'batch_seqs',histBatchSeqs);"
+    "if(rep.reader_event_snapshot)appendHiddenField(fm,'reader_event_snapshot',rep.reader_event_snapshot);"
     "var composer=mkEl('div','reply-composer');"
     "var ta=mkEl('textarea','form-control reply-textarea inbox-history-reply-textarea');"
     "ta.name='reply_text';ta.maxLength=600;ta.required=false;"
@@ -2294,6 +2296,17 @@ def _inbox_batch_seqs(form: Mapping[str, str]) -> tuple[int, ...] | None:
     if seqs[-1] > _MAX_SQLITE_INTEGER or any(a >= b for a, b in zip(seqs, seqs[1:])):
         return ()
     return seqs
+
+
+def _reply_reader_event_snapshot(form: Mapping[str, str]) -> int | None:
+    raw = form.get("reader_event_snapshot")
+    if raw is None:
+        return None
+    if re.fullmatch(r"0|[1-9][0-9]{0,18}", raw):
+        seq = int(raw)
+        if seq <= _MAX_SQLITE_INTEGER:
+            return seq
+    return -1
 
 
 _VALID_LIBRARIAN_VIEWS = frozenset({"all", "cases", "inbox", "feedback"})
@@ -4045,12 +4058,13 @@ _LIBRARIAN_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "inbox-feedback-receipt-failed": ("已转入「意见反馈看板」，但补发回执失败（可能已超 48 小时或 5 条回复上限）。", "error"),
     "inbox-to-staff": ("已为该条私信创建人工待办工单。", "info"),
     "inbox-already-staff": ("该条私信已关联人工工单（若原工单已忽略则已恢复）。", "info"),
-    "replied": ("微信回复已发送，工单已标记为「已处理」（读者致谢或 24 小时无追问将自动结案）；系统将自动检查是否可整理为常用模板。", "info"),
+    "replied": ("微信回复已发送。", "info"),
     "replied-campus-pending": ("微信回复已发送，工单仍待校区确认。", "info"),
     "reply-sent-followup": ("微信回复已发送；读者有新消息，工单仍待跟进。", "info"),
     "reply-sent-closed": ("微信回复已发送，工单仍为「已结案」。", "info"),
     "shadow-sent": ("已将智能客服的参考回复通过微信发送给读者。", "info"),
     "shadow-already-sent": ("该条参考回复已发送给读者，无需重复发送。", "info"),
+    "shadow-stale": ("这条参考回复已过时，请查看会话后再回复。", "error"),
     "draft-created": ("已生成常用模板草稿，请前往「模板与词库」查看审核。", "info"),
     "quota-blocked": ("已超过微信 48 小时回复时限或已达 5 条回复上限，无法在此直接发送，请前往微信公众号后台回复。", "error"),
     "quota-insufficient": ("本次回复所需条数超过当前剩余回复额度，请减少图片数量或分开发送。", "error"),
@@ -6706,7 +6720,8 @@ def create_dashboard_router(
 
         if parse_status == 413:
             return _reply_result("image-too-large")
-        if case_id < 1 or case_id > _MAX_SQLITE_INTEGER:
+        reader_event_snapshot = _reply_reader_event_snapshot(fields)
+        if case_id < 1 or case_id > _MAX_SQLITE_INTEGER or reader_event_snapshot == -1:
             return _reply_result("invalid")
 
         reply_text = (fields.get("reply_text") or "").strip()
@@ -6746,6 +6761,10 @@ def create_dashboard_router(
                 return _reply_result("not-found")
             if not principal.is_admin and not store.can_access_case(case_id, principal.department or ""):
                 return _plain_error(404, "not found")
+            if reader_event_snapshot is not None and reader_event_snapshot > store.latest_reader_event_seq(
+                target["account_id"], target["reader_id"],
+            ):
+                return _reply_result("invalid")
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
             if not quota.get("can_reply"):
                 return _reply_result("quota-blocked")
@@ -6766,6 +6785,7 @@ def create_dashboard_router(
                 trigger_ref_id=case_id, text=reply_text, images=image_uploads,
                 operator_username=principal.username, trigger_kind="staff_case_reply", case_id=case_id,
                 expected_department=None if principal.is_admin else (principal.department or ""),
+                reader_event_snapshot=reader_event_snapshot,
             )
             if not delivery.get("ok"):
                 return _librarian_delivery_error(delivery, _reply_result)
@@ -7149,7 +7169,11 @@ def create_dashboard_router(
         if parse_status == 413:
             return _reply_result("image-too-large")
         batch_seqs = _inbox_batch_seqs(fields)
-        if event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER or batch_seqs == ():
+        reader_event_snapshot = _reply_reader_event_snapshot(fields)
+        if reader_event_snapshot is None:
+            reader_event_snapshot = event_seq
+        if (event_seq < 1 or event_seq > _MAX_SQLITE_INTEGER or batch_seqs == ()
+                or reader_event_snapshot < event_seq):
             return _reply_result("invalid")
 
         reply_text = (fields.get("reply_text") or "").strip()
@@ -7176,7 +7200,9 @@ def create_dashboard_router(
 
         if epoch is None:
             return _reply_result("not-found")
-        target = store.get_inbox_event_target(event_seq, batch_seqs=batch_seqs)
+        target = store.get_inbox_event_target(
+            event_seq, batch_seqs=batch_seqs, reader_event_snapshot=reader_event_snapshot,
+        )
         if target is None:
             return _reply_result("not-found")
 
@@ -7184,7 +7210,9 @@ def create_dashboard_router(
         async with pipeline.staff_reply_context(target["account_id"], target["reader_id"], epoch) as admitted_epoch:
             if admitted_epoch is None:
                 return _reply_result("not-found")
-            target = store.get_inbox_event_target(event_seq, batch_seqs=batch_seqs)
+            target = store.get_inbox_event_target(
+                event_seq, batch_seqs=batch_seqs, reader_event_snapshot=reader_event_snapshot,
+            )
             if target is None:
                 return _reply_result("not-found")
             quota = store.get_reader_reply_quota(target["account_id"], target["reader_id"])
@@ -7202,21 +7230,16 @@ def create_dashboard_router(
                     message_override=f"本次回复需要消耗 {needed_quota} 条回复额度，当前仅剩 {remaining} 条，请减少图片数量或分开发送。",
                 )
 
-            linked_case_id = target["staff_case_id"] if principal.is_admin or target["department"] == principal.department else None
-
             delivery = await pipeline.deliver_staff_multimodal_reply(
                 account_id=target["account_id"], reader_id=target["reader_id"],
                 trigger_ref_id=event_seq, text=reply_text, images=image_uploads,
                 operator_username=principal.username, trigger_kind="staff_dashboard_reply",
-                seq=event_seq, case_id=linked_case_id,
-                expected_department=None if principal.is_admin else (principal.department or ""),
-                batch_seqs=batch_seqs,
+                seq=event_seq, batch_seqs=batch_seqs, reader_event_snapshot=reader_event_snapshot,
             )
             if not delivery.get("ok"):
-                if batch_seqs is not None and delivery.get("errmsg") == "stale_reply_context" and not delivery.get("sent_count"):
+                if delivery.get("errmsg") == "stale_reply_context" and not delivery.get("sent_count"):
                     return _reply_result("not-found")
                 return _librarian_delivery_error(delivery, _reply_result)
-            success_code = _librarian_reply_success_code(store, linked_case_id)
 
         will_scan_preset = (
             has_text
@@ -7226,6 +7249,9 @@ def create_dashboard_router(
         if will_scan_preset:
             catalog = _active_preset_catalog(request)
             question = str(target.get("content") or "")
+            preset_source_case_id = (
+                target["staff_case_id"] if principal.is_admin or target["department"] == principal.department else None
+            )
             background_tasks.add_task(
                 _auto_scan_authorized,
                 pipeline=pipeline,
@@ -7238,27 +7264,22 @@ def create_dashboard_router(
                 question=question,
                 staff_reply=reply_text,
                 created_by=principal.username,
-                source_case_id=linked_case_id,
+                source_case_id=preset_source_case_id,
                 source_event_seq=event_seq,
                 llm_fn=_resolve_preset_llm_fn(request, preset_generator_llm_fn),
                 prompt_catalog=_active_prompt_catalog(request, store),
                 policy_catalog=_active_policy_catalog(request, store),
             )
         ok_msg = ""
-        if wants_json and success_code == "replied":
-            if has_images and not has_text:
-                ok_msg = (
-                    f"已发送 {len(image_uploads)} 张微信图片回复。"
-                    if len(image_uploads) > 1
-                    else "微信图片回复已发送。"
-                )
-            elif linked_case_id is None:
-                ok_msg = (
-                    "微信回复已发送，系统将自动检查是否可整理为常用模板。"
-                    if will_scan_preset
-                    else "微信回复已发送。"
-                )
-        return _reply_result(success_code, message_override=ok_msg)
+        if has_images and not has_text:
+            ok_msg = (
+                f"已发送 {len(image_uploads)} 张微信图片回复。"
+                if len(image_uploads) > 1
+                else "微信图片回复已发送。"
+            )
+        elif will_scan_preset:
+            ok_msg = "微信回复已发送，系统将自动检查是否可整理为常用模板。"
+        return _reply_result("replied", message_override=ok_msg)
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/shadow/{reply_id}/send")
     async def send_shadow_reply_from_dashboard(
@@ -7341,8 +7362,10 @@ def create_dashboard_router(
             if not delivery.get("ok"):
                 if delivery.get("status") == "permission_denied":
                     return _plain_error(403, "permission denied")
-                if batch_seqs is not None and delivery.get("status") == "missing":
+                if delivery.get("status") == "missing":
                     return _redirect_librarian("not-found", **redir_kw)
+                if delivery.get("status") == "stale_reply_context":
+                    return _redirect_librarian("shadow-stale", **redir_kw)
                 code = "send-unknown" if delivery.get("status") == "unknown" else "send-failed"
                 return _redirect_librarian(code, **redir_kw)
             if batch_seqs is None:

@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -631,6 +631,7 @@ CREATE TABLE IF NOT EXISTS triage_runs (
     reply_preview TEXT NOT NULL DEFAULT '',
     staff_case_id INTEGER REFERENCES staff_cases(case_id),
     learned_rule_id INTEGER,
+    consumed_clarify_id INTEGER,
     created_at_epoch REAL NOT NULL,
     created_at_utc TEXT NOT NULL
 );

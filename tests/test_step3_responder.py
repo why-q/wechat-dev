@@ -660,7 +660,7 @@ class Step3OrchestrationTests(unittest.TestCase):
 
         asyncio.run(run_http())
 
-    def test_joint_systemone_case_relation_followup_new_topic_ack_exact_alias_and_timeout_fallback(self):
+    def test_joint_systemone_case_relation_new_topic_ack_and_timeout_during_takeover(self):
         from support_backend.decision_client import DecisionAnswer, DecisionClientError
 
         async def scenario():
@@ -727,31 +727,25 @@ class Step3OrchestrationTests(unittest.TestCase):
                     operator_username="lib_staff",
                 )
 
-                # 1) Layer 0 exact alias ("开馆时间") must NOT hijack old replied case or call SystemOne
-                res0, p0 = self._run_question(pipeline, "rel_0", "o_rel", "开馆时间")
-                await pipeline.process_ingest_side_effects(res0, p0)
-                await pipeline.wait_for_idle(timeout=2.0)
-                self.assertEqual(len(decision_calls), 0)
-                self.assertIn("8:00", sent[-1][1])
-                self.assertEqual(len(store.list_staff_cases(status="replied")), 1)
-
-                # 2) Layer 1 new_topic: unrelated short question within minutes goes to Tier 2, keeps old case untouched
-                next_decision["mode"] = "ok"
+                # Exact aliases and unrelated public questions become separate cases during takeover.
                 next_decision["answers"] = {
                     "route": DecisionAnswer(choice="public_qa", confidence=0.92),
                     "preset_id": DecisionAnswer(choice="none", confidence=0.95),
                     "case_relation": DecisionAnswer(choice="new_topic", confidence=0.94),
                 }
-                res1, p1 = self._run_question(pipeline, "rel_1", "o_rel", "三楼打印机怎么收费")
-                await pipeline.process_ingest_side_effects(res1, p1)
-                await pipeline.wait_for_idle(timeout=2.0)
-                self.assertEqual(len(decision_calls), 1)
+                for msg_id, question in (("rel_0", "开馆时间"), ("rel_1", "三楼打印机怎么收费")):
+                    result, payload = self._run_question(pipeline, msg_id, "o_rel", question)
+                    await pipeline.process_ingest_side_effects(result, payload)
+                    await pipeline.wait_for_idle(timeout=2.0)
+                self.assertEqual(len(decision_calls), 2)
                 self.assertIn("active_staff_case", decision_calls[-1]["state"])
                 self.assertIn("case_relation", decision_calls[-1]["questions"])
-                self.assertIn("每页 0.2 元", sent[-1][1])
-                # Old silent-pod case remains replied and unpolluted
-                self.assertEqual(len(store.list_staff_cases(status="replied")), 1)
-                self.assertEqual(len(store.list_staff_cases(status="open")), 0)
+                self.assertEqual(sent, [])
+                self.assertEqual([c["case_id"] for c in store.list_staff_cases(status="replied")], [case.case_id])
+                new_cases = store.list_staff_cases(status="open")
+                self.assertEqual({c["summary"] for c in new_cases}, {"开馆时间", "三楼打印机怎么收费"})
+                for new_case in new_cases:
+                    store.close_staff_case(new_case["case_id"])
 
                 # 3) Layer 1 same_case_followup: zero-overlap follow-up flips replied -> open & appends to SAME case
                 next_decision["answers"] = {
@@ -787,10 +781,8 @@ class Step3OrchestrationTests(unittest.TestCase):
                 await pipeline.process_ingest_side_effects(res3, p3)
                 await pipeline.wait_for_idle(timeout=2.0)
                 self.assertEqual(len(sent), sent_before_ack)
-                closed_cases = store.list_staff_cases(status="closed")
-                self.assertEqual(len(closed_cases), 1)
-                self.assertEqual(closed_cases[0]["case_id"], case.case_id)
-                self.assertEqual(closed_cases[0]["closed_by"], "auto:reader_ack")
+                self.assertEqual(store.get_staff_case_target(case.case_id)["status"], "closed")
+                self.assertEqual(store.get_staff_case_with_messages(case.case_id)["closed_by"], "auto:reader_ack")
 
                 # 5) Layer 2 timeout fallback: blind time window is GONE (new short topic NOT hijacked),
                 #    while explicit follow-up marker STILL attaches cleanly.
@@ -807,12 +799,15 @@ class Step3OrchestrationTests(unittest.TestCase):
                 )
                 next_decision["mode"] = "timeout"
 
-                # Unrelated short topic during timeout -> answered by Tier 2, NOT hijacked!
+                # An unrelated question still gets its own ticket on classifier timeout.
                 res4, p4 = self._run_question(pipeline, "rel_4", "o_rel_timeout", "三楼打印机怎么收费")
                 await pipeline.process_ingest_side_effects(res4, p4)
                 await pipeline.wait_for_idle(timeout=2.0)
-                self.assertIn("每页 0.2 元", sent[-1][1])
-                self.assertEqual(len(store.list_staff_cases(status="replied")), 1)
+                self.assertEqual(sent, [])
+                self.assertEqual([c["case_id"] for c in store.list_staff_cases(status="replied")], [case2.case_id])
+                new_case, = store.list_staff_cases(status="open")
+                self.assertEqual(new_case["summary"], "三楼打印机怎么收费")
+                store.close_staff_case(new_case["case_id"])
 
                 # Explicit follow-up marker during timeout -> attaches to case2 & flips replied -> open
                 sent_before_followup = len(sent)
@@ -1847,7 +1842,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
         #    and tier1b.decided flow_stage must reflect the actual fallback route.
         for idx, (rel, route, expected_stage, expected_dest) in enumerate(
             (
-                ("same_case_ack", "unknown", "decision_unknown_fallback", "超出范围"),
+                ("same_case_ack", "unknown", "decision_staff", "人工待办"),
                 ("same_case_followup", "staff_action", "decision_staff", "人工待办"),
             )
         ):
@@ -2009,9 +2004,6 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
     def test_closed_case_relation_72h_windows_fallback_and_plan_none_consumes_clarification(self):
         from support_backend.decision_client import DecisionAnswer, DecisionClientError
         from support_backend.filters import classify_message
-        from support_backend.responder import (
-            DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
-        )
         from support_backend.schema import FlushOutcome
 
         now = [1_764_500_000.0]
@@ -2033,31 +2025,6 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
 
             # Advance 48 hours (> 24h replied window, > 1800s default, < 72h closed window).
             now[0] = closed_at + 48 * 3600.0
-
-            lookup_calls: list[dict[str, object]] = []
-
-            def fake_get_latest(
-                account_id: str,
-                reader_id: str,
-                *,
-                replied_window_seconds: float = 86400.0,
-                closed_window_seconds: float = DEFAULT_CLOSED_REOPEN_WINDOW_SECONDS,
-            ):
-                lookup_calls.append(
-                    {
-                        "replied_window_seconds": replied_window_seconds,
-                        "closed_window_seconds": closed_window_seconds,
-                    }
-                )
-                return {
-                    "case_id": closed_case.case_id,
-                    "status": "closed",
-                    "summary": "静音舱刷卡失败",
-                    "latest_message": "静音舱门禁打不开",
-                    "updated_at_epoch": closed_at,
-                    "recent_messages": [{"role": "reader", "content": "静音舱门禁打不开"}],
-                    "recent_messages_text": "静音舱门禁打不开",
-                }
 
             decision_mode: dict[str, object] = {"mode": "ack"}
 
@@ -2098,78 +2065,66 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 delivered.append(kwargs)
                 return len(delivered)
 
-            with patch.object(store, "get_latest_active_staff_case", side_effect=fake_get_latest):
-                # 1) same_case_ack on already-closed case -> silent no-op, no new case!
-                res_ack = store.ingest_event(
-                    {"to_user": "gh_lib", "from_user": "o_closed", "msg_type": "text", "msg_id": "cl_ack", "content": "搞定了谢谢馆员"},
-                    classify_message("text", "搞定了谢谢馆员"),
-                )
-                out_ack = FlushOutcome(batch=res_ack.batch, event_seqs=(res_ack.seq,), route_stage="ready_for_triage")
-                plan_ack = asyncio.run(responder.triage(out_ack))
-                self.assertEqual(lookup_calls[-1]["closed_window_seconds"], 72 * 3600.0)
-                self.assertIn("closed", client.last_questions["case_relation"]["instructions"])
-                self.assertEqual(plan_ack.stage_path, "decision_case_ack_close")
-                self.assertEqual(plan_ack.reply_text, "")
-                self.assertFalse(plan_ack.close_case_on_ack)
-                self.assertFalse(plan_ack.create_staff_todo)
-                asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out_ack), plan_ack, deliver_reply_fn=fake_deliver))
-                self.assertEqual(len(delivered), 0)
-                self.assertEqual(len(store.list_staff_cases(status="open")), 0)
+            # An acknowledgment for a closed case is a silent no-op.
+            res_ack = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_closed", "msg_type": "text", "msg_id": "cl_ack", "content": "搞定了谢谢馆员"},
+                classify_message("text", "搞定了谢谢馆员"),
+            )
+            out_ack = FlushOutcome(batch=res_ack.batch, event_seqs=(res_ack.seq,), route_stage="ready_for_triage")
+            plan_ack = asyncio.run(responder.triage(out_ack))
+            self.assertIn("closed", client.last_questions["case_relation"]["instructions"])
+            self.assertEqual(plan_ack.stage_path, "decision_case_ack_close")
+            self.assertEqual(plan_ack.reply_text, "")
+            self.assertFalse(plan_ack.close_case_on_ack)
+            self.assertFalse(plan_ack.create_staff_todo)
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out_ack), plan_ack, deliver_reply_fn=fake_deliver))
+            self.assertEqual(len(delivered), 0)
+            self.assertEqual(len(store.list_staff_cases(status="open")), 0)
 
-                # 2) Layer 2 timeout fallback at 48h (< 72h) MUST NOT be clipped by 1800s default!
-                decision_mode["mode"] = "timeout"
-                res_fb = store.ingest_event(
-                    {"to_user": "gh_lib", "from_user": "o_closed", "msg_type": "text", "msg_id": "cl_fb", "content": "试过了还是不行"},
-                    classify_message("text", "试过了还是不行"),
-                )
-                out_fb = FlushOutcome(batch=res_fb.batch, event_seqs=(res_fb.seq,), route_stage="ready_for_triage")
-                plan_fb = asyncio.run(responder.triage(out_fb))
-                self.assertEqual(plan_fb.stage_path, "fallback_case_followup")
-                self.assertTrue(plan_fb.append_to_staff_case)
-                self.assertEqual(plan_fb.target_staff_case_id, closed_case.case_id)
-                self.assertEqual(plan_fb.reply_text, "")
+            # A closed case can still be recognized after 48h, within the 72h reopen window.
+            decision_mode["mode"] = "timeout"
+            res_fb = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_closed", "msg_type": "text", "msg_id": "cl_fb", "content": "试过了还是不行"},
+                classify_message("text", "试过了还是不行"),
+            )
+            out_fb = FlushOutcome(batch=res_fb.batch, event_seqs=(res_fb.seq,), route_stage="ready_for_triage")
+            plan_fb = asyncio.run(responder.triage(out_fb))
+            self.assertEqual(plan_fb.stage_path, "fallback_case_followup")
+            self.assertTrue(plan_fb.append_to_staff_case)
+            self.assertEqual(plan_fb.target_staff_case_id, closed_case.case_id)
+            self.assertEqual(plan_fb.reply_text, "")
 
-                # 3) same_case_followup on closed case -> reopens to open & appends message!
-                decision_mode["mode"] = "followup"
-                res_fu = store.ingest_event(
-                    {"to_user": "gh_lib", "from_user": "o_closed", "msg_type": "text", "msg_id": "cl_fu", "content": "今天又刷不开了"},
-                    classify_message("text", "今天又刷不开了"),
-                )
-                out_fu = FlushOutcome(batch=res_fu.batch, event_seqs=(res_fu.seq,), route_stage="ready_for_triage")
-                plan_fu = asyncio.run(responder.triage(out_fu))
-                self.assertEqual(plan_fu.stage_path, "decision_case_followup")
-                self.assertTrue(plan_fu.append_to_staff_case)
-                self.assertEqual(plan_fu.reply_text, "")
-                self.assertEqual(plan_fu.trigger_kind, "staff_case_reopened")
-                asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out_fu), plan_fu, deliver_reply_fn=fake_deliver))
-                open_cases = store.list_staff_cases(status="open")
-                self.assertEqual([c["case_id"] for c in open_cases], [closed_case.case_id])
-                self.assertEqual(delivered, [])
+            decision_mode["mode"] = "followup"
+            res_fu = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_closed", "msg_type": "text", "msg_id": "cl_fu", "content": "今天又刷不开了"},
+                classify_message("text", "今天又刷不开了"),
+            )
+            out_fu = FlushOutcome(batch=res_fu.batch, event_seqs=(res_fu.seq,), route_stage="ready_for_triage")
+            plan_fu = asyncio.run(responder.triage(out_fu))
+            self.assertEqual(plan_fu.stage_path, "decision_case_followup")
+            self.assertTrue(plan_fu.append_to_staff_case)
+            self.assertEqual(plan_fu.reply_text, "")
+            self.assertEqual(plan_fu.trigger_kind, "staff_case_reopened")
+            asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out_fu), plan_fu, deliver_reply_fn=fake_deliver))
+            open_cases = store.list_staff_cases(status="open")
+            self.assertEqual([c["case_id"] for c in open_cases], [closed_case.case_id])
+            self.assertEqual(delivered, [])
 
-            # 4) Layer 2 fallback on `replied` case 6h old (> 1800s, < 24h) MUST attach.
+            # A replied case remains part of the session after six hours.
             replied_at = now[0] - 6 * 3600.0
-            with patch.object(
-                store,
-                "get_latest_active_staff_case",
-                return_value={
-                    "case_id": 999,
-                    "status": "replied",
-                    "summary": "借书证异常",
-                    "latest_message": "借书证刷不了",
-                    "updated_at_epoch": replied_at,
-                    "recent_messages": [],
-                    "recent_messages_text": "借书证刷不了",
-                },
-            ):
-                decision_mode["mode"] = "timeout"
-                res_rep = store.ingest_event(
-                    {"to_user": "gh_lib", "from_user": "o_rep6h", "msg_type": "text", "msg_id": "rep6h", "content": "试过了还是不行"},
-                    classify_message("text", "试过了还是不行"),
-                )
-                out_rep = FlushOutcome(batch=res_rep.batch, event_seqs=(res_rep.seq,), route_stage="ready_for_triage")
-                plan_rep = asyncio.run(responder.triage(out_rep))
-                self.assertEqual(plan_rep.stage_path, "fallback_case_followup")
-                self.assertEqual(plan_rep.target_staff_case_id, 999)
+            replied_case = store.create_staff_case(
+                account_id="gh_lib", reader_id="o_rep6h", summary="借书证异常", now_epoch=replied_at,
+            )
+            store.mark_staff_case_replied(replied_case.case_id, "请重新刷卡。", now_epoch=replied_at)
+            decision_mode["mode"] = "timeout"
+            res_rep = store.ingest_event(
+                {"to_user": "gh_lib", "from_user": "o_rep6h", "msg_type": "text", "msg_id": "rep6h", "content": "试过了还是不行"},
+                classify_message("text", "试过了还是不行"),
+            )
+            out_rep = FlushOutcome(batch=res_rep.batch, event_seqs=(res_rep.seq,), route_stage="ready_for_triage")
+            plan_rep = asyncio.run(responder.triage(out_rep))
+            self.assertEqual(plan_rep.stage_path, "fallback_case_followup")
+            self.assertEqual(plan_rep.target_staff_case_id, replied_case.case_id)
 
             # 5) apply_committed_plan(plan=None) consumes active clarification so it never hangs open.
             store.set_active_clarification(
@@ -2398,26 +2353,28 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                     reader_id=reader_id,
                     summary="借阅证刷闸机失败",
                     latest_message="我的借阅证刷闸机失败进不去",
+                    now_epoch=now[0] - 12 * 3600,
                 )
                 store.close_staff_case(
                     closed_case.case_id,
                     resolution_note="已重置借阅证门禁权限",
                     closed_by="lib_staff",
+                    now_epoch=now[0] - 12 * 3600,
                 )
-                now[0] += 11 * 3600.0
                 active_case = store.create_staff_case(
                     account_id="gh_lib",
                     reader_id=reader_id,
                     summary="账号莫名扣费退费",
                     latest_message="我的账号被扣费了怎么退",
+                    now_epoch=now[0] - 3600,
                 )
                 if active_status == "replied":
                     store.mark_staff_case_replied(
                         active_case.case_id,
                         "正在后台为您核查扣费记录。",
                         operator_username="lib_staff",
+                        now_epoch=now[0] - 3600,
                     )
-                now[0] += 3600.0
                 return closed_case.case_id, active_case.case_id
 
             closed_o_c, open_o_c = seed_closed_and_active("o_co_open_c", active_status="open")
@@ -2454,7 +2411,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                     ["我的借阅证刷闸机失败进不去", "已重置借阅证门禁权限"],
                 )
 
-            # Clarify with "请问一下..." alongside an open or replied case must clarify, not hijack older closed case.
+            # A new topic gets its own case, not an automatic clarification or the old closed case.
             next_answers.update(
                 {
                     "route": DecisionAnswer(choice="clarify", confidence=0.92),
@@ -2475,11 +2432,12 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 )
                 out = FlushOutcome(batch=res.batch, event_seqs=(res.seq,), route_stage="ready_for_triage")
                 plan = asyncio.run(responder.triage(out))
-                self.assertEqual(plan.stage_path, "decision_clarify")
-                self.assertFalse(plan.create_staff_todo)
+                self.assertEqual(plan.stage_path, "decision_staff")
+                self.assertTrue(plan.create_staff_todo)
                 self.assertFalse(plan.allow_closed_case_reopen)
                 asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out), plan, deliver_reply_fn=fake_deliver))
-                self.assertEqual(delivered[-1]["content"], "请问您想预约图书还是研习室空间？")
+                self.assertEqual(delivered, [])
+                self.assertIsNone(store.get_active_clarification("gh_lib", reader_id))
                 assert_closed_untouched(closed_id)
                 active_snap = store.get_staff_case_with_messages(active_id)
                 assert active_snap is not None
@@ -2511,7 +2469,7 @@ class PipelineFiltersAndKnowledgeRegressionTests(unittest.TestCase):
                 self.assertTrue(plan.create_staff_todo)
                 self.assertFalse(plan.allow_closed_case_reopen)
                 asyncio.run(responder.apply_committed_plan(_commit_ready_for_triage(store, out), plan, deliver_reply_fn=fake_deliver))
-                self.assertEqual(delivered[-1]["content"], FALLBACK_TEMPLATE_REPLY)
+                self.assertEqual(delivered, [])
                 assert_closed_untouched(closed_id)
                 new_open = [
                     c for c in store.list_staff_cases(status="open")

@@ -505,8 +505,8 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn('data-inbox-filter="all"', rendered_all)
                 self.assertIn('data-inbox-filter="unreplied"', rendered_all)
                 self.assertIn('data-inbox-count="6"', rendered_all)
-                self.assertEqual(rendered_all.count('data-auto-replied="1"'), 3)
-                self.assertEqual(rendered_all.count('data-auto-replied="0"'), 3)
+                self.assertEqual(rendered_all.count('data-auto-replied="1"'), 2)
+                self.assertEqual(rendered_all.count('data-auto-replied="0"'), 4)
                 self.assertIn('<summary class="badge good case-state inbox-reply-toggle">智能客服已回复</summary>', rendered_all)
                 self.assertIn('<summary class="badge ochre case-state inbox-reply-toggle">智能客服已回复·转人工</summary>', rendered_all)
                 self.assertIn('<span class="badge teal case-state">未回复</span>', rendered_all)
@@ -531,7 +531,7 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertNotIn("<script>bad()</script>", rendered_all)
                 self.assertNotIn("o_secret_", rendered_all)
 
-                # Filtered view hides sent auto-replied messages, keeps shadow / failed / unreplied
+                # A handoff notice is visible but does not answer the underlying question.
                 rendered_unreplied = render_inbox(
                     store,
                     can_reply=True,
@@ -539,14 +539,17 @@ class InboxProjectionTests(unittest.TestCase):
                     hide_auto_replied=True,
                 )
                 self.assertNotIn("图书可以续借几次？", rendered_unreplied)
-                self.assertNotIn("请帮我核实我的借阅异常记录", rendered_unreplied)
+                handoff_row = re.search(rf'<li\b[^>]*id="inbox-{res_handoff.seq}"[^>]*>.*?</li>', rendered_unreplied, re.S).group(0)
+                self.assertIn("请帮我核实我的借阅异常记录", handoff_row)
+                self.assertIn("已为您转交馆员人工处理。", handoff_row)
+                self.assertIn('data-handled="0"', handoff_row)
                 self.assertNotIn("建议三楼增加饮水机", rendered_unreplied)
                 self.assertIn("影子模式下提问闭馆时间", rendered_unreplied)
                 self.assertIn("发送失败的提问内容", rendered_unreplied)
                 self.assertIn("这条消息还没有智能客服回复", rendered_unreplied)
-                self.assertIn('data-inbox-count="3"', rendered_unreplied)
+                self.assertIn('data-inbox-count="4"', rendered_unreplied)
                 self.assertEqual(rendered_unreplied.count('data-auto-replied="1"'), 0)
-                self.assertEqual(rendered_unreplied.count('data-auto-replied="0"'), 3)
+                self.assertEqual(rendered_unreplied.count('data-auto-replied="0"'), 4)
                 self.assertIn('<input type="hidden" name="inbox_filter" value="unreplied">', rendered_unreplied)
                 self.assertNotIn("o_secret_", rendered_unreplied)
             finally:
@@ -937,13 +940,14 @@ class InboxProjectionTests(unittest.TestCase):
                             return response.text
 
                         def ingest(message_id):
+                            content = "你好" if message_id == "5" else "分页消息 " + message_id
                             return store.ingest_event(
                                 {
                                     "msg_type": "text", "msg_id": message_id,
                                     "to_user": "library", "from_user": "reader-" + message_id,
-                                    "content": "分页消息 " + message_id,
+                                    "content": content,
                                 },
-                                classify_message(msg_type="text", content="分页消息 " + message_id),
+                                classify_message(msg_type="text", content=content),
                             ).seq
 
                         original = [ingest(str(index)) for index in range(14)]
@@ -2002,6 +2006,10 @@ class InboxProjectionTests(unittest.TestCase):
                 handoff = ingest("人工", "handoff")
                 now[0] += 1
                 followup = ingest("我仍然无法续借", "followup")
+                store.commit_batch_generation(
+                    followup.batch.batch_id, followup.batch.generation,
+                    route_stage="staff_case_appended", staff_case_id=handoff.staff_case_id,
+                )
 
                 expected = [
                     ("reader", "续借为什么失败？"),

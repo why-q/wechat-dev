@@ -85,6 +85,28 @@ class TriageAtomicCommitTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
 
+    async def test_preempted_answer_recovers_only_its_original_clarification(self):
+        store = self.new_store()
+        store.max_preempts = None
+        original = store.set_active_clarification(
+            account_id="library", reader_id="reader", original_batch_id=None,
+            original_question="借书", clarify_prompt="哪个校区？",
+        )
+        outcome = self.flushed(store, "campus")
+        plan = TriagePlan(stage_path="tier2_short", clarified_already=True,
+                          combined_question="如何借书", consume_clarification=True,
+                          reply_text="请带校园卡", trigger_kind="tier2_short")
+        committed = store.commit_triage_plan(
+            outcome=outcome, plan=plan, expected_maintenance_epoch=store.maintenance_epoch,
+            stage_path=plan.stage_path, reply_preview=plan.reply_text, clarify_ttl_seconds=60,
+            closed_reopen_window_seconds=3600, persist_outbound=True, shadow_reasons={},
+        )
+        self.assertEqual(committed['outbound_status'], 'pending')
+        self.assertIsNone(store.get_active_clarification('library', 'reader'))
+        self.ingest(store, 'followup', '校友也可以吗')
+        self.assertEqual(store.get_active_clarification('library', 'reader').clarify_id, original)
+        self.assertEqual(store.list_outbound_replies()[0]['status'], 'cancelled')
+
     async def test_reply_insert_failure_rolls_back_case_clarification_and_audit(self):
         for mode in ("pending", "shadow"):
             with self.subTest(mode=mode):

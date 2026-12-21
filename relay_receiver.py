@@ -36,9 +36,7 @@ from support_backend import (
     DEFAULT_CASE_RELATION_MIN_CONFIDENCE,
     DEFAULT_GRAY_ENROLL_KEYWORD,
     DEFAULT_LONG_ANSWER_CHARS,
-    DEFAULT_MAX_PREEMPTS,
     DEFAULT_MAX_WAIT_SECONDS,
-    DEFAULT_MERGE_ENABLED,
     DEFAULT_MIN_SCORE,
     DEFAULT_MONITOR_INTERVAL_SECONDS,
     DEFAULT_MONITOR_RETENTION_DAYS,
@@ -122,10 +120,10 @@ _RELAY_LOG_RETENTION_SECONDS = (_env_int("RELAY_LOG_RETENTION_DAYS", 30) or 30) 
 _SUPPORT_DB_PATH_RAW = os.environ.get("SUPPORT_DB_PATH", "").strip()
 _SUPPORT_QUIET_SECONDS = _env_float("SUPPORT_QUIET_SECONDS", DEFAULT_QUIET_SECONDS)
 _SUPPORT_MAX_WAIT_SECONDS = _env_float("SUPPORT_MAX_WAIT_SECONDS", DEFAULT_MAX_WAIT_SECONDS)
-_SUPPORT_MERGE_ENABLED = _env_bool("SUPPORT_MERGE_ENABLED", default=DEFAULT_MERGE_ENABLED)
-_SUPPORT_IMMEDIATE_MAX_PREEMPTS = _env_int(
-    "SUPPORT_IMMEDIATE_MAX_PREEMPTS", DEFAULT_MAX_PREEMPTS
-)
+_SUPPORT_MERGE_ENABLED = _env_bool("SUPPORT_MERGE_ENABLED", default=False)
+_SUPPORT_IMMEDIATE_MAX_PREEMPTS: int | None = _env_int("SUPPORT_IMMEDIATE_MAX_PREEMPTS", -1)
+if _SUPPORT_IMMEDIATE_MAX_PREEMPTS == -1:
+    _SUPPORT_IMMEDIATE_MAX_PREEMPTS = None
 _SUPPORT_AUTO_REPLY_ENABLED = _env_bool("SUPPORT_AUTO_REPLY_ENABLED", default=False)
 _SUPPORT_AUTO_REPLY_SHADOW_LEVEL = os.environ.get("SUPPORT_AUTO_REPLY_SHADOW_LEVEL", "")
 _SUPPORT_AUTO_REPLY_ALLOWLIST = _parse_allowlist(
@@ -2058,7 +2056,7 @@ async def _lifespan(application: FastAPI):
             also_stdlib=False,
         )
         _LOGGER.info(
-            "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%d presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s monitor_enabled=%s monitor_interval=%.0fs cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
+            "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%s presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s monitor_enabled=%s monitor_interval=%.0fs cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
             _LOG_PATH,
             db_path,
             articles_dir,

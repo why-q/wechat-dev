@@ -753,7 +753,9 @@ def _render_case_controls(
         )
         body = _render_case_thread(case)
         if can_reply:
-            body += _render_reply_form(safe_id, state_inputs, quota, can_draft_preset=can_draft_preset)
+            # No retained reader event was visible in this case-only composer.
+            snapshot_input = '<input type="hidden" name="reader_event_snapshot" value="0">'
+            body += _render_reply_form(safe_id, state_inputs + snapshot_input, quota, can_draft_preset=can_draft_preset)
         reply_trigger, reply_dialog = _inbox_operation(key, "reply", "回复" if can_reply else "留言详情", body)
         if not can_reply:
             reply_trigger = ""

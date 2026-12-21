@@ -67,7 +67,7 @@ class SessionRowTests(unittest.TestCase):
         assert case is not None
         return case
 
-    def test_previous_batch_retains_readonly_draft_and_unanswered_state(self) -> None:
+    def test_session_reply_covers_previous_batch_without_enabling_its_draft(self) -> None:
         first = self.ingest("哪里可以充电？<原文>")
         second = self.ingest("自习区有插座吗？")
         self.assertEqual(first.batch.batch_id, second.batch.batch_id)
@@ -77,15 +77,15 @@ class SessionRowTests(unittest.TestCase):
         latest = self.new_batch("手机可以联网吗？")
         self.reply("staff_dashboard_reply", latest.seq, "手机可以联网。")
 
-        html = render_inbox(self.store, can_reply=True, can_ignore=True, inbox_filter="hide_replied")
+        html = render_inbox(self.store, can_reply=True, can_ignore=True)
         self.assertEqual(_row_seqs(html), [latest.seq])
         self.assertIn('data-inbox-total="1"', html)
         attrs = _row_attrs(html, latest.seq)
-        for attr in ('data-handled="0"', 'data-auto-handled="0"', 'data-staff-replied="0"', 'data-ignored="0"'):
+        for attr in ('data-handled="1"', 'data-auto-handled="0"', 'data-staff-replied="1"', 'data-ignored="0"'):
             self.assertIn(attr, attrs)
         self.assertIn("会话 3 条消息", html)
-        self.assertRegex(html, r'<div class="inbox-session-meta">[^\n]*>未回复</span>')
-        self.assertIn("馆员已回复", html)
+        self.assertRegex(html, r'<div class="inbox-session-meta">[^\n]*>馆员已回复</span>')
+        self.assertEqual(_row_seqs(render_inbox(self.store, inbox_filter="hide_replied")), [])
         previous = html.split('<details class="queue-details inbox-previous-batches"', 1)[1]
         self.assertNotIn('data-session-batch-seq=', previous)
         self.assertNotIn('data-batch-seqs=', previous)
@@ -135,7 +135,7 @@ class SessionRowTests(unittest.TestCase):
         self.assertIn('data-handled="1"', attrs)
         self.assertIn('data-auto-handled="0"', attrs)
         self.assertIn('data-auto-replied="0"', attrs)
-        self.assertIn('data-staff-replied="0"', attrs)
+        self.assertIn('data-staff-replied="1"', attrs)
         self.assertEqual(_row_seqs(render_inbox(self.store, inbox_filter="hide_replied")), [])
 
         self.reply("preset_exact", latest.batch.batch_id, "使用图书馆网站。")
