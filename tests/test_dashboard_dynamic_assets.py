@@ -1940,6 +1940,33 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertEqual(len(self.rebuild_calls), 1)
         self.assertIsNotNone(self.rebuild_calls[0]["restore_generation"])
 
+    def test_restore_preserves_exact_asset_limits_for_next_backup(self) -> None:
+        from support_backend.dashboard_backup import MAX_UPLOAD_FILE_BYTES, _MAX_BACKUP_ASSETS_TOTAL_BYTES
+
+        def backup() -> bytes:
+            response = self._backup_assets()
+            self.assertEqual(response.status_code, 200)
+            return response.body
+
+        seed = self.runtime_root / ".seed-state.json"
+        compact = json.dumps(json.loads(seed.read_bytes()), separators=(",", ":")).encode()
+        seed.write_bytes(compact)
+        with zipfile.ZipFile(io.BytesIO(backup())) as archive:
+            used = json.loads(archive.read("backup-manifest.json"))["asset_total_bytes"]
+        remaining = _MAX_BACKUP_ASSETS_TOTAL_BYTES - used
+        block = b"a" * MAX_UPLOAD_FILE_BYTES
+        for offset in range(0, remaining, len(block)):
+            (self.dynamic_corpus_dir / f"9. {offset}.md").write_bytes(block[:remaining - offset])
+        exact = backup()
+        largest = self.dynamic_corpus_dir / "9. 0.md"
+        largest.unlink()
+        self.assertIn("result=history-restored", self._restore_backup(exact))
+        self.assertEqual(largest.read_bytes(), block)
+        self.assertEqual(seed.read_bytes(), compact)
+        with zipfile.ZipFile(io.BytesIO(backup())) as archive:
+            manifest = json.loads(archive.read("backup-manifest.json"))
+            self.assertEqual(manifest["asset_total_bytes"], _MAX_BACKUP_ASSETS_TOTAL_BYTES)
+
     def test_corpus_edits_wait_for_restore_snapshot_and_publish_or_rollback(self) -> None:
         archived = "9. Archived.md"
         markdown = "# Handbook\n\nA guide to library services.\n"

@@ -472,8 +472,6 @@ def extract_backup_upload(
             assets_total_bytes = 0
             for rel_key, ainfo in asset_infos.items():
                 remaining_asset_budget = _MAX_BACKUP_ASSETS_TOTAL_BYTES - assets_total_bytes
-                if remaining_asset_budget <= 0:
-                    raise ValueError("backup_too_large")
                 max_entry = 64 * 1024 if rel_key == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
                 per_file_cap = min(max_entry, remaining_asset_budget)
                 raw_asset = _read_zip_member_bounded(zf, ainfo, max_bytes=per_file_cap)
@@ -510,7 +508,7 @@ def extract_backup_upload(
 def validate_backup_assets(
     extracted_assets: Mapping[str, bytes],
 ) -> tuple[dict[str, dict[str, str]], str | None]:
-    """Validate and normalize extracted backup assets before any live state is mutated."""
+    """Validate assets without changing the bytes counted in the backup manifest."""
     if not extracted_assets:
         return {}, None
 
@@ -523,7 +521,7 @@ def validate_backup_assets(
             parsed = json.loads(text)
             if not isinstance(parsed, dict):
                 raise ValueError("invalid_backup_assets")
-            seed_state_text = json.dumps(parsed, ensure_ascii=False, indent=2) + "\n"
+            seed_state_text = text
             continue
         if "/" not in rel_key:
             raise ValueError("unsafe_assets_zip_path")
@@ -576,7 +574,6 @@ def validate_backup_assets(
                 intent_splits.setdefault(item.intent_group, set()).add(item.split)
             if any(len(splits) > 1 for splits in intent_splits.values()):
                 raise ValueError("invalid_backup_assets")
-        normalized_text = text if (not text or text.endswith("\n")) else (text + "\n")
-        by_category.setdefault(cat, {})[leaf] = normalized_text
+        by_category.setdefault(cat, {})[leaf] = text
 
     return by_category, seed_state_text

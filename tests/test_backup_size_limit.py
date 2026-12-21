@@ -28,6 +28,23 @@ class BackupSizeLimitTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_empty_case_bank_can_follow_assets_at_total_byte_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "0. guide.md").write_bytes(b"guide")
+            (root / "cases.jsonl").write_bytes(b"")
+            with (
+                SupportStore(root / "history.sqlite") as store,
+                patch.object(dashboard_backup, "_MAX_BACKUP_ASSETS_TOTAL_BYTES", 5),
+            ):
+                payload, *_ = dashboard_backup.build_history_backup_zip(
+                    store, relay_store=None, operator="admin", now_epoch=0,
+                    include_assets=True, asset_dirs={"corpus": root, "eval": root},
+                )
+                extracted = {}
+                dashboard_backup.extract_backup_upload("backup.zip", payload, root, extracted_assets=extracted)
+            self.assertEqual(extracted, {"corpus/0. guide.md": b"guide", "eval/cases.jsonl": b""})
+
     def test_export_accepts_exact_limit_and_keeps_unlimited_internal_backup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
