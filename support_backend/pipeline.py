@@ -1584,27 +1584,12 @@ class SupportPipeline:
         if outcome.route_stage != "ready_for_triage" or not outcome.batch.reader_id:
             return
         epoch = self.store.maintenance_epoch if expected_epoch is None else expected_epoch
-        create_case = getattr(self.store, "create_staff_case", None)
-        if not callable(create_case):
-            return
         try:
-            get_batch = getattr(self.store, "get_batch", None)
-            if callable(get_batch):
-                latest = await asyncio.to_thread(get_batch, outcome.batch.batch_id)
-                if latest is not None and (
-                    latest.staff_case_id is not None or latest.generation != outcome.batch.generation
-                ):
-                    return
-            if self.store.has_triage_reply(outcome.batch.batch_id):
-                return
             merged_text = (outcome.batch.merged_text or "").strip()
             summary = merged_text[:120] or "自动分流异常待人工核查"
             source_seq = outcome.event_seqs[-1] if outcome.event_seqs else None
-            already_managed = source_seq is not None and await asyncio.to_thread(
-                self.store.session_has_human_case, outcome.batch.account_id, outcome.batch.reader_id, source_seq,
-            )
             created_case = await asyncio.to_thread(
-                create_case,
+                self.store.create_staff_case,
                 account_id=outcome.batch.account_id,
                 reader_id=outcome.batch.reader_id,
                 summary=summary,
@@ -1613,14 +1598,19 @@ class SupportPipeline:
                 source_event_seq=source_seq,
                 case_kind="staff_todo",
                 expected_maintenance_epoch=epoch,
+                expected_batch_generation=outcome.batch.generation,
             )
-            if created_case is None or already_managed:
+            if created_case is None:
                 return
             created_case_id = created_case.case_id
             try:
                 from .responder import FALLBACK_TEMPLATE_REPLY
 
                 account_id, reader_id = outcome.batch.account_id, outcome.batch.reader_id
+                if source_seq is not None and await asyncio.to_thread(
+                    self.store.session_has_human_case, account_id, reader_id, source_seq, exclude_case_id=created_case_id,
+                ):
+                    return
                 kind = "fallback_tier2_error"
                 content = self._resolve_template_reply("fallback", FALLBACK_TEMPLATE_REPLY)
                 run_id = None

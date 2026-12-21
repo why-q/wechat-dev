@@ -3455,14 +3455,38 @@ class SupportStore:
         case_kind: str = "staff_todo",
         now_epoch: float | None = None,
         expected_maintenance_epoch: int | None = None,
+        expected_batch_generation: int | None = None,
     ) -> StaffCaseSnapshot | None:
-        """Create an open staff case unless its expected history epoch is stale."""
+        """Create an open staff case, optionally only for a batch still awaiting triage."""
         with self._lock:
             if expected_maintenance_epoch is not None and self._maintenance_epoch != expected_maintenance_epoch:
                 return None
-            now_val = float(self._clock() if now_epoch is None else now_epoch)
-            now_utc = _utc_iso(now_val)
             with self._conn:
+                if expected_batch_generation is not None:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                now_val = float(self._clock() if now_epoch is None else now_epoch)
+                if expected_batch_generation is not None:
+                    batch = self._conn.execute(
+                        f"""SELECT mb.batch_id, mb.account_id, mb.reader_id, mb.last_received_at_epoch
+                            FROM merge_batches AS mb
+                            WHERE mb.batch_id = ? AND mb.account_id = ? AND mb.reader_id = ? AND mb.generation = ?
+                              AND mb.staff_case_id IS NULL
+                              AND ((mb.status = 'flushed' AND mb.route_stage = 'ready_for_triage')
+                                   OR (mb.status = 'processing' AND mb.route_stage IN ('pending', 'supplement_timeout')))
+                              AND NOT {_BATCH_HAS_COMPLETION_RECORD_SQL}
+                              AND EXISTS (SELECT 1 FROM inbound_events WHERE seq = ? AND batch_id = mb.batch_id)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM batch_messages AS bm JOIN inbound_events AS ie ON ie.seq = bm.event_seq
+                                  WHERE bm.batch_id = mb.batch_id AND (
+                                      ie.staff_case_id IS NOT NULL OR ie.feedback_id IS NOT NULL
+                                      OR ie.ignored_at_epoch IS NOT NULL OR ie.expires_at_epoch <= ?
+                                  )
+                              )""",
+                        (source_batch_id, account_id or "default", reader_id, expected_batch_generation,
+                         source_event_seq, now_val),
+                    ).fetchone()
+                    if batch is None or self._active_batch_has_confirmed_reply_locked(batch):
+                        return None
                 case_id = self._create_staff_case_locked(
                     account_id=account_id,
                     reader_id=reader_id,
@@ -3472,7 +3496,7 @@ class SupportStore:
                     source_event_seq=source_event_seq,
                     case_kind=case_kind,
                     now_val=now_val,
-                    now_utc=now_utc,
+                    now_utc=_utc_iso(now_val),
                 )
             row = self._conn.execute("SELECT * FROM staff_cases WHERE case_id = ?", (case_id,)).fetchone()
             assert row is not None
