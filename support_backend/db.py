@@ -2741,7 +2741,7 @@ class SupportStore:
         now_utc = _utc_iso(now_epoch)
         existing_note = str(row["resolution_note"] or "").strip()
         final_note = existing_note or "读者已确认收到回复，系统自动结案"
-        self._conn.execute(
+        cursor = self._conn.execute(
             """
             UPDATE staff_cases
             SET status = 'closed',
@@ -2750,10 +2750,12 @@ class SupportStore:
                 updated_at_epoch = ?,
                 updated_at_utc = ?,
                 resolution_note = ?
-            WHERE case_id = ?
+            WHERE case_id = ? AND case_kind <> 'emergency'
             """,
             (now_utc, now_epoch, now_utc, final_note, case_id),
         )
+        if not cursor.rowcount:
+            return None
         if ack_text.strip():
             self._conn.execute(
                 """
@@ -3888,14 +3890,15 @@ class SupportStore:
         source_event_seq: int | None = None,
         now_epoch: float | None = None,
     ) -> StaffCaseSnapshot | None:
-        """Auto-close an active (`open` or `replied`) case after decision-model confirms natural-language reader ack."""
+        """Auto-close an active non-emergency case after decision-model confirms natural-language reader ack."""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
             row = self._conn.execute(
                 """SELECT case_id, resolution_note FROM staff_cases WHERE case_id = ?
-                   AND status IN ('open', 'replied') AND NOT (needs_campus = 1 AND campus IS NULL)""",
+                   AND status IN ('open', 'replied') AND case_kind <> 'emergency'
+                   AND NOT (needs_campus = 1 AND campus IS NULL)""",
                 (case_id,),
             ).fetchone()
             if row is None:
@@ -3914,7 +3917,7 @@ class SupportStore:
                         updated_at_utc = ?,
                         resolution_note = ?
                     WHERE case_id = ? AND status IN ('open', 'replied')
-                      AND NOT (needs_campus = 1 AND campus IS NULL)
+                      AND case_kind <> 'emergency' AND NOT (needs_campus = 1 AND campus IS NULL)
                     """,
                     (now_utc, now_val, now_utc, final_note, case_id),
                 )
@@ -7315,7 +7318,8 @@ class SupportStore:
             elif plan.close_case_on_ack and plan.target_staff_case_id is not None and reader_id:
                 case = self._conn.execute(
                     """SELECT resolution_note FROM staff_cases WHERE case_id = ?
-                       AND status IN ('open', 'replied') AND NOT (needs_campus = 1 AND campus IS NULL)""",
+                       AND status IN ('open', 'replied') AND case_kind <> 'emergency'
+                       AND NOT (needs_campus = 1 AND campus IS NULL)""",
                     (plan.target_staff_case_id,),
                 ).fetchone()
                 if case is None:
@@ -7326,7 +7330,7 @@ class SupportStore:
                         """UPDATE staff_cases SET status = 'closed', closed_at_utc = ?,
                                closed_by = 'auto:reader_ack', updated_at_epoch = ?, updated_at_utc = ?,
                                resolution_note = ? WHERE case_id = ? AND status IN ('open', 'replied')
-                               AND NOT (needs_campus = 1 AND campus IS NULL)""",
+                               AND case_kind <> 'emergency' AND NOT (needs_campus = 1 AND campus IS NULL)""",
                         (now_utc, now_val, now_utc,
                          str(case["resolution_note"] or '').strip() or "读者已确认问题解决，系统自动结案",
                          plan.target_staff_case_id),

@@ -211,3 +211,81 @@ class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
                 feedback = self.ingest("反馈：建议增加自习插座", reader=reader)
                 self.assertEqual(feedback.filter_decision.category, "feedback")
                 self.assertTrue(feedback.pending_direct_reply)
+
+    def test_short_ack_closes_only_non_emergency_replied_case(self):
+        for kind in ("emergency", "staff_todo"):
+            for text in ("谢谢老师", "收到，明白了"):
+                with self.subTest(kind=kind, text=text):
+                    reader = f"{kind}-{text}"
+                    case = self.store.create_staff_case(
+                        account_id="library", reader_id=reader, summary="四楼现场故障", case_kind=kind,
+                    )
+                    self.store.mark_staff_case_replied(case.case_id, "馆员正在处理。")
+                    ack = self.ingest(text, reader=reader)
+                    self.assertIsNone(ack.batch)
+                    self.assertEqual(ack.staff_case_id, case.case_id if kind == "staff_todo" else None)
+                    self.assertEqual(
+                        self.store.get_staff_case_target(case.case_id)["status"],
+                        "replied" if kind == "emergency" else "closed",
+                    )
+
+    async def test_semantic_ack_retains_emergency_case_and_followup(self):
+        from support_backend.decision_client import DecisionAnswer
+
+        decision = Mock()
+        self.responder.decision_client = decision
+        for kind in ("emergency", "staff_todo"):
+            for status in ("open", "replied"):
+                with self.subTest(kind=kind, status=status):
+                    reader = f"{kind}-{status}"
+                    case = self.store.create_staff_case(
+                        account_id="library", reader_id=reader, summary="四楼现场故障", case_kind=kind,
+                    )
+                    if status == "replied":
+                        self.store.mark_staff_case_replied(case.case_id, "馆员正在处理。")
+                    answers = {
+                        "route": DecisionAnswer(choice="unknown", confidence=0.95),
+                        "case_relation": DecisionAnswer(choice="same_case_ack", confidence=0.95),
+                    }
+                    decision.evaluate.return_value = (answers, 15)
+                    ack = self.question("已经按老师说的处理好了，不用麻烦您了", reader=reader)
+                    plan = await self.route(ack)
+                    self.assertEqual(plan.target_staff_case_id, case.case_id)
+                    self.assertEqual(plan.close_case_on_ack, kind == "staff_todo")
+                    self.assertEqual(
+                        self.store.get_staff_case_target(case.case_id)["status"],
+                        status if kind == "emergency" else "closed",
+                    )
+                    if kind == "emergency":
+                        self.assertEqual(self.store.list_triage_runs(limit=1)[0]["stage_path"], "decision_case_ack_not_closed")
+                        logs = self.store.query_system_logs(seq=ack.event_seqs[-1], limit=50)["items"]
+                        self.assertFalse(any(log.event == "case.transition" for log in logs))
+                        decision.evaluate.return_value = ({
+                            **answers,
+                            "case_relation": DecisionAnswer(choice="same_case_followup", confidence=0.95),
+                        }, 15)
+                        followup = await self.route(self.question("馆员什么时候到四楼看看？", reader=reader))
+                        self.assertTrue(followup.append_to_staff_case)
+                        self.assertEqual(followup.target_staff_case_id, case.case_id)
+                        self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], "open")
+        self.assertEqual(self.sent, [])
+        self.knowledge.query.assert_not_called()
+
+    def test_direct_ack_writes_do_not_close_emergency_cases(self):
+        for status in ("open", "replied"):
+            with self.subTest(status=status):
+                case = self.store.create_staff_case(
+                    account_id="library", reader_id=status, summary="四楼现场故障", case_kind="emergency",
+                )
+                if status == "replied":
+                    self.store.mark_staff_case_replied(case.case_id, "馆员正在处理。")
+                self.assertIsNone(self.store.close_replied_staff_case_on_ack(case.case_id, ack_text="谢谢"))
+                self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], status)
+                ack = self.question("已经按老师说的处理好了，不用麻烦您了", reader=status)
+                committed = self.commit(ack, TriagePlan(
+                    stage_path="decision_case_ack_close", clarified_already=False, combined_question=ack.batch.merged_text,
+                    trigger_kind="case_ack_close", target_staff_case_id=case.case_id, close_case_on_ack=True,
+                ))
+                self.assertTrue(committed["ack_close_skipped"])
+                self.assertEqual(committed["stage_path"], "decision_case_ack_not_closed")
+                self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], status)

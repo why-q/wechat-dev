@@ -1038,7 +1038,7 @@ class SupportResponder:
                     and rel_conf_ok
                     and active_status in ("open", "replied", "closed")
                 ):
-                    dest = "工单致谢结案"
+                    dest = "紧急工单致谢（不自动结案）" if active_case.get("case_kind") == "emergency" else "工单致谢结案"
                 elif (
                     active_case is not None
                     and case_relation == "same_case_followup"
@@ -1268,20 +1268,23 @@ class SupportResponder:
         if active_case is not None and case_relation:
             active_case_id = int(active_case["case_id"])
             if case_relation == "same_case_ack" and rel_conf_ok and active_status in ("open", "replied", "closed"):
+                emergency_case = active_case.get("case_kind") == "emergency"
+                stage_path = "decision_case_ack_not_closed" if emergency_case else "decision_case_ack_close"
                 await write_log_async(
                     log_info,
                     "responder",
                     "triage.routed",
+                    f"读者致谢确认，紧急工单 #{active_case_id} 不自动结案" if emergency_case else
                     f"读者致谢确认，准备检查工单 #{active_case_id} 是否可以结案",
-                    flow_stage="智能分诊 → 检查工单结案",
+                    flow_stage="智能分诊 → 紧急工单致谢（不自动结案）" if emergency_case else "智能分诊 → 检查工单结案",
                     seq=source_seq,
                     batch_id=batch_id,
                     case_id=active_case_id,
-                    detail={"stage_path": "decision_case_ack_close", "active_status": active_status},
+                    detail={"stage_path": stage_path, "active_status": active_status},
                     store=self.store,
                 )
                 return TriagePlan(
-                    stage_path="decision_case_ack_close",
+                    stage_path=stage_path,
                     clarified_already=clarified_already,
                     combined_question=merged_text,
                     reply_text="",
@@ -1292,7 +1295,7 @@ class SupportResponder:
                     decision_duration_ms=decision_duration_ms,
                     consume_clarification=clarified_already,
                     target_staff_case_id=active_case_id,
-                    close_case_on_ack=(active_status in ("open", "replied")),
+                    close_case_on_ack=(not emergency_case and active_status in ("open", "replied")),
                 )
             if case_relation == "same_case_followup" and rel_conf_ok:
                 await write_log_async(
