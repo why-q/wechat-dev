@@ -437,25 +437,31 @@ def stage_asset_restore(
         with os.fdopen(fd, "wb") as state_file:
             with ZipFile(state_file, "w") as archive:
                 remaining_bytes, remaining_files = max_bytes, max_files
+                # Only markers published outside the root have a separate per-directory budget.
+                external_seed_paths = set(_selected_paths(seed_targets.keys() - {"root"}, target_dirs).values())
+                saved_seed_paths = {str(db_path.parent.resolve())}
 
-                def snapshot_file(path: Path, member: str) -> None:
+                def snapshot_file(path: Path, member: str, *, external_marker: bool = False) -> None:
                     nonlocal remaining_bytes, remaining_files
-                    if remaining_files <= 0:
+                    if not external_marker and remaining_files <= 0:
                         raise ValueError("backup_too_large")
+                    limit = MAX_SEED_STATE_BYTES if external_marker else remaining_bytes
                     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                     with os.fdopen(fd, "rb") as source:
                         info = os.fstat(source.fileno())
                         if not stat.S_ISREG(info.st_mode):
                             raise OSError("unsafe_asset_path")
-                        if info.st_size > remaining_bytes:
+                        if info.st_size > limit:
                             raise ValueError("backup_too_large")
                         with archive.open(member, "w") as snapshot:
-                            while chunk := source.read(min(64 * 1024, remaining_bytes + 1)):
-                                remaining_bytes -= len(chunk)
-                                if remaining_bytes < 0:
+                            while chunk := source.read(min(64 * 1024, limit + 1)):
+                                limit -= len(chunk)
+                                if limit < 0:
                                     raise ValueError("backup_too_large")
                                 snapshot.write(chunk)
-                    remaining_files -= 1
+                    if not external_marker:
+                        remaining_bytes -= archive.getinfo(member).file_size
+                        remaining_files -= 1
 
                 previous = {}
                 for cat in by_category:
@@ -465,6 +471,7 @@ def stage_asset_restore(
                     _reject_asset_directory_symlink(directory)
                     names = []
                     if directory.is_dir():
+                        directory_key = str(directory.resolve())
                         with os.scandir(directory) as entries:
                             for entry in entries:
                                 managed = is_backup_asset_file(cat, entry.name)
@@ -473,13 +480,22 @@ def stage_asset_restore(
                                     entry.is_symlink() or (not managed and entry.is_file(follow_symlinks=False))
                                 ):
                                     raise ValueError("unsafe_assets_zip_path")
-                                if entry.name != SEED_STATE_FILENAME and not managed:
+                                marker = entry.name == SEED_STATE_FILENAME
+                                if marker:
+                                    if directory_key in saved_seed_paths:
+                                        continue
+                                elif not managed:
                                     continue
                                 if entry.is_symlink() and entry.name in by_category[cat]:
                                     raise ValueError("unsafe_assets_zip_path")
                                 if entry.is_file(follow_symlinks=False):
-                                    snapshot_file(Path(entry.path), f"previous/{cat}/{len(names)}")
+                                    snapshot_file(
+                                        Path(entry.path), f"previous/{cat}/{len(names)}",
+                                        external_marker=marker and directory_key in external_seed_paths,
+                                    )
                                     names.append(entry.name)
+                                    if marker:
+                                        saved_seed_paths.add(directory_key)
                     previous[cat] = (directory.exists(), names)
                 seed_path = db_path.parent / SEED_STATE_FILENAME
                 if not seed_path.is_symlink() and seed_path.is_file():
@@ -558,6 +574,8 @@ def _restore_previous_assets(
 ) -> None:
     if previous.keys() - paths.keys():
         raise OSError("invalid_history_asset_restore_journal")
+    seed_paths = {paths[cat] for cat, (_, names) in previous.items() if SEED_STATE_FILENAME in names}
+    seed_paths.add(str(runtime_root.resolve()))
     for cat, (existed, names) in previous.items():
         directory = target_dirs.get(cat)
         if directory is None:
@@ -568,9 +586,13 @@ def _restore_previous_assets(
             for path in directory.iterdir():
                 if path.is_symlink() or not path.is_file():
                     continue
-                if path.name == SEED_STATE_FILENAME or is_backup_asset_file(cat, path.name):
-                    if path.name not in members:
-                        path.unlink(missing_ok=True)
+                if path.name == SEED_STATE_FILENAME:
+                    if paths[cat] in seed_paths:
+                        continue
+                elif not is_backup_asset_file(cat, path.name):
+                    continue
+                if path.name not in members:
+                    path.unlink(missing_ok=True)
         if members:
             _ensure_asset_directory(directory)
         for name, member in members.items():

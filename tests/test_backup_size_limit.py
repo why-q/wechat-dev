@@ -1,6 +1,7 @@
 """Reject oversized history downloads before copying the SQLite database."""
 
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -9,6 +10,14 @@ from unittest.mock import Mock, patch
 
 from support_backend import SupportStore
 from support_backend import dashboard_backup
+from support_backend.asset_restore import (
+    MAX_SEED_STATE_BYTES,
+    finish_asset_restore,
+    mark_asset_restore_rollback,
+    restore_backup_asset_targets,
+    stage_asset_restore,
+    write_validated_backup_assets,
+)
 
 
 class BackupSizeLimitTests(unittest.TestCase):
@@ -54,6 +63,87 @@ class BackupSizeLimitTests(unittest.TestCase):
             self.assertEqual(extracted, {
                 "corpus/0. guide.md": b"guide", "eval/cases.jsonl": b"", ".seed-state.json": seed,
             })
+
+    def test_exact_limit_backup_restores_and_rolls_back_external_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root, shared, presets = (base / name for name in ("runtime", "shared", "presets"))
+            for path in (root, shared, presets):
+                path.mkdir()
+            dirs = {
+                "corpus": shared, "eval": shared, "presets": presets, "templates": root, "runtime_root": root,
+            }
+            root_seed, shared_seed, preset_seed = (path / ".seed-state.json" for path in (root, shared, presets))
+            guide = shared / "0. guide.md"
+            assets = {
+                guide: b"# Backup\n",
+                shared / "cases.jsonl": b"",
+                presets / "1. hours.md": b"# Opening hours\n\nWeekdays\n",
+                root_seed: (b'{"source":"backup","seeded_categories":{"corpus":{"seeded":true},'
+                            b'"eval":{"seeded":true},"presets":{"seeded":true},"templates":{"seeded":true}}}'),
+            }
+            markers = {
+                shared_seed: b'{ "source": "local" }\n',
+                preset_seed: b'{"seeded_categories":{"presets":{"seeded":true}}}'.ljust(MAX_SEED_STATE_BYTES),
+            }
+            for path, content in (assets | markers).items():
+                path.write_bytes(content)
+            max_bytes, max_files = sum(map(len, assets.values())), len(assets)
+            with (
+                SupportStore(root / "history.sqlite") as store,
+                patch.object(dashboard_backup, "_MAX_BACKUP_ASSETS_TOTAL_BYTES", max_bytes),
+                patch.object(dashboard_backup, "_MAX_BACKUP_ASSET_FILES", max_files),
+            ):
+                payload, *_ = dashboard_backup.build_history_backup_zip(
+                    store, relay_store=None, operator="admin", now_epoch=0,
+                    include_assets=True, asset_dirs=dirs,
+                )
+                extracted = {}
+                empty_categories = set()
+                dashboard_backup.extract_backup_upload(
+                    "backup.zip", payload, base, extracted_assets=extracted, empty_categories=empty_categories,
+                )
+                self.assertEqual((sum(map(len, extracted.values())), len(extracted)), (max_bytes, max_files))
+                self.assertEqual(empty_categories, {"templates"})
+                categories, seed = dashboard_backup.validate_backup_assets(
+                    extracted, target_dirs=dirs, empty_categories=empty_categories,
+                )
+                live = assets | markers | {
+                    guide: b"# Before\n",
+                    root_seed: assets[root_seed].replace(b'"backup"', b'"before"'),
+                }
+                for path in (guide, root_seed):
+                    path.write_bytes(live[path])
+                epoch = store.maintenance_epoch + 1
+                stage, targets = stage_asset_restore(
+                    store.db_path, epoch, categories, seed, dirs, max_bytes=max_bytes, max_files=max_files,
+                )
+                write_validated_backup_assets(categories, targets, target_dirs=dirs, runtime_root=root)
+                self.assertEqual({path: path.read_bytes() for path in assets}, assets)
+                self.assertEqual(set(json.loads(shared_seed.read_bytes())["seeded_categories"]), {"corpus", "eval"})
+                rollback = mark_asset_restore_rollback(stage)
+                restore_backup_asset_targets(rollback, dirs)
+                finish_asset_restore(rollback)
+                self.assertEqual({path: path.read_bytes() for path in live}, live)
+
+                for path, oversized in (
+                    (preset_seed, markers[preset_seed] + b" "),
+                    (guide, live[guide] + b" "),
+                    (root_seed, live[root_seed] + b" "),
+                    (shared / "9. extra.md", b""),
+                ):
+                    with self.subTest(path=path.name):
+                        path.write_bytes(oversized)
+                        with self.assertRaisesRegex(ValueError, "backup_too_large"):
+                            stage_asset_restore(
+                                store.db_path, epoch, categories, seed, dirs, max_bytes=max_bytes, max_files=max_files,
+                            )
+                        unchanged = live | {path: oversized}
+                        self.assertEqual({file: file.read_bytes() for file in unchanged}, unchanged)
+                        if path in live:
+                            path.write_bytes(live[path])
+                        else:
+                            path.unlink()
 
     def test_export_accepts_exact_limit_and_keeps_unlimited_internal_backup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
