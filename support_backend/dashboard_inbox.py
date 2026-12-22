@@ -1313,108 +1313,82 @@ def _batch_seqs(row: Mapping[str, Any]) -> str:
     return ",".join(str(member["seq"]) for member in members) if members else ""
 
 
-def _render_inbox_batch(
+def _render_inbox_session(
     row: Mapping[str, Any],
     *,
     can_reply: bool,
     can_ignore: bool,
     department: str | None,
     page_state: Mapping[str, Any],
-    session: bool = False,
 ) -> str:
     seq = _safe_int(row.get("seq"), 0)
     members = row.get("messages") or (row,)
     batch_seqs = _batch_seqs(row)
     action_state = dict(page_state, batch_seqs=batch_seqs)
     is_ignored = bool(row.get("ignored"))
-    previous_batches = row["previous_batches"] if session else ()
-    state_html = _render_inbox_state(row) if previous_batches or not session else ""
+    previous_batches = row["previous_batches"]
     auto_replies_html, has_sent_reply = _render_auto_replies(
-        row, can_reply=can_reply and session, department=department, **action_state,
+        row, can_reply=can_reply, department=department, **action_state,
     )
-    session_meta = cases_html = previous_html = ""
-    if session:
-        auto_replied = bool(row["session_auto_handled"] and not row["session_ignored"])
-        staff_replied = bool(row["session_handled"] and row["session_staff_replied"])
-        session_state = _render_session_state(row, auto_replied=auto_replied, staff_replied=staff_replied)
-        if previous_batches:
-            state_html = '<span class="inbox-batch-label">最新批次</span>' + (
-                "" if has_sent_reply and not is_ignored else state_html
-            )
-        else:
-            state_html = "" if has_sent_reply and auto_replied and not is_ignored else session_state
-        emergency = any(case["case_kind"] == "emergency" and case["status"] == "open" for case in row["session_cases"])
-        if not emergency:
-            emergency = any(
-                member["filter_category"] == "emergency" and member["resolved_case_id"] is None
-                and not (member["ignored"] or member["auto_replied"] or member["staff_replied"])
-                for batch in (*previous_batches, row)
-                for member in batch.get("messages") or (batch,)
-            )
-        urgent_html = '<span class="badge urgent">紧急事项待处理</span>' if emergency else ""
-        activity_short, activity_full = _format_utc8_pair(row["session_activity"])
-        session_meta = (
-            '<div class="inbox-session-meta">'
-            f'<span class="inbox-session-count">会话 {row["session_message_count"]} 条消息</span>'
-            f'{session_state if previous_batches else ""}{urgent_html}'
-            f'<time class="inbox-time" datetime="{escape_html(row["session_activity"])}" '
-            f'title="最后交流 {escape_html(activity_full)}">最后交流 {escape_html(activity_short)}</time></div>'
-        )
-        cases_html = _render_session_cases(row)
-        if previous_batches:
-            older = "".join(_render_inbox_batch(
-                batch, can_reply=False, can_ignore=False,
-                department=department, page_state=page_state,
-            ) for batch in previous_batches)
-            previous_html = (
-                '<details class="queue-details inbox-previous-batches" '
-                f'data-inbox-toggle-key="previous-{row["session_seq"]}">'
-                f'<summary>查看更早消息（{len(previous_batches)} 批）</summary>{older}</details>'
-            )
+    auto_replied = bool(row["session_auto_handled"] and not row["session_ignored"])
+    staff_replied = bool(row["session_handled"] and row["session_staff_replied"])
+    session_state = _render_session_state(row, auto_replied=auto_replied, staff_replied=staff_replied)
+    if previous_batches:
+        state_html = '<span class="inbox-batch-label">最新批次</span>'
+        if not has_sent_reply or is_ignored:
+            state_html += _render_inbox_state(row)
     else:
-        if has_sent_reply and not is_ignored:
-            state_html = ""
-        badge = _case_badge(row.get("case_summary"))
-        if badge:
-            state_html += f'<span class="badge {badge["status_tone"]}">{escape_html(badge["status_label"])}</span>'
+        state_html = "" if has_sent_reply and auto_replied and not is_ignored else session_state
+    emergency = any(case["case_kind"] == "emergency" and case["status"] == "open" for case in row["session_cases"])
+    if not emergency:
+        emergency = any(
+            member["filter_category"] == "emergency" and member["resolved_case_id"] is None
+            and not (member["ignored"] or member["auto_replied"] or member["staff_replied"])
+            for batch in (*previous_batches, row)
+            for member in batch.get("messages") or (batch,)
+        )
+    urgent_html = '<span class="badge urgent">紧急事项待处理</span>' if emergency else ""
+    activity_short, activity_full = _format_utc8_pair(row["session_activity"])
+    session_meta = (
+        '<div class="inbox-session-meta">'
+        f'<span class="inbox-session-count">会话 {row["session_message_count"]} 条消息</span>'
+        f'{session_state if previous_batches else ""}{urgent_html}'
+        f'<time class="inbox-time" datetime="{escape_html(row["session_activity"])}" '
+        f'title="最后交流 {escape_html(activity_full)}">最后交流 {escape_html(activity_short)}</time></div>'
+    )
+    cases_html = _render_session_cases(row)
     state_html += auto_replies_html
     reply_logs_html = _render_staff_replies(row)
     feedback_id = _safe_int(row.get("feedback_id"), 0)
     if feedback_id > 0 and all(member.get("feedback_id") == feedback_id and _is_inbox_text_eligible(member) for member in members):
         state_html += f'<span class="badge good">已入反馈 #{feedback_id}</span>'
 
-    row_actions = ""
-    if session:
-        actions: list[tuple[str, str]] = []
-        if can_ignore:
-            if row["session_version"]:
-                actions.append(_render_inbox_ignore_control(row, page_state))
-            for batch in (row, *reversed(previous_batches)):
-                staff_control = _render_inbox_staff_control(batch, page_state)
-                if staff_control is not None:
-                    actions.append(staff_control)
-                    break
-        reply_trigger = ""
-        if can_reply and seq > 0:
-            raw_quota = row.get("reply_quota")
-            reply_trigger = _history_reply_trigger(seq, raw_quota if isinstance(raw_quota, Mapping) else None)
-        row_actions = _row_actions(seq, reply_trigger, actions)
+    actions: list[tuple[str, str]] = []
+    if can_ignore:
+        if row["session_version"]:
+            actions.append(_render_inbox_ignore_control(row, page_state))
+        for batch in (row, *reversed(previous_batches)):
+            staff_control = _render_inbox_staff_control(batch, page_state)
+            if staff_control is not None:
+                actions.append(staff_control)
+                break
+    reply_trigger = ""
+    if can_reply and seq > 0:
+        raw_quota = row.get("reply_quota")
+        reply_trigger = _history_reply_trigger(seq, raw_quota if isinstance(raw_quota, Mapping) else None)
+    row_actions = _row_actions(seq, reply_trigger, actions)
     message_html = "".join(_render_inbox_message(
-        member, int(member["seq"]), show_time=not session or bool(batch_seqs),
+        member, int(member["seq"]), show_time=bool(batch_seqs),
     ) for member in members)
-    if session or batch_seqs:
-        batch_count = (
-            f'<span class="badge muted inbox-message-count">本批 {len(members)} 条消息</span>'
-            if batch_seqs and (not session or previous_batches) else ""
-        )
-        message_html = (
-            '<div class="inbox-row-message inbox-row-message--group">'
-            f'{session_meta}{batch_count}{message_html}</div>'
-        )
+    batch_count = (
+        f'<span class="badge muted inbox-message-count">本批 {len(members)} 条消息</span>'
+        if batch_seqs and previous_batches else ""
+    )
+    message_html = (
+        '<div class="inbox-row-message inbox-row-message--group">'
+        f'{session_meta}{batch_count}{message_html}</div>'
+    )
     body = f'{message_html}<div class="inbox-state-group">{state_html}</div>{reply_logs_html}{row_actions}'
-    if not session:
-        row_cls = "case-row--compact inbox-session-batch" + (" case-row--ignored" if is_ignored else "")
-        return f'<div class="{row_cls}">{body}</div>'
 
     batch_attr = f' data-session-batch-seq="{seq}"'
     if batch_seqs:
@@ -1426,7 +1400,7 @@ def _render_inbox_batch(
         f'<li class="{row_cls}" id="inbox-{session_seq}" data-inbox-seq="{session_seq}"{batch_attr} '
         f'data-auto-replied="{int(auto_replied)}" data-staff-replied="{int(staff_replied)}" data-ignored="{int(ignored)}" '
         f'data-auto-handled="{int(row["session_auto_handled"])}" data-handled="{int(row["session_handled"])}">'
-        f'{body}{cases_html}{previous_html}</li>'
+        f'{body}{cases_html}</li>'
     )
 
 
@@ -1449,7 +1423,7 @@ def render_inbox(
     department: str | None = None,
     total_count: int | None = None,
 ) -> str:
-    """Render retained reader conversations with session controls and read-only older batches."""
+    """Render the latest batch and session controls for each retained conversation."""
     view = active_view if active_view in _VALID_VIEWS else "all"
     resolved_filter = normalize_inbox_filter(inbox_filter, hide_auto_replied=hide_auto_replied)
     safe_size = normalize_page_size(page_size)
@@ -1534,9 +1508,9 @@ def render_inbox(
         page_size=safe_size, inbox_page=current_page, cases_page=cases_page,
         emergency_page=emergency_page, closed_page=closed_page,
     )
-    items = [_render_inbox_batch(
+    items = [_render_inbox_session(
         row, can_reply=can_reply, can_ignore=can_ignore,
-        department=department, page_state=page_state, session=True,
+        department=department, page_state=page_state,
     ) for row in page_rows]
 
     paging = ""

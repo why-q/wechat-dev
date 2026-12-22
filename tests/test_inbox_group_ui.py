@@ -100,6 +100,19 @@ class InboxGroupUITests(unittest.TestCase):
     def test_history_reply_uses_latest_batch_and_feedback_remains_per_message(self) -> None:
         older = self.ingest("older", "更早的问题")
         self.store.flush_batch(older.batch.batch_id)
+        link_title, link_url = "图书馆借阅指南", "https://library.example/guide"
+        link = self.store.ingest_event(
+            {
+                "transport": "cloud", "msg_type": "link", "msg_id": "old-link",
+                "from_user": "reader", "to_user": "library", "content": link_title,
+                "title": link_title, "url": link_url,
+            },
+            classify_message("link"),
+        )
+        case = self.store.create_staff_case(
+            account_id="library", reader_id="reader", summary="旧链接工单", source_event_seq=link.seq,
+        )
+        self.now += 1
         first = self.ingest("first", "哪里可以充电？")
         latest = self.ingest("second", "自习区有插座吗？")
         self.assertNotEqual(older.batch.batch_id, latest.batch.batch_id)
@@ -112,16 +125,20 @@ class InboxGroupUITests(unittest.TestCase):
         group = _row(rendered, latest.seq)
         batch_seqs = re.search(r'data-batch-seqs="([^\"]+)"', group).group(1)
         self.assertEqual(batch_seqs, f"{first.seq},{latest.seq}")
+        self.assertRegex(group, rf'<button[^>]*data-inbox-history-seq="{latest.seq}"[^>]*>自习区有插座吗？</button>')
+        self.assertRegex(_row(rendered, single.seq), rf'<button[^>]*data-inbox-history-seq="{single.seq}"[^>]*>几点闭馆？</button>')
+        self.assertIn(f'data-inbox-history-seq="{link.seq}" data-session-case-link', group)
+        self.assertNotIn(link_url, group)
         histories = {
             str(seq): format_inbox_history_payload(
                 self.store.get_inbox_message_history(seq, include_actions=True, scope="session"),
                 can_reply=True, can_ignore=True,
             )
-            for seq in (older.seq, latest.seq, single_older.seq, single.seq)
+            for seq in (link.seq, latest.seq, single.seq)
         }
         harness = r"""
 const assert = require('node:assert/strict');
-const {script, histories, batchSeqs, latest, first, older, single, singleOlder} = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const {script, histories, batchSeqs, latest, first, older, single, singleOlder, link, linkTitle, linkUrl, caseId} = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 class El {
   constructor(tag) {
     this.tagName = tag.toUpperCase(); this.children = []; this.attrs = {}; this.listeners = {};
@@ -163,22 +180,25 @@ class El {
 }
 const body = new El('body'), inbox = body.appendChild(new El('div'));
 inbox.id = 'inbox';
-function row(seq, batch, previousSeq) {
+function row(seq, batch) {
   const li = inbox.appendChild(new El('li'));
   li.className = 'case-row case-row--compact'; li.setAttribute('data-inbox-seq', seq);
   li.setAttribute('data-session-batch-seq', seq);
   if (batch) li.setAttribute('data-batch-seqs', batch);
-  const reply = li.appendChild(new El('button'));
-  reply.setAttribute('data-inbox-history-seq', seq); reply.setAttribute('data-history-reply', '');
-  const details = li.appendChild(new El('details'));
-  details.className = 'inbox-previous-batches';
-  const preview = details.appendChild(new El('div'));
-  preview.className = 'case-row--compact inbox-session-batch';
-  const previous = preview.appendChild(new El('button'));
-  previous.setAttribute('data-inbox-history-seq', previousSeq);
-  return {reply, previous};
+  return li;
 }
-const group = row(latest, batchSeqs, older), standalone = row(single, '', singleOlder);
+function historyTrigger(row, seq) {
+  const button = row.appendChild(new El('button'));
+  button.setAttribute('data-inbox-history-seq', seq);
+  return button;
+}
+const group = row(latest, batchSeqs);
+const latestMessage = historyTrigger(group, latest);
+const reply = historyTrigger(group, latest);
+reply.setAttribute('data-history-reply', '');
+const caseLink = historyTrigger(group, link);
+caseLink.setAttribute('data-session-case-link', '');
+const standaloneMessage = historyTrigger(row(single), single);
 let tick, updates = [];
 const posts = [];
 global.document = {
@@ -201,7 +221,9 @@ global.window = {
       const items = updates.filter(item => item.seq > after);
       return Promise.resolve({ok: true, status: items.length ? 200 : 204, json: async () => ({anchor: latest, items})});
     }
-    const seq = url.split('/').at(-2);
+    const historyUrl = new URL(url, location.href);
+    assert.equal(historyUrl.search, '?scope=session');
+    const seq = historyUrl.pathname.split('/').at(-2);
     return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(histories[seq])});
   },
 };
@@ -231,36 +253,42 @@ function assertFeedbackActions(dlg, seqs) {
   }
 }
 (async () => {
-  let dlg = await open(group.reply);
+  let dlg = await open(latestMessage);
+  const originalBodies = ['更早的问题', linkTitle, '哪里可以充电？', '自习区有插座吗？'];
+  assert.deepEqual(dlg.querySelectorAll('.inbox-history-item-body').map(el => el.textContent), originalBodies);
+  assert.equal(dlg.querySelector('li.is-current').querySelector('.inbox-history-item-body').textContent, '自习区有插座吗？');
+  assert.equal(dlg.querySelector('a.msg-link-card').getAttribute('href'), linkUrl);
   assertFeedbackActions(dlg, [older, first, latest]);
   await submit(dlg);
   assert.equal(posts[0].url, `/dashboard/librarian/inbox/${latest}/reply`);
   assert.equal(posts[0].fields.batch_seqs, batchSeqs);
   assert.equal(posts[0].fields.reader_event_snapshot, String(latest));
   dlg.querySelector('.inbox-history-close').dispatch('click', {});
-  dlg = await open(group.previous);
+  dlg = await open(caseLink);
+  assert.match(dlg.querySelector('.inbox-history-foot-note').textContent, new RegExp(`^关联工单 #${caseId} ·`));
   assertFeedbackActions(dlg, [older, first, latest]);
   await submit(dlg);
   assert.equal(posts[1].url, `/dashboard/librarian/inbox/${latest}/reply`);
   assert.equal(posts[1].fields.batch_seqs, batchSeqs);
   assert.equal(posts[1].fields.reader_event_snapshot, String(latest));
   dlg.querySelector('.inbox-history-close').dispatch('click', {});
-  dlg = await open(standalone.previous);
+  dlg = await open(standaloneMessage);
   assertFeedbackActions(dlg, [singleOlder, single]);
   await submit(dlg);
   assert.equal(posts[2].url, `/dashboard/librarian/inbox/${single}/reply`);
   assert.equal(posts[2].fields.batch_seqs, undefined);
   assert.equal(posts[2].fields.reader_event_snapshot, String(single));
   dlg.querySelector('.inbox-history-close').dispatch('click', {});
-  dlg = await open(group.reply);
+  dlg = await open(reply);
   const text = dlg.querySelector('textarea');
-  text.value = '输入中的回复'; text.focus();
+  assert.equal(document.activeElement, text);
+  text.value = '输入中的回复';
   updates = [{role: 'reader', seq: 30, content: '手机呢？'}, {role: 'reader', seq: 31, content: '校外可以吗？'}];
   await tick(); await tick();
   assert.equal(dlg.querySelector('textarea'), text);
   assert.equal(document.activeElement, text);
   assert.equal(text.value, '输入中的回复');
-  assert.deepEqual(dlg.querySelectorAll('.inbox-history-item-body').map(el => el.textContent).slice(3), ['手机呢？', '校外可以吗？']);
+  assert.deepEqual(dlg.querySelectorAll('.inbox-history-item-body').map(el => el.textContent), [...originalBodies, '手机呢？', '校外可以吗？']);
   updates.push({role: 'reader', seq: 32, content: '还有一个问题'});
   await submit(dlg);
   assert.equal(posts[3].fields.reader_event_snapshot, '31');
@@ -275,6 +303,7 @@ function assertFeedbackActions(dlg, seqs) {
                 "script": _LIBRARIAN_TABS_SCRIPT, "histories": histories, "batchSeqs": batch_seqs,
                 "latest": latest.seq, "first": first.seq, "older": older.seq,
                 "single": single.seq, "singleOlder": single_older.seq,
+                "link": link.seq, "linkTitle": link_title, "linkUrl": link_url, "caseId": case.case_id,
             }),
             text=True, capture_output=True, check=True, timeout=10,
         )
@@ -330,7 +359,7 @@ function assertFeedbackActions(dlg, seqs) {
             permissions=(PERM_VIEW_WORKBENCH, PERM_CLOSE_CASE), department="",
         )
         client = self.enterContext(TestClient(app, base_url="https://dashboard.example"))
-        path = f"/dashboard/librarian/inbox/{latest.seq}/history"
+        path = f"/dashboard/librarian/inbox/{latest.seq}/history?scope=session"
 
         def items(username: str) -> list[dict]:
             response = client.get(path, auth=(username, f"{username}-test-password"))

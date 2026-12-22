@@ -2467,8 +2467,7 @@ textarea.form-control {
   color: var(--muted);
 }
 
-.inbox-session-cases,
-.inbox-previous-batches {
+.inbox-session-cases {
   grid-column: 1 / -1;
   min-width: 0;
   cursor: default;
@@ -2495,16 +2494,8 @@ button.inbox-session-case-label {
   color: var(--green);
 }
 
-.inbox-previous-batches[open] > summary,
 .inbox-session-cases[open] > summary {
   margin-bottom: 4px;
-}
-
-.inbox-session-batch {
-  grid-template-columns: minmax(0, 1fr);
-  border-top: 1px solid var(--rule);
-  padding-inline: 6px;
-  min-width: 0;
 }
 
 .case-row--compact > .inbox-state-group {

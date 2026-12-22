@@ -6,7 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from support_backend.dashboard_inbox import render_inbox
+from support_backend.dashboard_inbox import format_inbox_history_payload, render_inbox
 from support_backend.db import SupportStore
 from support_backend.filters import FilterDecision
 
@@ -86,15 +86,20 @@ class SessionRowTests(unittest.TestCase):
         self.assertIn("会话 3 条消息", html)
         self.assertRegex(html, r'<div class="inbox-session-meta">[^\n]*>馆员已回复</span>')
         self.assertEqual(_row_seqs(render_inbox(self.store, inbox_filter="hide_replied")), [])
-        previous = html.split('<details class="queue-details inbox-previous-batches"', 1)[1]
-        self.assertNotIn('data-session-batch-seq=', previous)
-        self.assertNotIn('data-batch-seqs=', previous)
-        self.assertIn("哪里可以充电？&lt;原文&gt;", previous)
-        self.assertIn("自习区有插座吗？", previous)
-        self.assertIn("旧批次参考草稿", previous)
-        self.assertIn(f'data-inbox-history-seq="{first.seq}"', previous)
-        self.assertIn(f'data-inbox-history-seq="{second.seq}"', previous)
-        self.assertNotIn('data-inbox-seq=', previous)
+        for hidden in ("查看更早消息", "哪里可以充电？", "自习区有插座吗？", "旧批次参考草稿"):
+            self.assertNotIn(hidden, html)
+        self.assertRegex(html, rf'<button[^>]*data-inbox-history-seq="{latest.seq}"[^>]*>手机可以联网吗？</button>')
+        history = format_inbox_history_payload(
+            self.store.get_inbox_message_history(latest.seq, scope="session"), can_reply=True,
+        )
+        self.assertEqual(
+            [(item["seq"], item["content"]) for item in history["items"] if item["role"] == "reader"],
+            [(first.seq, "哪里可以充电？<原文>"), (second.seq, "自习区有插座吗？"), (latest.seq, "手机可以联网吗？")],
+        )
+        self.assertEqual(
+            [(item["role"], item["status"], item["content"]) for item in history["items"] if item["role"] != "reader"],
+            [("staff", "sent", "手机可以联网。")],
+        )
 
         forms = _forms(html)
         old_prefix = f"/dashboard/librarian/inbox/{second.seq}/"
@@ -104,10 +109,7 @@ class SessionRowTests(unittest.TestCase):
         self.assertNotIn('name="batch_seqs"', forms[new_prefix + "ignore"])
         self.assertNotIn('name="batch_seqs"', forms[new_prefix + "to-staff"])
         self.assertNotIn(old_prefix + f"shadow/{draft_id}/send", html)
-        self.assertNotIn("data-fill-shadow", previous)
-        self.assertNotIn("<form", previous)
-        self.assertNotIn("inbox-row-actions", previous)
-        self.assertNotIn("data-history-reply", previous)
+        self.assertNotIn("data-fill-shadow", html)
         self.assertEqual(html.count("data-history-reply"), 1)
         self.assertIn(f'data-inbox-history-seq="{latest.seq}" data-history-reply', html)
         self.assertEqual(html.count('popovertarget="inbox-operations-'), 1)
@@ -126,9 +128,13 @@ class SessionRowTests(unittest.TestCase):
             self.assertIn('data-auto-handled="0"', attrs)
             self.assertIn('data-handled="0"', attrs)
             self.assertIn("未回复", html)
-            self.assertIn("智能客服已回复", html)
             self.assertNotIn("inbox-session-cases", html)
 
+        history = format_inbox_history_payload(self.store.get_inbox_message_history(latest.seq, scope="session"))
+        self.assertEqual(
+            [(item["status"], item["content"]) for item in history["items"] if item["role"] == "auto"],
+            [("sent", "您好！")],
+        )
         self.reply("staff_dashboard_reply", latest.seq, "请使用图书馆网站。")
         html = render_inbox(self.store, inbox_filter="unreplied")
         attrs = _row_attrs(html, latest.seq)
@@ -166,7 +172,13 @@ class SessionRowTests(unittest.TestCase):
         self.assertIn("技术部 · 已处理 · 等待读者", html)
         self.assertIn("流通部 · 已忽略", html)
         self.assertIn("本部门&lt;结案摘要&gt;", html)
-        self.assertIn("请尝试重新联网。", html)
+        history = format_inbox_history_payload(
+            self.store.get_inbox_message_history(latest.seq, department="circulation", scope="session"),
+        )
+        self.assertEqual(
+            [(item["status"], item["content"]) for item in history["items"] if item["role"] == "staff"],
+            [("sent", "请尝试重新联网。")],
+        )
         for hidden in ("不得泄露的部门摘要", "内部结案说明不展示", "内部转派理由不展示", "内部工单留言不展示", f"#{restricted.case_id}"):
             self.assertNotIn(hidden, html)
         self.assertCountEqual(
@@ -259,7 +271,7 @@ class SessionRowTests(unittest.TestCase):
         self.assertNotIn('name="batch_seqs"', forms[prefix + "restore"])
         self.assertNotIn('name="confirm"', forms[prefix + "restore"])
 
-    def test_readonly_previous_link_has_separate_history_and_external_link(self) -> None:
+    def test_readonly_session_history_preserves_older_link(self) -> None:
         title = "图书馆借阅指南"
         url = "https://library.example/guide"
         link = self.store.ingest_event(
@@ -276,10 +288,14 @@ class SessionRowTests(unittest.TestCase):
         latest = self.new_batch("指南里的续借方法还适用吗？")
         html = render_inbox(self.store, can_reply=False, can_ignore=False)
         self.assertEqual(_row_seqs(html), [latest.seq])
-        previous = html.split('<details class="queue-details inbox-previous-batches"', 1)[1]
-        self.assertRegex(previous, rf'<button[^>]*data-inbox-history-seq="{link.seq}"[^>]*>查看会话</button>')
-        self.assertIn(f'href="{url}"', previous)
-        self.assertNotIn('data-history-reply', previous)
+        self.assertRegex(html, rf'<button[^>]*data-inbox-history-seq="{latest.seq}"[^>]*>指南里的续借方法还适用吗？</button>')
+        self.assertNotIn(title, html)
+        self.assertNotIn(url, html)
+        self.assertNotIn('data-history-reply', html)
+        history = format_inbox_history_payload(self.store.get_inbox_message_history(latest.seq, scope="session"))
+        self.assertFalse(history["reply"]["permitted"])
+        self.assertEqual([item["seq"] for item in history["items"]], [link.seq, latest.seq])
+        self.assertEqual(history["items"][0]["link_meta"], {"url": url, "title": title, "description": ""})
 
     def test_activity_order_pagination_uses_full_sequence_snapshot(self) -> None:
         events = [self.new_batch(f"咨询 {i}", reader=f"reader-{i}") for i in range(6)]

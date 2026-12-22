@@ -1636,7 +1636,7 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertIn("论文查重怎么预约？", grouped)
                 self.assertEqual(grouped.count(f'data-inbox-toggle-key="auto-{ev_b2.seq}"'), 1)
 
-                # 4) Earlier and newer turns both retain their drafts behind one disclosure.
+                # 4) Each draft stays with its own turn; only the newest draft has a list disclosure.
                 now[0] += 30
                 ev_c1 = store.ingest_event(
                     {
@@ -1748,14 +1748,18 @@ class InboxProjectionTests(unittest.TestCase):
                 self.assertTrue(inbox_by_seq[ev_c1.seq]["staff_replied"])
                 self.assertTrue(inbox_by_seq[ev_c2.seq]["staff_replied"])
                 self.assertFalse(inbox_by_seq[ev_c3.seq]["staff_replied"])
+                self.assertEqual(
+                    [(reply["status"], reply["content"]) for reply in inbox_by_seq[ev_c1.seq]["auto_replies"]],
+                    [("shadow", "已转交馆员核查您的借阅记录。")],
+                )
+                self.assertEqual(inbox_by_seq[ev_c2.seq]["auto_replies"], [])
 
                 html_case = render_inbox(store, can_reply=True, active_view="inbox")
                 self.assertNotIn(f'data-inbox-seq="{ev_c1.seq}"', html_case)
                 conversation = _row_li(html_case, ev_c3.seq)
-                self.assertEqual(conversation.count(f'data-inbox-toggle-key="auto-{ev_c1.seq}"'), 1)
-                self.assertNotIn(f'data-inbox-toggle-key="auto-{ev_c2.seq}"', conversation)
-                self.assertEqual(conversation.count(f'data-inbox-toggle-key="auto-{ev_c3.seq}"'), 1)
-                self.assertEqual(conversation.count("已转交馆员核查您的借阅记录。"), 1)
+                disclosure = f'<details class="inbox-auto-reply-details" data-inbox-toggle-key="auto-{ev_c3.seq}">'
+                self.assertEqual(conversation.count(disclosure), 1)
+                self.assertNotIn("已转交馆员核查您的借阅记录。", conversation)
                 self.assertEqual(conversation.count("已补充转交馆员为您说明缴费流程。"), 1)
                 self.assertNotIn("inbox-shadow-collapsed", conversation)
             finally:
@@ -2794,13 +2798,28 @@ class InboxProjectionTests(unittest.TestCase):
                     client_ip="",
                 )
 
-                # One conversation, anchored at its last message, retains the earlier question's focus.
+                # The latest message opens the conversation; the earlier question lives in its history.
                 rendered = render_inbox(store)
                 self.assertEqual(_inbox_row_count(rendered), 1)
-                self.assertIn(f'data-inbox-seq="{ev_gray.seq}"', rendered)
+                row = _row_li(rendered, ev_gray.seq)
                 self.assertNotIn(secret_kw, rendered)
-                self.assertIn(f'data-inbox-history-seq="{ev_q.seq}"', rendered)
-                self.assertIn('aria-haspopup="dialog"', rendered)
+                self.assertNotIn("请问电子资源校外怎么访问？", row)
+                self.assertIn(f'data-inbox-history-seq="{ev_gray.seq}" aria-haspopup="dialog"', row)
+
+                session = _get(app, f"/dashboard/librarian/inbox/{ev_gray.seq}/history?scope=session", viewer_auth)
+                self.assertEqual(session.status_code, 200)
+                self.assertNotIn(secret_kw, session.text)
+                self.assertNotIn(secret_reader, session.text)
+                session_history = json.loads(session.text)
+                self.assertEqual(session_history["topic_kind"], "session")
+                self.assertEqual(
+                    [(item["seq"], item["content"], item["is_current"]) for item in session_history["items"]
+                     if item["role"] == "reader"],
+                    [
+                        (ev_q.seq, "请问电子资源校外怎么访问？<script>alert(1)</script>", False),
+                        (ev_gray.seq, "测试名单信息内容不展示", True),
+                    ],
+                )
 
                 # Auth & permission gates
                 self.assertEqual(_get(app, f"/dashboard/librarian/inbox/{ev_q.seq}/history").status_code, 401)
