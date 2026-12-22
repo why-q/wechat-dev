@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import io
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -23,6 +25,7 @@ from support_backend.asset_restore import stage_asset_restore
 from support_backend.dashboard import create_dashboard_router
 from support_backend.dashboard_backup import build_history_backup_zip
 from support_backend.db import SupportStore
+from support_backend.filters import FilterDecision
 from support_backend.responder import SupportResponder
 from tests.test_dashboard import _basic_auth
 from tests.test_history_restore_transaction import _write_asset_manifest
@@ -231,6 +234,56 @@ class CorpusRestoreIndexResumeTests(unittest.IsolatedAsyncioTestCase):
                 f"pending={(self.root / '.support.sqlite.corpus-index-request').read_text() if (self.root / '.support.sqlite.corpus-index-request').exists() else None}",
             )
             self._assert_live_index(app, _OLD_TEXT, _FIRST_TEXT)
+            self._assert_no_pending_rebuild()
+
+    async def test_cancelled_restore_still_rebuilds_live_index(self) -> None:
+        msg_id, content = "backup-message", "备份中的读者消息"
+        with SupportStore(self.root / "archive-source.sqlite") as source:
+            source.ingest_event(
+                {"to_user": "library", "from_user": "reader", "msg_type": "text", "msg_id": msg_id, "content": content},
+                FilterDecision(category="greeting", reason="test", normalized_text=content),
+            )
+            source.export_sqlite_backup(self.archive_db)
+
+        loop = asyncio.get_running_loop()
+        ready_to_finish = asyncio.Event()
+        allow_finish = threading.Event()
+        app = self._app()
+        async with relay_receiver._lifespan(app):
+            self._assert_live_index(app, _OLD_TEXT, _FIRST_TEXT)
+            relay_store = app.state.relay_store
+            finish_restore = relay_store.finish_history_restore
+
+            def pause_before_finish(epoch: int) -> None:
+                loop.call_soon_threadsafe(ready_to_finish.set)
+                if not allow_finish.wait(5.0):
+                    raise TimeoutError("test did not release the restore worker")
+                finish_restore(epoch)
+
+            with patch.object(relay_store, "finish_history_restore", pause_before_finish):
+                restore = asyncio.create_task(self._restore(app, _FIRST_TEXT))
+                try:
+                    await asyncio.wait_for(ready_to_finish.wait(), timeout=5.0)
+                    for _ in range(2):
+                        restore.cancel()
+                        # Let the request process each cancellation before sending another.
+                        turn = asyncio.Event()
+                        loop.call_soon(turn.set)
+                        await asyncio.wait_for(turn.wait(), timeout=5.0)
+                        self.assertFalse(restore.done(), "request stopped before the worker finished")
+                finally:
+                    allow_finish.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(restore, timeout=5.0)
+
+            rebuild_state = app.state.rag_promotion_manager.get_rebuild_status().state
+            self.assertEqual((self.corpus / _NEW_FILE).read_text(encoding="utf-8"), _markdown(_FIRST_TEXT))
+            with closing(sqlite3.connect(f"{self.db.as_uri()}?mode=ro", uri=True)) as restored:
+                saved = restored.execute("SELECT content FROM inbound_events WHERE msg_id = ?", (msg_id,)).fetchone()
+            self.assertEqual(saved, (content,))
+            self.assertIn(rebuild_state, ("running", "succeeded"))
+            self.assertEqual(await self._wait_for_index(app), "succeeded")
+            self._assert_live_index(app, _FIRST_TEXT, _OLD_TEXT)
             self._assert_no_pending_rebuild()
 
     async def test_older_worker_cannot_acknowledge_newer_restore(self) -> None:

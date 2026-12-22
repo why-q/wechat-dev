@@ -8154,10 +8154,7 @@ def create_dashboard_router(
                                 if not ignore_errors:
                                     raise
 
-                rebuild_tier2_after_restore = False
-
                 def _restore_history() -> tuple[dict[str, int], int, int]:
-                    nonlocal rebuild_tier2_after_restore
                     eval_dir = target_dirs.get("eval")
                     eval_guard = eval_case_bank_lock(eval_dir) if eval_dir is not None else nullcontext()
                     corpus_dir = target_dirs.get("corpus")
@@ -8219,12 +8216,10 @@ def create_dashboard_router(
                                     if has_tier2:
                                         request_corpus_index_rebuild(store.db_path, restore_epoch)
                                         rebuild_request_recorded = True
-                                        rebuild_tier2_after_restore = True
                                 if restore_journal:
                                     finish_restore(restore_epoch)
                                 store.cleanup_restored_media(retry_staged=False)
                                 assets_committed = True
-                                return restored, restored_log, assets_restored
                             except Exception:
                                 committed_epoch = store.maintenance_epoch
                                 if committed_epoch < restore_epoch:
@@ -8275,6 +8270,12 @@ def create_dashboard_router(
                                 not asset_write_started or "corpus" not in by_category or rebuild_request_recorded
                             ):
                                 finish_asset_restore(asset_stage)
+                    # The request may be cancelled even when this worker commits successfully.
+                    if rebuild_request_recorded:
+                        _rag_promotion_manager_from_request(request, store).trigger_index_rebuild(
+                            reason=f"history_restore:{principal.username}"
+                        )
+                    return restored, restored_log, assets_restored
 
                 run_maintenance = getattr(pipeline, "_run_history_maintenance", asyncio.to_thread)
                 if target_dirs:
@@ -8286,10 +8287,6 @@ def create_dashboard_router(
                         restored_counts, relay_restored, assets_restored = await run_maintenance(_restore_history)
                 else:
                     restored_counts, relay_restored, assets_restored = await run_maintenance(_restore_history)
-                if rebuild_tier2_after_restore:
-                    _rag_promotion_manager_from_request(request, store).trigger_index_rebuild(
-                        reason=f"history_restore:{principal.username}"
-                    )
                 media_restored = int(media_stats.get("media_restored", 0))
                 media_expired = int(media_stats.get("media_expired", 0))
                 media_pending = int(media_stats.get("media_pending", 0))
