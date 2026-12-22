@@ -54,7 +54,6 @@ from .asset_restore import (
     write_validated_backup_assets as _write_validated_backup_assets,
 )
 from .assets_migration import (
-    EVAL_CASES_FILENAME,
     resolve_active_eval_cases_path,
     resolve_active_presets_dirs,
     resolve_runtime_root,
@@ -211,13 +210,12 @@ from .db import (
     normalize_inbox_filter,
 )
 from .eval_schema import (
-    DEFAULT_EVAL_CASES_PATH,
     EvalCase,
     EvalFixture,
     EvidenceRef,
     validate_eval_cases,
 )
-from .eval_workspace import EvalWorkspace, eval_case_bank_lock
+from .eval_workspace import EvalWorkspace, eval_case_bank_lock, eval_seed_cases_path
 from .filters import FEEDBACK_RECEIVED_REPLY
 from .filter_rules import (
     REQUIRED_SYSTEM_FILTER_RULE_IDS,
@@ -4845,6 +4843,9 @@ def _templates_dir_active_for_presets(
 
 
 def _eval_dir_from_request(request: Request, store: SupportStore | None) -> Path:
+    workspace = getattr(request.app.state, "eval_workspace", None)
+    if isinstance(workspace, EvalWorkspace):
+        return workspace.runtime_dir
     explicit_dir = getattr(request.app.state, "eval_dir", None)
     if isinstance(explicit_dir, Path):
         return explicit_dir
@@ -4865,9 +4866,7 @@ def _eval_cases_path_from_request(request: Request) -> Path:
         return existing_ws.active_cases_path()
     store = _store_from_request(request)
     eval_dir = _eval_dir_from_request(request, store)
-    env_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
-    seed_path = Path(env_raw) if (env_raw and Path(env_raw).is_file()) else DEFAULT_EVAL_CASES_PATH
-    return resolve_active_eval_cases_path(seed_path, eval_dir)
+    return resolve_active_eval_cases_path(eval_seed_cases_path(), eval_dir)
 
 
 class _BaseContextValidationError(ValueError):
@@ -7993,6 +7992,7 @@ def create_dashboard_router(
             templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
             prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
             eval_dir = _eval_dir_from_request(request, store)
+            workspace = getattr(request.app.state, "eval_workspace", None)
             asset_dirs = {
                 "static_corpus": corpus_dir,
                 "corpus": dynamic_corpus_dir,
@@ -8003,6 +8003,7 @@ def create_dashboard_router(
                 "prompts": prompts_dir,
                 "policies": policies_dir,
                 "eval": eval_dir,
+                "static_eval": workspace.static_cases_path if isinstance(workspace, EvalWorkspace) else None,
                 "runtime_root": resolve_runtime_root(
                     dynamic_corpus_dir=dynamic_corpus_dir,
                     dynamic_presets_dir=dynamic_presets_dir,
@@ -13715,19 +13716,6 @@ def create_dashboard_router(
                     static_index_dir = candidate_static
 
         _, model_router = _model_registry_and_router_from_request(request)
-        seed_cases_raw = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
-        seed_assets_raw = os.environ.get("SUPPORT_SEED_ASSETS_DIR", "").strip()
-        seed_asset_eval = (
-            (Path(seed_assets_raw) / "eval" / EVAL_CASES_FILENAME)
-            if seed_assets_raw
-            else (root / "data" / "seed-assets" / "eval" / EVAL_CASES_FILENAME)
-        )
-        if seed_cases_raw and Path(seed_cases_raw).is_file():
-            static_cases_path = Path(seed_cases_raw)
-        elif seed_asset_eval.is_file():
-            static_cases_path = seed_asset_eval
-        else:
-            static_cases_path = DEFAULT_EVAL_CASES_PATH
         runtime_dir = _eval_dir_from_request(request, store)
         resolved_corpus_dir = corpus_dir
         if not resolved_corpus_dir.is_absolute() and not resolved_corpus_dir.exists():
@@ -13740,7 +13728,7 @@ def create_dashboard_router(
             {"prompts_dir": prompts_dir, "policies_dir": policies_dir},
         )
         ws = EvalWorkspace(
-            static_cases_path=static_cases_path,
+            static_cases_path=eval_seed_cases_path(),
             runtime_dir=runtime_dir,
             corpus_dir=resolved_corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,

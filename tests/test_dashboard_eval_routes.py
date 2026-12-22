@@ -207,6 +207,75 @@ class TestDashboardEvalRoutes(unittest.TestCase):
         self.assertIn("eval_002", admin_export.text)
         self.assertNotIn('"case_id": "eval_001"', admin_export.text)
 
+    def _write_eval_source(self, path: Path, case_id: str) -> None:
+        case = EvalCase(
+            case_id=case_id, split="dev", category="staff", intent_group=case_id,
+            question="请联系馆员。", expected_action="staff",
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(serialize_eval_cases_jsonl([case]).encode("utf-8") + b"\n")
+
+    def _assert_backup_and_workspace_use_eval_source(self, path: Path, **env: str) -> None:
+        self.client.app.state.support_pipeline = SimpleNamespace(store=self.store)
+        raw_cases = path.read_bytes()
+        exported_cases = serialize_eval_cases_jsonl(load_eval_cases(path)).encode("utf-8")
+        env["SUPPORT_CORPUS_DIR"] = str(self.db_path.parent / "empty-corpus")
+        with patch.dict("os.environ", env, clear=True):
+            backup = self.client.post(
+                "/dashboard/admin/history/backup",
+                headers=self.admin_headers,
+                data={"include_assets": "yes"},
+            )
+            self.assertEqual(backup.status_code, 200)
+            with zipfile.ZipFile(io.BytesIO(backup.content)) as archive:
+                self.assertEqual(archive.read("assets/eval/cases.jsonl"), raw_cases)
+
+            workspace = self.client.get("/dashboard/eval/cases/export", headers=self.admin_headers)
+            self.assertEqual(workspace.status_code, 200)
+            self.assertEqual(workspace.content, exported_cases)
+
+    def test_backup_and_workspace_use_same_static_eval_cases(self) -> None:
+        root = self.db_path.parent
+        explicit = root / "custom-cases.jsonl"
+        seed_root = root / "seed-assets"
+        seed_cases = seed_root / "eval" / "cases.jsonl"
+        self._write_eval_source(explicit, "explicit_case")
+        self._write_eval_source(seed_cases, "seed_case")
+
+        for source, expected, env in (
+            ("explicit", explicit, {"SUPPORT_EVAL_CASES_PATH": str(explicit)}),
+            ("seed", seed_cases, {}),
+        ):
+            with self.subTest(source=source):
+                self.client.app.state.eval_workspace = None
+                self._assert_backup_and_workspace_use_eval_source(
+                    expected,
+                    SUPPORT_EVAL_DIR=str(root / f"{source}-runtime"),
+                    SUPPORT_SEED_ASSETS_DIR=str(seed_root),
+                    **env,
+                )
+
+    def test_backup_prefers_existing_runtime_eval_cases(self) -> None:
+        static = self.db_path.with_name("custom-cases.jsonl")
+        self._write_eval_source(static, "static_case")
+        self._write_eval_source(self.workspace.cases_path, "runtime_case")
+        self.client.app.state.eval_workspace = None
+        self._assert_backup_and_workspace_use_eval_source(
+            self.workspace.cases_path,
+            SUPPORT_EVAL_DIR=str(self.workspace.runtime_dir),
+            SUPPORT_EVAL_CASES_PATH=str(static),
+        )
+
+    def test_backup_uses_injected_eval_workspace_source(self) -> None:
+        injected = self.db_path.with_name("injected-cases.jsonl")
+        explicit = self.db_path.with_name("custom-cases.jsonl")
+        self._write_eval_source(injected, "injected_case")
+        self._write_eval_source(explicit, "explicit_case")
+        self.workspace.static_cases_path = injected
+        self._assert_backup_and_workspace_use_eval_source(
+            injected, SUPPORT_EVAL_CASES_PATH=str(explicit),
+        )
+
     def test_edit_case_updates_only_the_selected_staff_fixture_fields(self) -> None:
         case = next(item for item in self.workspace.load_cases() if item.case_id == "eval_057")
         reader, reply = case.fixture.recent_messages

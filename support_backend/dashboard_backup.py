@@ -30,14 +30,13 @@ from .assets_migration import (
 from .dashboard_rag import MAX_UPLOAD_FILE_BYTES, _FILE_PARSE_ERRORS, _ZipDirectoryTooLarge, _preflight_zip_directory
 from .db import SupportStore
 from .eval_schema import (
-    DEFAULT_EVAL_CASES_PATH,
     VALID_ABSTAIN_REASONS,
     VALID_ACTIONS,
     VALID_CATEGORIES,
     VALID_SPLITS,
     parse_eval_cases_jsonl,
 )
-from .eval_workspace import eval_case_bank_lock
+from .eval_workspace import eval_case_bank_lock, eval_seed_cases_path
 from .filter_rules import validate_filter_rule_markdown
 from .media import (
     MAX_IMAGE_BYTES,
@@ -104,7 +103,8 @@ def _collect_backup_asset_entries(
             if cat == "eval":
                 if directory is None:
                     continue
-                path = resolve_active_eval_cases_path(DEFAULT_EVAL_CASES_PATH, directory, runtime_root=root)
+                seed = asset_dirs.get("static_eval") or eval_seed_cases_path()
+                path = resolve_active_eval_cases_path(seed, directory)
             elif cat == "corpus" and static is not None:
                 sources = resolve_active_corpus_dirs(static, dynamic)
             elif cat == "presets":

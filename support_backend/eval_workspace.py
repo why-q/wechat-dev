@@ -70,6 +70,19 @@ _CASE_BANK_LOCKS: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
 _CASE_BANK_LOCKS_GUARD = threading.Lock()
 
 
+def eval_seed_cases_path() -> Path:
+    """Select the dashboard's initial bank before a runtime bank exists."""
+    explicit = os.environ.get("SUPPORT_EVAL_CASES_PATH", "").strip()
+    if explicit and Path(explicit).is_file():
+        return Path(explicit)
+    seed_dir = os.environ.get("SUPPORT_SEED_ASSETS_DIR", "").strip()
+    if seed_dir:
+        candidate = Path(seed_dir) / "eval" / EVAL_CASES_FILENAME
+        if candidate.is_file():
+            return candidate
+    return DEFAULT_EVAL_CASES_PATH
+
+
 def eval_case_bank_lock(eval_dir: Path) -> RLock:
     """Share a runtime case bank's lock across workspaces and backup restores."""
     key = eval_dir.resolve()
