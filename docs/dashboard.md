@@ -2,6 +2,14 @@
 
 后台路由位于 `/dashboard/*`，采用自建后端纯服务端渲染（零前端框架、严苛 SHA-256 CSP、仅允许 HTTPS 公开源、响应 `Cache-Control: no-store`）。
 
+## 本机截图演示站
+
+在项目根目录运行 `uv run --project rag-poc --frozen python docs/dashboard-demo/serve.py`，用 Chrome 打开 `http://127.0.0.1:8765/`。认准左上角的「智能客服演示站」。用 `desk` 看流通部工作台，`tech` 看技术部工单，`admin` 看管理后台。演示密码都是 `demo1234`。切换角色前先退出，或用另一个浏览器配置文件。
+
+演示站用当前后台界面和虚构的读者记录。可以回复、转派、结案、编辑模板和发布公告。「发送成功」只表示演示站记录了回复，不会给读者发微信。试问可用固定答案，如「图书馆几点开门？」。演示站不接公众号、外部模型或在线探测。不要导入线上备份、真实读者资料或密钥。
+
+按 `Ctrl+C` 停止，再运行同一命令即可还原示例。站内修改和上传的附件不会保留。浏览器中的主题、通知偏好和下载的文件不会随之清除。
+
 ## 1. 认证与细粒度 RBAC
 
 - **登录与安全护栏**：`/dashboard/login` 下发 `HttpOnly; Secure; SameSite=Lax` Session Cookie 并兼容 `Authorization: Basic`；环境变量 `SUPPORT_DASHBOARD_ADMIN_PASSWORD` 保留为兜底超级管理员。PBKDF2-HMAC-SHA256 在线程与存储锁外校验，含哑哈希防用户名枚举与 IP/账号 LRU 限流；所有写表单校验同源 `Origin`。

@@ -14,6 +14,35 @@ DEMO = Path(__file__).resolve().parents[1] / "docs" / "dashboard-demo"
 
 
 class DashboardDemoTests(unittest.TestCase):
+    def test_local_demo_accepts_only_its_own_origin_and_has_no_callback(self) -> None:
+        from support_backend import SupportStore
+        try:
+            from tests.test_dashboard import _ASGIClient
+        except ImportError:
+            from test_dashboard import _ASGIClient
+
+        with patch.object(sys, "path", [str(DEMO), *sys.path]), TemporaryDirectory() as tmp:
+            import serve
+
+            with SupportStore(Path(tmp) / "demo.sqlite") as store:
+                client = _ASGIClient(serve._create_app(store))
+                headers = {"host": f"{serve.HOST}:{serve.PORT}", "content-type": "application/x-www-form-urlencoded"}
+                login = "/dashboard/login"
+                body = f"username=desk&password={serve.PASSWORD}".encode()
+                self.assertEqual(client.request("GET", login, scheme="http").status_code, 400)
+                for origin in ("", "https://dashboard.example", "http://127.0.0.1:8080"):
+                    denied = client.request("POST", login, body=body, scheme="http", headers={**headers, "origin": origin})
+                    self.assertEqual(denied.status_code, 403)
+                headers["origin"] = serve.ORIGIN
+                result = client.request("POST", login, body=body, scheme="http", headers=headers)
+                self.assertEqual(result.status_code, 303)
+                headers["cookie"] = "; ".join(cookie.split(";", 1)[0] for cookie in result.set_cookies)
+                page = client.request("GET", "/dashboard/librarian", scheme="http", headers=headers)
+                self.assertIn("智能客服演示站", page.text)
+                for path in ("/wechat", "/relay/wechat", "/relay/send-test"):
+                    self.assertEqual(client.request("POST", path, headers=headers).status_code, 404)
+                self.assertEqual(client.request("POST", "/dashboard/admin/monitor/probe", headers=headers).status_code, 403)
+
     def test_render_uses_role_credentials_for_each_page(self) -> None:
         script = DEMO / "render_snapshots.py"
         spec = importlib.util.spec_from_file_location("render_snapshots", script)
