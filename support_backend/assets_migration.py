@@ -186,6 +186,16 @@ def is_category_seeded(runtime_root: Path | None, category: str) -> bool:
     return isinstance(entry, dict) and entry.get("seeded") is True
 
 
+def record_seeded_category(state: dict[str, Any], category: str, details: Mapping[str, Any] | None) -> None:
+    """Apply the same marker to a migration or a not-yet-published restore snapshot."""
+    if not isinstance(state.get("seeded_categories"), dict):
+        state["seeded_categories"] = {}
+    now_iso = _now_iso()
+    state["seeded_categories"][category] = {**(details or {}), "seeded": True, "seeded_at": now_iso}
+    state["schema_version"] = int(state.get("schema_version") or 1)
+    state["updated_at"] = now_iso
+
+
 def mark_category_seeded(
     runtime_root: Path,
     category: str,
@@ -205,39 +215,25 @@ def mark_category_seeded(
 
     with _SEED_STATE_LOCK:
         state = read_seed_state(root)
-        raw_categories = state.get("seeded_categories")
-        seeded_categories: dict[str, Any] = (
-            dict(raw_categories) if isinstance(raw_categories, dict) else {}
-        )
-        now_iso = _now_iso()
-        entry: dict[str, Any] = {}
-        if details:
-            for key, value in details.items():
-                entry[str(key)] = value
-        entry["seeded"] = True
-        entry["seeded_at"] = now_iso
-        seeded_categories[clean_cat] = entry
-
-        new_state: dict[str, Any] = {
-            **state,
-            "schema_version": int(state.get("schema_version") or 1),
-            "updated_at": now_iso,
-            "seeded_categories": seeded_categories,
-        }
-        rendered = json.dumps(new_state, ensure_ascii=False, indent=2) + "\n"
+        record_seeded_category(state, clean_cat, details)
+        rendered = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
         atomic_write_text(
             state_path,
             rendered,
             mode=file_mode,
             dir_mode=dir_mode,
         )
-        return new_state
+        return state
+
+
+def uses_external_seed_state(root: Path, directory: Path, category: str) -> bool:
+    return directory != root and directory.parent != root and category in {"corpus", "presets", "eval"}
 
 
 def ensure_external_seed_state(root: Path, directory: Path, category: str, *,
                                file_mode: int = 0o600, dir_mode: int = 0o700) -> None:
     """Keep a local marker for readers that only receive the asset directory."""
-    if directory.parent != root and category in {"corpus", "presets", "eval"}:
+    if uses_external_seed_state(root, directory, category):
         if not is_category_seeded(directory, category):
             mark_category_seeded(directory, category, file_mode=file_mode, dir_mode=dir_mode)
 

@@ -2500,7 +2500,7 @@ with SupportStore(root / "support.sqlite") as store:
         self._assert_partial_template_restore_seed_state(interrupted=True)
 
     def _assert_partial_template_restore_seed_state(self, *, interrupted: bool) -> None:
-        from support_backend.assets_migration import migrate_runtime_assets
+        from support_backend import assets_migration
         from support_backend.templates import render_template_markdown
 
         root = self.root / "runtime"
@@ -2509,11 +2509,12 @@ with SupportStore(root / "support.sqlite") as store:
         static_corpus.mkdir(parents=True)
         source_document = static_corpus / "0.retired.md"
         source_document.write_text("# 已删除的语料\n", encoding="utf-8")
-        migrate_runtime_assets(runtime_root=root, static_corpus_dir=static_corpus, categories=("corpus",))
+        assets_migration.migrate_runtime_assets(runtime_root=root, static_corpus_dir=static_corpus, categories=("corpus",))
         retired_document = root / "corpus" / source_document.name
         retired_document.unlink()
         seed_path = root / ".seed-state.json"
-        local_corpus = json.loads(seed_path.read_bytes())["seeded_categories"]["corpus"]
+        local_state = json.loads(seed_path.read_bytes())
+        local_corpus = local_state["seeded_categories"]["corpus"]
 
         archive_db = self.root / "partial-assets-archive.sqlite"
         with SupportStore(self.root / "partial-assets-source.sqlite") as source:
@@ -2528,6 +2529,7 @@ with SupportStore(root / "support.sqlite") as store:
             "seeded_categories": {"templates": archived_template, "eval": {"seeded": True}},
         }
         expected_categories = {"templates": archived_template, "corpus": local_corpus}
+        restored_at = "2000-01-01T00:00:00+08:00"
         app = FastAPI()
         app.include_router(create_dashboard_router(
             admin_password="admin-test-password", public_origin="https://dashboard.example",
@@ -2557,16 +2559,25 @@ with SupportStore(root / "support.sqlite") as store:
                 state = json.loads(seed_path.read_bytes())
                 self.assertEqual(state["snapshot"], backup_state["snapshot"])
                 self.assertEqual(state["seeded_categories"]["corpus"], local_corpus)
-                self.assertEqual(state["seeded_categories"]["templates"], archived_template)
+                template_seed = state["seeded_categories"]["templates"]
+                if interrupted:
+                    self.assertIs(template_seed["seeded"], True)
+                    self.assertEqual(template_seed["seeded_at"], restored_at)
+                else:
+                    self.assertEqual(template_seed, archived_template)
                 self.assertNotIn("eval", state["seeded_categories"])
 
-        with patch.dict(os.environ, {"SUPPORT_SEED_ASSETS_DIR": str(root / "empty-seed")}, clear=True):
+        with (
+            patch.dict(os.environ, {"SUPPORT_SEED_ASSETS_DIR": str(root / "empty-seed")}, clear=True),
+            patch.object(assets_migration, "_now_iso", return_value=restored_at) as clock,
+        ):
             with SupportStore(db_path) as store:
                 app.state.support_pipeline = SupportPipeline(store)
                 if interrupted:
                     class Interrupted(BaseException):
                         pass
 
+                    del backup_state["seeded_categories"]["templates"]
                     with (
                         patch.object(dashboard_module, "_write_validated_backup_assets", side_effect=Interrupted),
                         self.assertRaises(Interrupted),
@@ -2574,6 +2585,10 @@ with SupportStore(root / "support.sqlite") as store:
                         restore(json.dumps(backup_state))
                     self.assertEqual(store.maintenance_epoch, 1)
                     self.assertFalse((root / "templates" / "greeting.md").exists())
+                    self.assertEqual(json.loads(seed_path.read_bytes()), local_state)
+                    local_state["seeded_categories"]["corpus"] = {**local_corpus, "changed_after_interrupt": True}
+                    seed_path.write_text(json.dumps(local_state), encoding="utf-8")
+                    clock.return_value = "2000-01-02T00:00:00+08:00"
                 else:
                     response = restore(json.dumps(backup_state))
                     self.assertIn("result=history-restored", response.headers["location"])

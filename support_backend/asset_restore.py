@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import stat
 import tempfile
+from typing import Any
 import uuid
 from zipfile import ZipFile
 
@@ -19,12 +20,12 @@ from .assets_migration import (
     ASSET_CATEGORIES,
     EVAL_CASES_FILENAME,
     SEED_STATE_FILENAME,
-    ensure_external_seed_state,
-    is_category_seeded,
-    mark_category_seeded,
-    read_seed_state,
+    record_seeded_category,
+    uses_external_seed_state,
 )
 from .shared import atomic_write_text
+
+MAX_SEED_STATE_BYTES = 64 * 1024
 
 
 def matches_asset_pattern(cat: str, filename: str) -> bool:
@@ -73,34 +74,101 @@ def _ensure_asset_directory(path: Path) -> None:
         fsync_asset_directory(path.parent)
 
 
-def _merge_backup_seed_state(
-    seed_state_text: str, runtime_root: Path, restored_categories: set[str],
+def _parse_seed_state(text: str | None) -> dict[str, Any]:
+    if text is None:
+        return {}
+    try:
+        state = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid_backup_assets") from exc
+    if not isinstance(state, dict):
+        raise ValueError("invalid_backup_assets")
+    version = state.get("schema_version", 1)
+    categories = state.get("seeded_categories", {})
+    if type(version) is not int or version < 1 or not isinstance(categories, dict):
+        raise ValueError("invalid_backup_assets")
+    for entry in categories.values():
+        if not isinstance(entry, dict) or not isinstance(entry.get("seeded", False), bool):
+            raise ValueError("invalid_backup_assets")
+    return state
+
+
+def _prepare_seed_state(
+    backup_text: str | None, local_text: str | None, counts: Mapping[str, int], *, external: bool = False,
 ) -> str:
-    backup_state = json.loads(seed_state_text)
-    backup_categories = backup_state.get("seeded_categories")
-    if not isinstance(backup_categories, dict):
-        backup_categories = {}
-    local_categories = read_seed_state(runtime_root).get("seeded_categories")
-    merged = {
-        cat: marker for cat, marker in backup_categories.items() if cat in restored_categories
-    }
-    if isinstance(local_categories, dict):
-        merged.update(
-            (cat, marker) for cat, marker in local_categories.items() if cat not in restored_categories
-        )
-    # Python equality conflates JSON booleans and numbers; migration requires a literal true.
-    if merged.keys() == backup_categories.keys() and all(
-        json.dumps(marker, sort_keys=True) == json.dumps(backup_categories[cat], sort_keys=True)
-        for cat, marker in merged.items() if cat not in restored_categories
-    ):
-        return seed_state_text
-    backup_state["seeded_categories"] = merged
-    return json.dumps(backup_state, ensure_ascii=False, indent=2) + "\n"
+    """Freeze the merged state including timestamps, preserving unmodified bytes."""
+    local = _parse_seed_state(local_text)
+    state = local if backup_text is None else _parse_seed_state(backup_text)
+    original = local_text if backup_text is None else backup_text
+    categories = state.get("seeded_categories", {})
+    changed = False
+    if backup_text is not None:
+        merged = {cat: marker for cat, marker in categories.items() if cat in counts}
+        merged.update((cat, marker) for cat, marker in local.get("seeded_categories", {}).items() if cat not in counts)
+        # Preserve JSON types: Python equality alone conflates booleans with numbers.
+        if merged.keys() != categories.keys() or any(
+            json.dumps(marker, sort_keys=True) != json.dumps(categories[cat], sort_keys=True)
+            for cat, marker in merged.items() if cat not in counts
+        ):
+            changed = True
+            state["seeded_categories"] = categories = merged
+    for cat, count in counts.items():
+        if categories.get(cat, {}).get("seeded") is not True:
+            details = None if external else {"restored_from_backup": True, "file_count": count}
+            record_seeded_category(state, cat, details)
+            changed = True
+    try:
+        if changed or original is None:
+            original = json.dumps(state, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        size = len(original.encode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid_backup_assets") from exc
+    if size > MAX_SEED_STATE_BYTES:
+        raise ValueError("backup_too_large")
+    return original
+
+
+def _local_seed_text(directory: Path) -> str | None:
+    try:
+        fd = os.open(directory / SEED_STATE_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as source:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("unsafe_assets_zip_path")
+        raw = source.read(MAX_SEED_STATE_BYTES + 1)
+    if len(raw) > MAX_SEED_STATE_BYTES:
+        raise ValueError("backup_too_large")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid_backup_assets") from exc
+
+
+def prepare_seed_targets(
+    runtime_root: Path | None, by_category: Mapping[str, Mapping[str, str]],
+    target_dirs: Mapping[str, Path | None], *, local_text: str | None, backup_text: str | None,
+) -> dict[str, str]:
+    counts = {cat: len(files) for cat, files in by_category.items() if target_dirs.get(cat) is not None}
+    targets = {"root": _prepare_seed_state(backup_text, local_text, counts)}
+    if runtime_root is None:
+        return targets
+    # Multiple categories can share one external directory and therefore one marker.
+    external: dict[Path, dict[str, int]] = {}
+    for cat, count in counts.items():
+        directory = target_dirs[cat]
+        assert directory is not None
+        if uses_external_seed_state(runtime_root, directory, cat):
+            _reject_asset_directory_symlink(directory)
+            external.setdefault(directory, {})[cat] = count
+    for directory, group in external.items():
+        targets[next(iter(group))] = _prepare_seed_state(None, _local_seed_text(directory), group, external=True)
+    return targets
 
 
 def write_validated_backup_assets(
     by_category: Mapping[str, Mapping[str, str]],
-    seed_state_text: str | None,
+    seed_targets: Mapping[str, str],
     *,
     target_dirs: Mapping[str, Path | None],
     runtime_root: Path,
@@ -130,22 +198,12 @@ def write_validated_backup_assets(
         restored_categories.add(cat)
         changed_dirs.add(dst_dir)
 
-    seed_path = runtime_root / SEED_STATE_FILENAME
-    if seed_state_text is not None and not seed_path.is_symlink():
-        merged_seed_state = _merge_backup_seed_state(seed_state_text, runtime_root, restored_categories)
-        atomic_write_text(seed_path, merged_seed_state, mode=0o600, dir_mode=0o700)
-        restored_count += 1
-        changed_dirs.add(runtime_root)
-    for cat in sorted(restored_categories):
-        if not is_category_seeded(runtime_root, cat):
-            mark_category_seeded(
-                runtime_root, cat,
-                details={"restored_from_backup": True, "file_count": len(by_category[cat])},
-            )
-            changed_dirs.add(runtime_root)
-        dst_dir = target_dirs[cat]
-        assert dst_dir is not None
-        ensure_external_seed_state(runtime_root, dst_dir, cat)
+    for key, text in seed_targets.items():
+        directory = runtime_root if key == "root" else target_dirs[key]
+        if directory is None or (key != "root" and key not in restored_categories):
+            raise OSError("invalid_history_asset_restore_journal")
+        atomic_write_text(directory / SEED_STATE_FILENAME, text, mode=0o600, dir_mode=0o700)
+        changed_dirs.add(directory)
 
     for path in changed_dirs:
         fsync_asset_directory(path)
@@ -333,6 +391,19 @@ def _selected_paths(categories: Iterable[str], target_dirs: Mapping[str, Path | 
     }
 
 
+def _retained_asset_sizes(
+    by_category: Mapping[str, Mapping[str, str]], target_dirs: Mapping[str, Path | None],
+) -> Iterator[int]:
+    for cat in ASSET_CATEGORIES:
+        directory = target_dirs.get(cat)
+        if cat in by_category or directory is None or directory.is_symlink() or not directory.is_dir():
+            continue
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if is_backup_asset_file(cat, entry.name) and entry.is_file(follow_symlinks=False):
+                    yield entry.stat(follow_symlinks=False).st_size
+
+
 def stage_asset_restore(
     db_path: Path,
     epoch: int,
@@ -342,11 +413,25 @@ def stage_asset_restore(
     *,
     max_bytes: int,
     max_files: int,
-) -> Path:
+) -> tuple[Path, dict[str, str]]:
     """Persist both asset snapshots under the asset locks, before SQLite commits."""
     stage, pending, rollback = _journal_paths(db_path)
     if any(path.exists() or path.is_symlink() for path in (stage, rollback)):
         raise FileExistsError("history_asset_restore_pending")
+    seed_targets = prepare_seed_targets(
+        db_path.parent, by_category, target_dirs,
+        local_text=_local_seed_text(db_path.parent), backup_text=seed_state_text,
+    )
+    # The next backup counts the root marker once and includes untouched categories.
+    target_bytes = len(seed_targets["root"].encode("utf-8"))
+    target_files = 1 + sum(map(len, by_category.values()))
+    if target_files > max_files or target_bytes > max_bytes:
+        raise ValueError("backup_too_large")
+    for size in _retained_asset_sizes(by_category, target_dirs):
+        target_files += 1
+        target_bytes += size
+        if target_files > max_files or target_bytes > max_bytes:
+            raise ValueError("backup_too_large")
     fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as state_file:
@@ -402,11 +487,14 @@ def stage_asset_restore(
 
                 for cat, files in by_category.items():
                     for index, text in enumerate(files.values()):
-                        archive.writestr(f"target/{cat}/{index}", text)
-                if seed_state_text is not None:
-                    archive.writestr("target/seed", seed_state_text)
+                        member = f"target/{cat}/{index}"
+                        archive.writestr(member, text)
+                        target_bytes += archive.getinfo(member).file_size
+                        if target_bytes > max_bytes:
+                            raise ValueError("backup_too_large")
                 archive.writestr("manifest.json", json.dumps({
                     "epoch": epoch,
+                    "seed_targets": seed_targets,
                     "paths": _selected_paths(by_category, target_dirs),
                     "target": {cat: list(files) for cat, files in by_category.items()},
                     "previous": previous,
@@ -422,7 +510,7 @@ def stage_asset_restore(
             raise
     finally:
         pending.unlink(missing_ok=True)
-    return stage
+    return stage, seed_targets
 
 
 def mark_asset_restore_rollback(stage: Path) -> Path:
@@ -566,9 +654,17 @@ def recover_asset_restore(
                         }
                         for cat, names in state["target"].items() if cat in paths
                     }
-                    seed = _read_seed(archive, "target")
+                    if "seed_targets" in state:
+                        seed_targets = state["seed_targets"]
+                    else:
+                        # Journals staged before this version only pinned the incoming marker.
+                        seed = _read_seed(archive, "target")
+                        seed_targets = prepare_seed_targets(
+                            db_path.parent, categories, target_dirs, local_text=_local_seed_text(db_path.parent),
+                            backup_text=seed.decode("utf-8") if seed is not None else None,
+                        )
                     _, _, rebuild_corpus = write_validated_backup_assets(
-                        categories, seed.decode("utf-8") if seed is not None else None,
+                        categories, seed_targets,
                         target_dirs=target_dirs, runtime_root=db_path.parent,
                     )
                 else:

@@ -8158,7 +8158,7 @@ def create_dashboard_router(
                     nonlocal rebuild_tier2_after_restore
                     eval_dir = target_dirs.get("eval")
                     eval_guard = eval_case_bank_lock(eval_dir) if eval_dir is not None else nullcontext()
-                    corpus_dir = target_dirs.get("corpus") if validated_assets and "corpus" in validated_assets[0] else None
+                    corpus_dir = target_dirs.get("corpus")
                     corpus_guard = _lock_corpus_writes(corpus_dir) if corpus_dir is not None else nullcontext()
                     with dashboard_backup.relay_history_guard(relay_store), eval_guard, corpus_guard:
                         prev_sqlite_path = tmp_root / "pre-restore.sqlite"
@@ -8185,7 +8185,7 @@ def create_dashboard_router(
                         rebuild_request_recorded = False
                         if validated_assets is not None:
                             by_category, seed_state_text = validated_assets
-                            asset_stage = stage_asset_restore(
+                            asset_stage, seed_targets = stage_asset_restore(
                                 store.db_path, restore_epoch, by_category, seed_state_text, target_dirs,
                                 max_bytes=dashboard_backup._MAX_BACKUP_ASSETS_TOTAL_BYTES,
                                 max_files=dashboard_backup._MAX_BACKUP_ASSET_FILES,
@@ -8209,9 +8209,10 @@ def create_dashboard_router(
                                     responder = _responder_from_request(request)
                                     asset_write_started = True
                                     assets_restored, restored_cats, has_tier2 = _write_validated_backup_assets(
-                                        by_category, seed_state_text, target_dirs=target_dirs,
+                                        by_category, seed_targets, target_dirs=target_dirs,
                                         runtime_root=store.db_path.parent,
                                     )
+                                    assets_restored += int(seed_state_text is not None)
                                     _reload_responder_cats(responder, restored_cats)
                                     if has_tier2:
                                         request_corpus_index_rebuild(store.db_path, restore_epoch)

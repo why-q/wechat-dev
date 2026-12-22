@@ -34,6 +34,8 @@ _ARCHIVE_RELAY = b'{"msg_id":"archived-relay"}\n'
 _ARCHIVE_CORPUS = b"# Archive\n\nArchived guide.\n"
 _CORPUS_FILE = "9. Handbook.md"
 _SEED_ASSETS = Path(__file__).resolve().parents[1] / "data" / "seed-assets"
+_SEED_STATE_FILE = ".seed-state.json"
+_TEMPLATE_ASSET = "templates/greeting.md"
 
 
 def _write_asset_manifest(archive: ZipFile) -> None:
@@ -398,17 +400,119 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
                 self.assertEqual(self.store.list_events(), live_events)
                 self.assertEqual({path: path.read_bytes() for path in corpus.iterdir()}, {live_asset: b"# Live\n"})
 
+    def _assert_partial_asset_restore_rejected(
+        self, db: Path, *, archived: dict[str, bytes], live: dict[str, bytes], expected_result: str,
+    ) -> None:
+        runtime = self.store.db_path.parent
+        for name, raw in live.items():
+            path = runtime / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(raw)
+        events = self.store.list_events()
+        epoch = self.store.maintenance_epoch
+        payload = _make_asset_backup({
+            "support.sqlite": db.read_bytes(),
+            "relay-events.jsonl": _ARCHIVE_RELAY,
+            **{f"assets/{name}": raw for name, raw in archived.items()},
+        })
+
+        with patch.dict(os.environ, clear=True):
+            result = self._restore("partial-assets.zip", payload, restore_assets=True)
+
+        self.assertEqual(result["result"], expected_result)
+        self.assertEqual(self.store.maintenance_epoch, epoch)
+        self.assertEqual(self.store.list_events(), events)
+        self.assertEqual(self.relay.log_path.read_bytes(), self.live_log)
+        self.assertEqual(self.media.read_bytes(_LIVE_NAME), _PNG + b"live bytes")
+        self.assertEqual({
+            path.relative_to(runtime).as_posix(): path.read_bytes()
+            for pattern in ("templates/*.md", "corpus/*.md", _SEED_STATE_FILE)
+            for path in runtime.glob(pattern)
+        }, live)
+
+    def test_partial_restore_rejects_oversized_merged_seed_state(self) -> None:
+        db = self._export_archived_history("archived-merged-seed")
+        template = (_SEED_ASSETS / _TEMPLATE_ASSET).read_bytes()
+        local_seed = json.dumps({
+            "schema_version": 1,
+            "seeded_categories": {"corpus": {"seeded": True, "source": "L" * (36 * 1024)}},
+        }).encode()
+        archive_seed = json.dumps({
+            "schema_version": 1,
+            "seeded_categories": {"templates": {"seeded": True, "source": "B" * (36 * 1024)}},
+        }).encode()
+
+        self._assert_partial_asset_restore_rejected(
+            db,
+            archived={_TEMPLATE_ASSET: template + b"\nArchived revision.\n", _SEED_STATE_FILE: archive_seed},
+            live={_TEMPLATE_ASSET: template, _SEED_STATE_FILE: local_seed},
+            expected_result="history-restore-too-large",
+        )
+
+    def test_restore_rejects_seed_marker_that_exceeds_asset_budget(self) -> None:
+        db = self._export_archived_history("archived-missing-seed")
+        template = (_SEED_ASSETS / _TEMPLATE_ASSET).read_bytes()
+        archived = {_TEMPLATE_ASSET: template + b"\nArchived revision.\n"}
+        for setting, budget in (
+            ("_MAX_BACKUP_ASSETS_TOTAL_BYTES", len(archived[_TEMPLATE_ASSET])),
+            ("_MAX_BACKUP_ASSET_FILES", 1),
+        ):
+            with self.subTest(setting=setting), patch.object(dashboard_module.dashboard_backup, setting, budget):
+                self._assert_partial_asset_restore_rejected(
+                    db, archived=archived, live={_TEMPLATE_ASSET: template}, expected_result="history-restore-too-large",
+                )
+
+    def test_restore_rejects_invalid_seed_state_types(self) -> None:
+        db = self._export_archived_history("archived-invalid-seed")
+        template = (_SEED_ASSETS / _TEMPLATE_ASSET).read_bytes()
+        seed = {"schema_version": 1, "seeded_categories": {"templates": {"seeded": True}}}
+        for key, value in (
+            ("schema_version", {"version": 1}),
+            ("schema_version", True),
+            ("seeded_categories", ["templates"]),
+        ):
+            with self.subTest(field=key, value=value):
+                self._assert_partial_asset_restore_rejected(
+                    db,
+                    archived={
+                        _TEMPLATE_ASSET: template + b"\nArchived revision.\n",
+                        _SEED_STATE_FILE: json.dumps({**seed, key: value}).encode(),
+                    },
+                    live={_TEMPLATE_ASSET: template, _SEED_STATE_FILE: json.dumps(seed).encode()},
+                    expected_result="history-restore-corrupt",
+                )
+
+    def test_partial_restore_counts_retained_managed_assets_toward_budget(self) -> None:
+        db = self._export_archived_history("archived-retained-assets")
+        template = (_SEED_ASSETS / _TEMPLATE_ASSET).read_bytes()
+        live = {_TEMPLATE_ASSET: template, f"corpus/{_CORPUS_FILE}": b"# Retained\n\n" + b"R" * 512 + b"\n"}
+        archived = {
+            _TEMPLATE_ASSET: template + b"\nArchived revision.\n",
+            _SEED_STATE_FILE: b'{"schema_version":1,"seeded_categories":{"templates":{"seeded":true}}}',
+        }
+        for setting, budget in (
+            ("_MAX_BACKUP_ASSETS_TOTAL_BYTES", sum(map(len, live.values()))),
+            ("_MAX_BACKUP_ASSET_FILES", 2),
+        ):
+            with self.subTest(setting=setting), patch.object(dashboard_module.dashboard_backup, setting, budget):
+                self._assert_partial_asset_restore_rejected(
+                    db, archived=archived, live=live, expected_result="history-restore-too-large",
+                )
+
     def test_restore_rejects_live_asset_bytes_and_count_over_rollback_budget(self) -> None:
         archive, _ = self._archive(with_log=True, with_assets=True)
         corpus = self.store.db_path.parent / "corpus"
         corpus.mkdir()
+        # The target fits including its marker; only the previous snapshot exceeds the budget.
+        seed = b'{"seeded_categories":{"corpus":{"seeded":true}}}'
+        (corpus.parent / _SEED_STATE_FILE).write_bytes(seed)
         live = {corpus / _CORPUS_FILE: b"A" * 20, corpus / "9. Live.md": b"B" * 20}
         for path, content in live.items():
             path.write_bytes(content)
 
         for setting, budget in (
-            ("_MAX_BACKUP_ASSETS_TOTAL_BYTES", len(_ARCHIVE_CORPUS)),
-            ("_MAX_BACKUP_ASSET_FILES", 1),
+            ("_MAX_BACKUP_ASSETS_TOTAL_BYTES", len(_ARCHIVE_CORPUS) + len(seed)),
+            ("_MAX_BACKUP_ASSET_FILES", 2),
         ):
             with self.subTest(setting=setting), patch.object(dashboard_module.dashboard_backup, setting, budget):
                 result = self._restore("archive.zip", archive, restore_assets=True)
@@ -416,6 +520,43 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
                 self.assertEqual({path: path.read_bytes() for path in corpus.iterdir()}, live)
                 self.assertEqual(list(self.store.db_path.parent.glob(".*.history-assets*")), [])
         self._assert_live_work(self.epoch)
+
+    def test_replay_preserves_prepared_external_seed_state(self) -> None:
+        directory = self.root / "external" / "bank"
+        directory.mkdir(parents=True)
+        marker = directory / _SEED_STATE_FILE
+        marker.write_text('{"source":"original"}', encoding="utf-8")
+        dirs = {"eval": directory}
+        with patch("support_backend.assets_migration._now_iso", return_value="2026-12-22T12:00:00+08:00"):
+            dashboard_module.stage_asset_restore(
+                self.store.db_path, self.epoch + 1, {"eval": {"cases.jsonl": ""}}, None,
+                dirs, max_bytes=4096, max_files=10,
+            )
+        marker.write_text('{"source":"changed"}', encoding="utf-8")
+        recover_asset_restore(self.store.db_path, self.epoch + 1, dirs)
+        restored = json.loads(marker.read_bytes())
+        self.assertEqual(restored["source"], "original")
+        self.assertEqual(restored["seeded_categories"]["eval"]["seeded_at"], "2026-12-22T12:00:00+08:00")
+        self.assertEqual((directory / "cases.jsonl").read_bytes(), b"")
+
+    def test_replay_legacy_journal_merges_incoming_marker(self) -> None:
+        db = self.store.db_path
+        directory = db.parent / "eval"
+        marker = db.parent / _SEED_STATE_FILE
+        marker.write_bytes(b'{"seeded_categories":{"templates":{"seeded":true}}}')
+        with ZipFile(db.with_name(f".{db.name}.history-assets"), "w") as archive:
+            archive.writestr("target/eval/0", b"")
+            archive.writestr("target/seed", b'{"snapshot":"archive"}')
+            archive.writestr("manifest.json", json.dumps({
+                "epoch": self.epoch + 1, "paths": {"eval": str(directory.resolve())},
+                "target": {"eval": ["cases.jsonl"]},
+            }))
+        recover_asset_restore(db, self.epoch + 1, {"eval": directory})
+        restored = json.loads(marker.read_bytes())
+        self.assertEqual(restored["snapshot"], "archive")
+        for category in ("eval", "templates"):
+            self.assertIs(restored["seeded_categories"][category]["seeded"], True)
+        self.assertEqual((directory / "cases.jsonl").read_bytes(), b"")
 
     def test_startup_replays_large_binary_asset_after_interrupted_rollback(self) -> None:
         archive, _ = self._archive(with_assets=True)
