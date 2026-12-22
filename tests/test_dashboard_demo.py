@@ -43,6 +43,37 @@ class DashboardDemoTests(unittest.TestCase):
                     self.assertEqual(client.request("POST", path, headers=headers).status_code, 404)
                 self.assertEqual(client.request("POST", "/dashboard/admin/monitor/probe", headers=headers).status_code, 403)
 
+    def test_public_demo_rejects_local_password_and_live_origin_and_namespaces_cookies(self) -> None:
+        from support_backend import SupportStore
+        try:
+            from tests.test_dashboard import _ASGIClient
+        except ImportError:
+            from test_dashboard import _ASGIClient
+
+        with patch.object(sys, "path", [str(DEMO), *sys.path]), TemporaryDirectory() as tmp:
+            import serve
+
+            host = "dashboard.example:8443"
+            origin = f"https://{host}"
+            password = "disposable-test-password"
+            with SupportStore(Path(tmp) / "demo.sqlite") as store:
+                with self.assertRaises(ValueError):
+                    serve._create_app(store, public_origin=origin)
+                client = _ASGIClient(serve._create_app(store, public_origin=origin, password=password))
+
+                def login(pw, source):
+                    return client.request(
+                        "POST", "/dashboard/login", scheme="http", body=f"username=desk&password={pw}".encode(),
+                        headers={"host": host, "origin": source, "content-type": "application/x-www-form-urlencoded"},
+                    )
+
+                self.assertEqual(login(password, "https://dashboard.example").status_code, 403)
+                self.assertFalse(login(serve.PASSWORD, origin).set_cookies)
+                result = login(password, origin)
+                self.assertEqual(result.status_code, 303)
+                self.assertTrue(any(c.startswith("demo_library_dashboard_session=") for c in result.set_cookies))
+                self.assertTrue(all(c.startswith("demo_") and "Secure" in c for c in result.set_cookies))
+
     def test_render_uses_role_credentials_for_each_page(self) -> None:
         script = DEMO / "render_snapshots.py"
         spec = importlib.util.spec_from_file_location("render_snapshots", script)

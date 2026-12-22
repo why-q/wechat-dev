@@ -1,0 +1,26 @@
+[Unit]
+Description=Disposable library dashboard demo
+After=network.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+WorkingDirectory=/srv/wechat-demo
+BindReadOnlyPaths=/root/Work/wechat_dev_test/rag-poc/.venv:/srv/wechat-demo/.venv
+LoadCredential=password:/etc/wechat-demo/password
+ExecStart=/srv/wechat-demo/.venv/bin/python -B -u docs/dashboard-demo/serve.py --public-origin https://wechat-dev.997881.xyz:8443
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=768M
+
+[Install]
+WantedBy=multi-user.target

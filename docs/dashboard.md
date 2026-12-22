@@ -10,6 +10,12 @@
 
 按 `Ctrl+C` 停止，再运行同一命令即可还原示例。站内修改和上传的附件不会保留。浏览器中的主题、通知偏好和下载的文件不会随之清除。
 
+## 公网截图演示站
+
+打开 `https://wechat-dev.997881.xyz:8443/`，确认站名为「智能客服演示站」。账号与本机演示相同，密码不同。请向服务器管理员索取演示密码，不要输入正式账号或上传真实资料。所有访问者共用一份演示数据。
+
+服务器管理员可用 `sudo cat /etc/wechat-demo/password` 查看演示密码。`sudo systemctl restart wechat-demo` 会清空本次演示的修改、上传文件和登录状态，不影响正式站。公网演示不连接微信或外部模型。
+
 ## 1. 认证与细粒度 RBAC
 
 - **登录与安全护栏**：`/dashboard/login` 下发 `HttpOnly; Secure; SameSite=Lax` Session Cookie 并兼容 `Authorization: Basic`；环境变量 `SUPPORT_DASHBOARD_ADMIN_PASSWORD` 保留为兜底超级管理员。PBKDF2-HMAC-SHA256 在线程与存储锁外校验，含哑哈希防用户名枚举与 IP/账号 LRU 限流；所有写表单校验同源 `Origin`。

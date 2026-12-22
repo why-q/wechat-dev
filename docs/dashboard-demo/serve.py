@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = "127.0.0.1"
@@ -25,15 +27,15 @@ def _local_delivery(reader_id: str, content: str | bytes, *image_metadata: str) 
     return {"ok": True, "errcode": 0, "mode": "demo"}
 
 
-def _seed_dashboard(store) -> None:
+def _seed_dashboard(store, password: str) -> None:
     from support_backend.auth import ALL_LIBRARIAN_PERMISSIONS
 
     store.create_dashboard_user(
-        username="desk", password=PASSWORD, display_name="服务台值班员",
+        username="desk", password=password, display_name="服务台值班员",
         department="circulation", permissions=ALL_LIBRARIAN_PERMISSIONS,
     )
     store.create_dashboard_user(
-        username="tech", password=PASSWORD, display_name="技术支持馆员", department="technology",
+        username="tech", password=password, display_name="技术支持馆员", department="technology",
     )
     store.create_announcement(
         title="期末延长开放期间的值班交接", is_pinned=True, author_username="admin",
@@ -63,7 +65,7 @@ def _seed_dashboard(store) -> None:
     )
 
 
-def _create_app(store):
+def _create_app(store, *, public_origin: str = "", password: str = PASSWORD):
     from fastapi import FastAPI
     from fastapi.responses import PlainTextResponse, RedirectResponse
     from starlette.datastructures import Headers, MutableHeaders
@@ -74,6 +76,10 @@ def _create_app(store):
     from support_backend.responder import SupportResponder
     from sample_inbox import seed_inbox
 
+    if public_origin and (password == PASSWORD or len(password) < 16 or not public_origin.startswith("https://")):
+        raise ValueError("公网演示须使用 HTTPS 和独立的强密码")
+    origin = public_origin or ORIGIN
+    authority = urlsplit(origin).netloc
     work = store.db_path.parent
     corpus = ROOT / "rag-poc" / "corpus"
     seeds = ROOT / "data" / "seed-assets"
@@ -85,7 +91,7 @@ def _create_app(store):
     text = branding.read_text(encoding="utf-8").replace("图书馆智能客服", "智能客服演示站")
     branding.write_text(text, encoding="utf-8")
     seed_inbox(store)
-    _seed_dashboard(store)
+    _seed_dashboard(store, password)
 
     responder = SupportResponder(
         store=store, preset_catalog=PresetCatalog.from_dir(work / "presets"),
@@ -101,8 +107,8 @@ def _create_app(store):
     )
     app.state.media_store = store.media_store
     app.state.staff_feedback_media_store = store.staff_feedback_media_store
-    dashboard_origin = f"https://{HOST}:{PORT}"
-    app.include_router(create_dashboard_router(admin_password=PASSWORD, public_origin=dashboard_origin))
+    dashboard_origin = f"https://{authority}"
+    app.include_router(create_dashboard_router(admin_password=password, public_origin=dashboard_origin))
 
     @app.get("/")
     async def index():
@@ -111,23 +117,39 @@ def _create_app(store):
     async def loopback(scope, receive, send):
         if scope["type"] != "http":
             return await app(scope, receive, send)
-        # Adapt only this loopback origin to the HTTPS-only dashboard, never forwarded headers.
         headers = Headers(scope=scope)
-        if headers.getlist("host") != [f"{HOST}:{PORT}"]:
-            return await PlainTextResponse("仅限本机演示", 400)(scope, receive, send)
+        if headers.getlist("host") != [authority]:
+            return await PlainTextResponse("无效的演示站地址", 400)(scope, receive, send)
         if scope["method"] == "POST":
-            if headers.getlist("origin") != [ORIGIN]:
+            if headers.getlist("origin") != [origin]:
                 return await PlainTextResponse("仅限演示站内操作", 403)(scope, receive, send)
             if scope["path"] in {"/dashboard/admin/monitor/probe", "/dashboard/admin/models/probe"}:
                 return await PlainTextResponse("演示站不探测外部服务，请返回上一页。", 403)(scope, receive, send)
-            MutableHeaders(scope=scope)["origin"] = dashboard_origin
+            if not public_origin:
+                MutableHeaders(scope=scope)["origin"] = dashboard_origin
         scope["scheme"] = "https"
-        await app(scope, receive, send)
+
+        async def send_demo(message):
+            # Cookies span ports. Nginx maps only these prefixed names back on ingress.
+            if message["type"] == "http.response.start":
+                message["headers"] = [
+                    (key, b"demo_" + value if key == b"set-cookie" else value)
+                    for key, value in message["headers"]
+                ]
+            await send(message)
+
+        await app(scope, receive, send_demo if public_origin else send)
 
     return loopback
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--public-origin", default="", help="HTTPS origin of the dedicated Nginx demo listener")
+    public_origin = parser.parse_args().public_origin
+    password = PASSWORD
+    if public_origin:
+        password = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "password").read_text(encoding="utf-8").strip()
     # Never import the relay or inherit its paths, credentials or model configuration.
     os.environ.clear()
     sys.addaudithook(_offline)
@@ -136,9 +158,10 @@ def main() -> None:
     from support_backend import SupportStore
 
     with TemporaryDirectory(prefix="library-demo-") as tmp, SupportStore(Path(tmp) / "demo.sqlite") as store:
-        app = _create_app(store)
-        print(f"演示站 {ORIGIN}  流通部 desk / 技术部 tech / 管理员 admin，演示密码 {PASSWORD}。重启重置。")
-        uvicorn.run(app, host=HOST, port=PORT, proxy_headers=False, loop="asyncio", ws="none")
+        app = _create_app(store, public_origin=public_origin, password=password)
+        if not public_origin:
+            print(f"演示站 {ORIGIN}  流通部 desk / 技术部 tech / 管理员 admin，演示密码 {PASSWORD}。重启重置。")
+        uvicorn.run(app, host=HOST, port=8766 if public_origin else PORT, proxy_headers=False, loop="asyncio", ws="none")
 
 
 if __name__ == "__main__":
