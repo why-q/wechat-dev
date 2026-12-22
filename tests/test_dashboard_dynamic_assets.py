@@ -1811,6 +1811,51 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
             headers=self.admin_post_headers,
         )
 
+    def test_history_export_rejects_background_only_corpus(self) -> None:
+        for path in self.dynamic_corpus_dir.iterdir():
+            path.unlink()
+        (self.dynamic_corpus_dir / "9. xxx.txt").write_bytes(b"Background notes\n")
+        self.assertTrue(is_category_seeded(self.runtime_root, "corpus"))
+
+        rejected = self._backup_assets()
+        self.assertEqual(rejected.status_code, 409)
+        self.assertNotIn("content-disposition", rejected.headers)
+        self.assertFalse(zipfile.is_zipfile(io.BytesIO(rejected.body)))
+
+    def test_history_backup_rejects_non_discoverable_markdown_assets(self) -> None:
+        database = self.root / "backup.sqlite"
+        self.store.export_sqlite_backup(database)
+        sqlite = database.read_bytes()
+        greeting = self.templates_dir / "greeting.md"
+        preset = self.dynamic_presets_dir / "1. 开馆时间.md"
+        for category, original, filename in (
+            ("templates", greeting, "greeting.MD"),
+            ("presets", preset, "1.md"),
+            ("presets", preset, "1. 开馆时间.MD"),
+        ):
+            with self.subTest(category=category, filename=filename):
+                content = original.read_bytes()
+                invalid = original.with_name(filename)
+                original.rename(invalid)
+                try:
+                    rejected = self._backup_assets()
+                finally:
+                    invalid.rename(original)
+                self.assertEqual(rejected.status_code, 409)
+                self.assertNotIn("content-disposition", rejected.headers)
+
+                backup = _make_asset_backup({"support.sqlite": sqlite, f"assets/{category}/{filename}": content})
+                with zipfile.ZipFile(io.BytesIO(backup)) as archive:
+                    self.assertEqual(json.loads(archive.read("backup-manifest.json")), {
+                        "includes_assets": True, "asset_file_count": 1, "asset_total_bytes": len(content),
+                        "empty_asset_categories": [], "asset_truncated": False, "asset_omitted_count": 0,
+                    })
+                epoch = self.store.maintenance_epoch
+                self.assertIn("result=history-restore-corrupt", self._restore_backup(backup))
+                self.assertEqual(self.store.maintenance_epoch, epoch)
+                self.assertEqual(original.read_bytes(), content)
+                self.assertFalse(invalid.exists())
+
     def test_hidden_template_blocks_incomplete_backup_and_survives_older_restore(self) -> None:
         original = self._backup_assets()
         self.assertEqual(original.status_code, 200)
@@ -1889,6 +1934,69 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         )
         self.assertEqual(result.status_code, 303)
         return result.headers["location"]
+
+    def test_history_restore_rejects_unmanaged_target_corpus(self) -> None:
+        from support_backend.dashboard_backup import build_history_backup_zip, extract_backup_upload
+
+        source = self.root / "backup-corpus"
+        source.mkdir()
+        incoming = source / "0. Archived.md"
+        content = b"# Archived guide\n\nLibrary services.\n"
+        live = {path: path.read_bytes() for path in self.dynamic_corpus_dir.iterdir() if path.is_file()}
+        for empty in (True, False):
+            if not empty:
+                incoming.write_bytes(content)
+            backup, *_ = build_history_backup_zip(
+                self.store, relay_store=None, operator="admin", now_epoch=self.store.now(),
+                include_assets=True, asset_dirs={"corpus": source},
+            )
+            extracted, empty_categories = {}, set()
+            extract_backup_upload("backup.zip", backup, self.root,
+                                  extracted_assets=extracted, empty_categories=empty_categories)
+            self.assertEqual(extracted, {} if empty else {f"corpus/{incoming.name}": content})
+            self.assertEqual(empty_categories, {"corpus"} if empty else set())
+
+            for filename in ("0. Public.txt", "9. Background.TXT"):
+                with self.subTest(empty=empty, filename=filename):
+                    unsupported = self.dynamic_corpus_dir / filename
+                    unsupported.write_bytes(b"Live text corpus\n")
+                    epoch = self.store.maintenance_epoch
+                    try:
+                        self.assertIn("result=history-restore-corrupt", self._restore_backup(backup))
+                        self.assertEqual(self.store.maintenance_epoch, epoch)
+                        self.assertEqual({path: path.read_bytes() for path in live}, live)
+                        self.assertEqual(unsupported.read_bytes(), b"Live text corpus\n")
+                        self.assertFalse((self.dynamic_corpus_dir / incoming.name).exists())
+                    finally:
+                        unsupported.unlink(missing_ok=True)
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertFalse(self.rebuild_calls)
+        self.assertIsNone(pending_corpus_index_rebuild(self.store.db_path))
+
+    def test_history_restore_without_selected_corpus_preserves_unmanaged_files(self) -> None:
+        for filename in ("0. Public.txt", "9. Background.TXT"):
+            (self.dynamic_corpus_dir / filename).write_bytes(b"Live text corpus\n")
+        live = {path: path.read_bytes() for path in self.dynamic_corpus_dir.iterdir() if path.is_file()}
+        preset = self.dynamic_presets_dir / "1. 开馆时间.md"
+        original = preset.read_bytes()
+        archived = original + b"\nArchived opening hours.\n"
+        database = self.root / "backup.sqlite"
+        self.store.export_sqlite_backup(database)
+        entries = {"support.sqlite": database.read_bytes(), f"assets/presets/{preset.name}": archived}
+        for restore_assets in (False, True):
+            with self.subTest(restore_assets=restore_assets):
+                selected = entries if restore_assets else {**entries, "assets/corpus/0. Archived.md": b"Archive\n"}
+                epoch = self.store.maintenance_epoch
+                location = self._restore_backup(_make_asset_backup(selected), restore_assets=restore_assets)
+                self.assertIn("result=history-restored", location)
+                self.assertGreater(self.store.maintenance_epoch, epoch)
+                self.assertEqual(
+                    {path: path.read_bytes() for path in self.dynamic_corpus_dir.iterdir() if path.is_file()}, live,
+                )
+                self.assertEqual(preset.read_bytes(), archived if restore_assets else original)
+        self.manager.wait_for_idle(timeout=5.0)
+        self.assertFalse(self.rebuild_calls)
+        self.assertIsNone(pending_corpus_index_rebuild(self.store.db_path))
 
     def test_restore_empty_corpus_and_presets_removes_new_files_and_refreshes_index(self) -> None:
         for directory in (self.dynamic_corpus_dir, self.dynamic_presets_dir):
@@ -2144,6 +2252,9 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.responder.reload_templates()
 
         # 2) Backup with include_assets=yes
+        corpus = self.dynamic_corpus_dir / "0. 常见问题.MD"
+        corpus.with_suffix(".md").rename(corpus)
+        corpus_content = corpus.read_bytes()
         backup_resp = self.client.https_request(
             "POST",
             "/dashboard/admin/history/backup",
@@ -2156,16 +2267,16 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(backup_zip_bytes), "r") as zf:
             names = set(zf.namelist())
             manifest = json.loads(zf.read("backup-manifest.json").decode("utf-8"))
+            self.assertEqual(zf.read(f"assets/corpus/{corpus.name}"), corpus_content)
         self.assertTrue(manifest["includes_assets"])
         self.assertGreater(manifest["asset_file_count"], 10)
-        self.assertIn("assets/corpus/0. 常见问题.md", names)
         self.assertIn("assets/presets/1. 开馆时间.md", names)
         self.assertIn("assets/templates/greeting.md", names)
         self.assertIn("assets/filters/emergency_safety.md", names)
         self.assertIn("assets/.seed-state.json", names)
 
         # 3) Mutate/delete runtime assets on disk after backup!
-        (self.dynamic_corpus_dir / "0. 常见问题.md").unlink()
+        corpus.unlink()
         (self.templates_dir / "greeting.md").write_text(
             render_template_markdown(
                 template_id="greeting",
@@ -2198,7 +2309,7 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
         self.assertIn("result=history-restored", r_restore.headers["location"])
         self.assertIn("assets=", r_restore.headers["location"])
         self.manager.wait_for_idle(timeout=5.0)
-        self.assertTrue((self.dynamic_corpus_dir / "0. 常见问题.md").is_file())
+        self.assertEqual(corpus.read_bytes(), corpus_content)
         self.assertEqual(self.responder.template_catalog.get_reply("greeting"), custom_greeting)
         self.assertGreater(self.responder.preset_reloads, reloads_p_before)
         self.assertGreater(self.responder.template_reloads, reloads_t_before)

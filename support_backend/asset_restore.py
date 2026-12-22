@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 import fcntl
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -27,25 +28,25 @@ from .shared import atomic_write_text
 
 
 def matches_asset_pattern(cat: str, filename: str) -> bool:
+    """Include unsupported names here so export cannot mistake them for an empty category."""
     if cat == "eval":
         return filename == EVAL_CASES_FILENAME
-    if cat == "corpus" and filename.startswith("0.") and filename.lower().endswith(".txt"):
-        return True
-    if not filename.lower().endswith(".md"):
-        return False
     if cat == "corpus":
-        return filename.startswith("0.") or filename.startswith("9.")
-    if cat == "presets":
-        return filename.startswith("1.")
-    return True
+        return filename.startswith(("0.", "9.")) and filename.lower().endswith((".md", ".txt"))
+    return filename.lower().endswith(".md") and (cat != "presets" or filename.startswith("1."))
 
 
 def is_backup_asset_file(cat: str, filename: str) -> bool:
-    """Only files accepted on upload may be removed by a restore."""
+    """Only files accepted by both the archive and the runtime loader may be replaced."""
+    if cat == "eval":
+        return filename == EVAL_CASES_FILENAME
+    if cat == "corpus":
+        if not matches_asset_pattern(cat, filename) or not filename.lower().endswith(".md"):
+            return False
+    elif not fnmatchcase(filename, "1.*.md" if cat == "presets" else "*.md"):
+        return False
     return (
-        matches_asset_pattern(cat, filename)
-        and not filename.lower().endswith(".txt")
-        and not filename.startswith(".")
+        not filename.startswith(".")
         and "/" not in filename and "\\" not in filename
         and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in filename)
     )
@@ -381,7 +382,13 @@ def stage_asset_restore(
                     if directory.is_dir():
                         with os.scandir(directory) as entries:
                             for entry in entries:
-                                if entry.name != SEED_STATE_FILENAME and not is_backup_asset_file(cat, entry.name):
+                                managed = is_backup_asset_file(cat, entry.name)
+                                # A retained text source would still be indexed after an empty restore.
+                                if cat == "corpus" and matches_asset_pattern(cat, entry.name) and (
+                                    entry.is_symlink() or (not managed and entry.is_file(follow_symlinks=False))
+                                ):
+                                    raise ValueError("unsafe_assets_zip_path")
+                                if entry.name != SEED_STATE_FILENAME and not managed:
                                     continue
                                 if entry.is_symlink() and entry.name in by_category[cat]:
                                     raise ValueError("unsafe_assets_zip_path")
