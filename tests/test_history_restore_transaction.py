@@ -332,7 +332,7 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
         self.relay.recover_pending(pipeline)
         self.assertIn("pending-relay", [event["msg_id"] for event in self.store.list_events()])
 
-    def test_legacy_asset_errors_only_block_restore_when_assets_selected(self) -> None:
+    def test_missing_manifest_and_bad_assets_only_block_selected_asset_restore(self) -> None:
         runtime = self.store.db_path.parent
         corpus = runtime / "corpus"
         corpus.mkdir()
@@ -347,6 +347,7 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
         corpus_entry = f"assets/corpus/{_CORPUS_FILE}"
         with patch.object(dashboard_module.dashboard_backup, "MAX_UPLOAD_FILE_BYTES", len(_ARCHIVE_CORPUS)):
             for case, member, content in (
+                ("legacy-no-manifest", corpus_entry, _ARCHIVE_CORPUS),
                 ("bad-utf8", corpus_entry, b"\xff"),
                 ("bad-seed-state", "assets/.seed-state.json", b"{"),
                 ("oversized-asset", corpus_entry, _ARCHIVE_CORPUS + b"\n"),
@@ -360,12 +361,15 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
                         archive.write(db, "support.sqlite")
                         for name, raw in {corpus_entry: _ARCHIVE_CORPUS, member: content}.items():
                             archive.writestr(name, raw)
+                        if case != "legacy-no-manifest":
+                            _write_asset_manifest(archive)
                     payload = stream.getvalue()
                     self._ingest(f"live-{case}", "greeting")
                     live_events = self.store.list_events()
 
                     result = self._restore("legacy.zip", payload, restore_assets=True)
-                    self.assertEqual(result["result"], "history-restore-corrupt")
+                    expected = "history-restore-too-large" if case == "oversized-asset" else "history-restore-corrupt"
+                    self.assertEqual(result["result"], expected)
                     self.assertEqual(self.store.list_events(), live_events)
                     self.assertEqual(read_assets(), live_assets)
 
