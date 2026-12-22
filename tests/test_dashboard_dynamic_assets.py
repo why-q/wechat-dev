@@ -1805,6 +1805,55 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
             headers=self.admin_post_headers,
         )
 
+    def test_history_backup_rejects_symlinked_asset_directories(self) -> None:
+        message = "history remains available without assets"
+        self.store.ingest_event(
+            {
+                "to_user": "official-acct",
+                "from_user": "reader-symlink-backup",
+                "msg_type": "text",
+                "msg_id": "symlink-backup-message",
+                "content": message,
+            },
+            FilterDecision(category="question", reason="normal", normalized_text=message),
+        )
+        history_db = self.root / "history-only.sqlite"
+        for directory, dangling in (
+            (self.templates_dir, False),
+            (self.templates_dir, True),
+            (self.dynamic_corpus_dir, False),
+            (self.dynamic_corpus_dir, True),
+        ):
+            with self.subTest(category=directory.name, dangling=dangling), ExitStack() as cleanup:
+                original = directory.rename(self.root / f"original-{directory.name}")
+                cleanup.callback(original.rename, directory)
+                contents = {path.name: path.read_bytes() for path in original.iterdir()}
+                target = self.root / "missing-asset-directory" if dangling else original
+                directory.symlink_to(target, target_is_directory=True)
+                cleanup.callback(directory.unlink, missing_ok=True)
+
+                rejected = self._backup_assets()
+                self.assertEqual(rejected.status_code, 409)
+                self.assertNotIn("content-disposition", rejected.headers)
+                self.assertFalse(zipfile.is_zipfile(io.BytesIO(rejected.body)))
+
+                history_only = self.client.https_request(
+                    "POST", "/dashboard/admin/history/backup", body=b"", headers=self.admin_post_headers,
+                )
+                self.assertEqual(history_only.status_code, 200)
+                with zipfile.ZipFile(io.BytesIO(history_only.body)) as archive:
+                    self.assertFalse(any(name.startswith("assets/") for name in archive.namelist()))
+                    history_db.write_bytes(archive.read("support.sqlite"))
+                with closing(sqlite3.connect(history_db)) as snapshot:
+                    row = snapshot.execute(
+                        "SELECT content FROM inbound_events WHERE msg_id = ?", ("symlink-backup-message",),
+                    ).fetchone()
+                self.assertEqual(row, (message,))
+                self.assertEqual(directory.readlink(), target)
+                self.assertEqual({path.name: path.read_bytes() for path in original.iterdir()}, contents)
+                if dangling:
+                    self.assertFalse(os.path.lexists(target))
+
     def test_history_backup_assets_rejects_invalid_sources(self) -> None:
         private_text = b"private-backup-asset-content"
         self.assertTrue((self.dynamic_presets_dir / "1. 开馆时间.md").is_file())

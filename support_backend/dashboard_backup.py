@@ -73,6 +73,13 @@ class InvalidBackupAsset(ValueError):
         self.relative_path = relative_path
 
 
+def _backup_asset_dir(asset_dirs: Mapping[str, Path | None], category: str) -> Path | None:
+    directory = asset_dirs.get(category)
+    if directory is not None and directory.is_symlink():
+        raise ValueError("unsafe_backup_asset")
+    return directory
+
+
 def _collect_backup_asset_entries(
     asset_dirs: Mapping[str, Path | None],
 ) -> tuple[dict[str, Path], list[str]]:
@@ -92,7 +99,7 @@ def _collect_backup_asset_entries(
         entries[name] = path
 
     for cat in ASSET_CATEGORIES:
-        directory = asset_dirs.get(cat)
+        directory = _backup_asset_dir(asset_dirs, cat)
         try:
             if cat == "eval":
                 if directory is None:
@@ -171,9 +178,9 @@ def build_history_backup_zip(
                 media_names = store.list_retained_media_storage_names() if include_media else ()
             # Pin the bounded asset contents before a restore can replace them during compression.
             if include_assets and asset_dirs:
-                eval_dir = asset_dirs.get("eval")
+                eval_dir = _backup_asset_dir(asset_dirs, "eval")
                 eval_guard = eval_case_bank_lock(eval_dir) if eval_dir is not None else nullcontext()
-                corpus_dir = asset_dirs.get("corpus")
+                corpus_dir = _backup_asset_dir(asset_dirs, "corpus")
                 corpus_guard = _lock_corpus_writes(corpus_dir) if corpus_dir is not None else nullcontext()
                 with eval_guard, corpus_guard:
                     asset_entries, empty_categories = _collect_backup_asset_entries(asset_dirs)
