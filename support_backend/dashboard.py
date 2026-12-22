@@ -8027,6 +8027,8 @@ def create_dashboard_router(
                     asset_dirs=asset_dirs,
                     asset_stats=asset_stats,
                 )
+        except dashboard_backup.InvalidBackupAsset as exc:
+            return _plain_error(409, f"无法恢复「{exc.relative_path}」。请检查文件内容和标识冲突，修正后再备份。")
         except ValueError as exc:
             if str(exc) == "unsafe_backup_asset":
                 return _plain_error(409, "资产中有隐藏文件、符号链接或不支持的文件名。请先整理资产或离线完整备份。")

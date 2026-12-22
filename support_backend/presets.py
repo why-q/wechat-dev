@@ -420,6 +420,12 @@ class PresetDocument:
     is_dynamic: bool = False
 
 
+class PresetConflictError(ValueError):
+    def __init__(self, preset: PresetDocument, message: str) -> None:
+        super().__init__(message)
+        self.source_path = preset.source_path
+
+
 class PresetCatalog:
     """In-memory catalog of `1.` preset answers with collision-free exact alias lookup."""
 
@@ -430,7 +436,7 @@ class PresetCatalog:
 
         for preset in self._presets:
             if preset.preset_id in self._by_id:
-                raise ValueError(f"Duplicate preset id: {preset.preset_id}")
+                raise PresetConflictError(preset, f"Duplicate preset id: {preset.preset_id}")
             self._by_id[preset.preset_id] = preset
             for alias in preset.aliases:
                 key = normalize_alias_text(alias)
@@ -438,8 +444,8 @@ class PresetCatalog:
                     continue
                 existing = self._alias_map.get(key)
                 if existing is not None and existing.preset_id != preset.preset_id:
-                    raise ValueError(
-                        f"Normalized alias {key!r} maps to multiple presets: "
+                    raise PresetConflictError(
+                        preset, f"Normalized alias {key!r} maps to multiple presets: "
                         f"{existing.preset_id} and {preset.preset_id}"
                     )
                 self._alias_map[key] = preset

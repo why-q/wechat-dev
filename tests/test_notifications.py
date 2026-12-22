@@ -1750,6 +1750,18 @@ function flushDownload() {
     });
   }
 
+  const conflict = '无法恢复「presets/1. ' + 'long-name-'.repeat(15) + 'guide.md」。请检查文件内容。';
+  nextFetchResponse = {ok: false, status: 409, text: () => Promise.resolve(conflict)};
+  const beforeConflict = downloaded.length;
+  dispatchWin('submit', { target: backupForm });
+  await flushDownload();
+  const conflictResult = {
+    message: dBody.children[0].textContent,
+    role: dlg.getAttribute('role'),
+    retry: backupForm.getAttribute('data-feedback-submitting') === null,
+    downloaded: downloaded.slice(beforeConflict),
+  };
+
   // 5) Public API: loading -> error transition
   window.__dashboardFeedback.showLoading('正在发送微信回复', '请稍候');
   const apiLoadingBusy = dlg.getAttribute('aria-busy') === 'true';
@@ -1776,6 +1788,7 @@ function flushDownload() {
     afterDl,
     afterDlTruncated,
     afterDlInvalidHdr,
+    conflictResult,
     apiLoadingBusy,
     apiErrorRole,
     apiErrorMsg,
@@ -1834,6 +1847,10 @@ function flushDownload() {
                 self.assertIn("无法确认", result["message"])
                 self.assertIn("backup-manifest.json", result["message"])
                 self.assertIn("清空历史前", result["message"])
+        self.assertIn("presets/1. " + "long-name-" * 15 + "guide.md", out["conflictResult"]["message"])
+        self.assertEqual(out["conflictResult"]["role"], "alertdialog")
+        self.assertTrue(out["conflictResult"]["retry"])
+        self.assertEqual(out["conflictResult"]["downloaded"], [])
         self.assertTrue(out["apiLoadingBusy"])
         self.assertEqual(out["apiErrorRole"], "alertdialog")
         self.assertEqual(out["apiErrorMsg"], "微信接口返回超时")

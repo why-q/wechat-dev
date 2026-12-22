@@ -33,17 +33,27 @@ class BackupSizeLimitTests(unittest.TestCase):
             root = Path(directory)
             (root / "0. guide.md").write_bytes(b"guide")
             (root / "cases.jsonl").write_bytes(b"")
+            seed = b'{"seeded_categories":{"corpus":{"seeded":true},"eval":{"seeded":true}}}'
+            dirs = {"corpus": root, "eval": root, "runtime_root": root}
             with (
                 SupportStore(root / "history.sqlite") as store,
-                patch.object(dashboard_backup, "_MAX_BACKUP_ASSETS_TOTAL_BYTES", 5),
+                patch.object(dashboard_backup, "_MAX_BACKUP_ASSETS_TOTAL_BYTES", 5 + len(seed)),
             ):
+                with self.assertRaisesRegex(ValueError, "backup_too_large"):
+                    dashboard_backup.build_history_backup_zip(
+                        store, relay_store=None, operator="admin", now_epoch=0,
+                        include_assets=True, asset_dirs=dirs,
+                    )
+                (root / ".seed-state.json").write_bytes(seed)
                 payload, *_ = dashboard_backup.build_history_backup_zip(
                     store, relay_store=None, operator="admin", now_epoch=0,
-                    include_assets=True, asset_dirs={"corpus": root, "eval": root},
+                    include_assets=True, asset_dirs=dirs,
                 )
                 extracted = {}
                 dashboard_backup.extract_backup_upload("backup.zip", payload, root, extracted_assets=extracted)
-            self.assertEqual(extracted, {"corpus/0. guide.md": b"guide", "eval/cases.jsonl": b""})
+            self.assertEqual(extracted, {
+                "corpus/0. guide.md": b"guide", "eval/cases.jsonl": b"", ".seed-state.json": seed,
+            })
 
     def test_export_accepts_exact_limit_and_keeps_unlimited_internal_backup(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

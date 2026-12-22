@@ -19,7 +19,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1791,16 +1791,10 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
 
     def test_backup_asset_count_includes_eval_and_seed_files(self) -> None:
         from support_backend import dashboard_backup
-        from support_backend.assets_migration import EVAL_CASES_FILENAME, SEED_STATE_FILENAME
 
-        eval_file = self.root / EVAL_CASES_FILENAME
-        seed_file = self.root / SEED_STATE_FILENAME
-        eval_file.write_text("{}", encoding="utf-8")
-        seed_file.write_text("{}", encoding="utf-8")
-        asset_dirs = {"eval": self.root, "runtime_root": self.root}
+        asset_dirs = {"eval": self.runtime_root / "eval", "runtime_root": self.runtime_root}
         with (
             patch.object(dashboard_backup, "_MAX_BACKUP_ASSET_FILES", 1),
-            patch.object(dashboard_backup, "resolve_active_eval_cases_path", return_value=eval_file),
             self.assertRaisesRegex(ValueError, "backup_too_large"),
         ):
             dashboard_backup._collect_backup_asset_entries(asset_dirs)
@@ -1810,6 +1804,55 @@ class DashboardDynamicAssetsTests(unittest.TestCase):
             "POST", "/dashboard/admin/history/backup", body=b"include_assets=yes",
             headers=self.admin_post_headers,
         )
+
+    def test_history_backup_assets_rejects_invalid_sources(self) -> None:
+        private_text = b"private-backup-asset-content"
+        self.assertTrue((self.dynamic_presets_dir / "1. 开馆时间.md").is_file())
+        self.app.state.eval_dir = self.runtime_root / "eval"
+        conflicts = {
+            f"templates/duplicate-{suffix}.md": render_template_markdown(
+                template_id="backup_conflict", title="临时问候", slot="custom",
+                required=False, enabled=True, body=f"{private_text.decode()} {suffix}",
+            ).encode()
+            for suffix in ("a", "b")
+        }
+        for case, files in (
+            ("legacy_blank_preset", {
+                "presets/1. legacy-empty.md": b"---\nid: legacy-empty\ntitle: " + private_text + b"\n---\n \n",
+            }),
+            ("invalid_utf8", {"corpus/0. invalid-encoding.md": private_text + b"\xff\n"}),
+            ("nul", {"corpus/0. nul.md": private_text + b"\x00\n"}),
+            ("template", {"templates/broken.md": b"---\nid: [unclosed\n---\n" + private_text + b"\n"}),
+            ("eval", {f"eval/{EVAL_CASES_FILENAME}": b'{"private":"' + private_text + b'"\n'}),
+            ("seed_state", {".seed-state.json": b'{"private":"' + private_text + b'"\n'}),
+            ("catalog_conflict", conflicts),
+        ):
+            with self.subTest(case=case), ExitStack() as restore_files:
+                for relative_path, content in files.items():
+                    path = self.runtime_root / relative_path
+                    if path.exists():
+                        restore_files.callback(path.write_bytes, path.read_bytes())
+                    else:
+                        restore_files.callback(path.unlink, missing_ok=True)
+                    path.write_bytes(content)
+
+                rejected = self._backup_assets()
+                self.assertEqual(rejected.status_code, 409)
+                self.assertNotIn("content-disposition", rejected.headers)
+                self.assertFalse(zipfile.is_zipfile(io.BytesIO(rejected.body)))
+                self.assertTrue(any(name in rejected.text for name in files), rejected.text)
+                self.assertNotIn(private_text, rejected.body)
+                self.assertNotIn(str(self.root), rejected.text)
+                self.assertNotIn(str(self.root).encode(), rejected.body)
+
+                history_only = self.client.https_request(
+                    "POST", "/dashboard/admin/history/backup", body=b"", headers=self.admin_post_headers,
+                )
+                self.assertEqual(history_only.status_code, 200)
+                with zipfile.ZipFile(io.BytesIO(history_only.body)) as archive:
+                    names = archive.namelist()
+                    self.assertIn("support.sqlite", names)
+                    self.assertFalse(any(name.startswith("assets/") for name in names))
 
     def test_history_export_rejects_background_only_corpus(self) -> None:
         for path in self.dynamic_corpus_dir.iterdir():

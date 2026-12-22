@@ -13,7 +13,12 @@ import tempfile
 from typing import Any
 import zipfile
 
-from .asset_restore import is_backup_asset_file as _is_backup_asset_file, matches_asset_pattern
+from .asset_restore import (
+    MAX_SEED_STATE_BYTES,
+    is_backup_asset_file as _is_backup_asset_file,
+    matches_asset_pattern,
+    prepare_seed_targets,
+)
 from .assets_migration import (
     ASSET_CATEGORIES,
     EVAL_CASES_FILENAME,
@@ -42,7 +47,7 @@ from .media import (
 )
 from .monitor import MAX_BACKUP_RELAY_BYTES, MAX_BACKUP_SQLITE_BYTES
 from .policies import validate_policy_markdown
-from .presets import PresetCatalog, _preset_document, split_frontmatter
+from .presets import PresetCatalog, PresetConflictError, _preset_document, split_frontmatter
 from .prompts import BASE_CONTEXT_FILENAME, MAX_PROMPT_BODY_CHARS, validate_prompt_markdown
 from .rag_pipeline import _lock_corpus_writes
 from .schema import SCHEMA_VERSION
@@ -58,6 +63,14 @@ _BACKUP_MULTIPART_HEADROOM_BYTES = 16 * 1024
 _BACKUP_ZIP_MANIFEST_RESERVE_BYTES = 4 * 1024
 _SQLITE_MAGIC = b"SQLite format 3\x00"
 _UTC8 = timezone(timedelta(hours=8))
+
+
+class InvalidBackupAsset(ValueError):
+    """Keep filenames out of the restore log and parser details out of the response."""
+
+    def __init__(self, relative_path: str) -> None:
+        super().__init__("invalid_backup_assets")
+        self.relative_path = relative_path
 
 
 def _collect_backup_asset_entries(
@@ -80,20 +93,26 @@ def _collect_backup_asset_entries(
 
     for cat in ASSET_CATEGORIES:
         directory = asset_dirs.get(cat)
-        if cat == "eval":
-            if directory is not None:
+        try:
+            if cat == "eval":
+                if directory is None:
+                    continue
                 path = resolve_active_eval_cases_path(DEFAULT_EVAL_CASES_PATH, directory, runtime_root=root)
-                if path.is_symlink():
-                    raise ValueError("unsafe_backup_asset")
-                if path.is_file():
-                    add_entry(f"assets/eval/{EVAL_CASES_FILENAME}", path)
+            elif cat == "corpus" and static is not None:
+                sources = resolve_active_corpus_dirs(static, dynamic)
+            elif cat == "presets":
+                sources = resolve_active_presets_dirs(asset_dirs.get("static_presets") or static, directory)
+            else:
+                sources = (directory, None)
+        except (ValueError, RecursionError) as exc:
+            # Resolving active sources can read the marker before it is snapshotted.
+            raise InvalidBackupAsset(SEED_STATE_FILENAME) from exc
+        if cat == "eval":
+            if path.is_symlink():
+                raise ValueError("unsafe_backup_asset")
+            if path.is_file():
+                add_entry(f"eval/{EVAL_CASES_FILENAME}", path)
             continue
-        if cat == "corpus" and static is not None:
-            sources = resolve_active_corpus_dirs(static, dynamic)
-        elif cat == "presets":
-            sources = resolve_active_presets_dirs(asset_dirs.get("static_presets") or static, directory)
-        else:
-            sources = (directory, None)
         before = len(entries)
         for source in sources:
             if source is None or not source.is_dir():
@@ -101,13 +120,13 @@ def _collect_backup_asset_entries(
             for path in source.iterdir():
                 if _is_backup_asset_file(cat, path.name) and not path.is_symlink():
                     if path.is_file():
-                        add_entry(f"assets/{cat}/{path.name}", path)
+                        add_entry(f"{cat}/{path.name}", path)
                 elif matches_asset_pattern(cat, path.name):
                     raise ValueError("unsafe_backup_asset")
         if len(entries) == before and directory is not None and directory.is_dir():
             empty_categories.append(cat)
     if state is not None and state.is_file():
-        add_entry(f"assets/{SEED_STATE_FILENAME}", state)
+        add_entry(SEED_STATE_FILENAME, state)
     return entries, empty_categories
 
 
@@ -158,17 +177,23 @@ def build_history_backup_zip(
                 corpus_guard = _lock_corpus_writes(corpus_dir) if corpus_dir is not None else nullcontext()
                 with eval_guard, corpus_guard:
                     asset_entries, empty_categories = _collect_backup_asset_entries(asset_dirs)
-                    for arcname, path in asset_entries.items():
-                        limit = 64 * 1024 if path.name == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
+                    for rel_key, path in asset_entries.items():
+                        limit = MAX_SEED_STATE_BYTES if path.name == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
                         limit = min(limit, _MAX_BACKUP_ASSETS_TOTAL_BYTES - asset_bytes_total)
-                        with path.open("rb") as source:
-                            raw_asset = source.read(limit + 1)
+                        try:
+                            with path.open("rb") as source:
+                                raw_asset = source.read(limit + 1)
+                        except OSError as exc:
+                            raise InvalidBackupAsset(rel_key) from exc
                         if len(raw_asset) > limit:
                             raise ValueError("backup_too_large")
-                        asset_snapshot[arcname] = raw_asset
+                        asset_snapshot[rel_key] = raw_asset
                         asset_bytes_total += len(raw_asset)
         asset_count = len(asset_snapshot)
         includes_assets = bool(asset_count or empty_categories)
+        if includes_assets:
+            assert asset_dirs is not None
+            _validate_export_snapshot(asset_snapshot, empty_categories, asset_bytes_total, asset_dirs)
         if sqlite_path.stat().st_size > MAX_BACKUP_SQLITE_BYTES:
             raise ValueError("backup_too_large")
         includes_relay = relay_bytes is not None
@@ -188,8 +213,8 @@ def build_history_backup_zip(
                 zf.writestr("relay-events.jsonl", relay_bytes)
                 relay_bytes = None
 
-            for arcname, raw_asset in asset_snapshot.items():
-                zf.writestr(arcname, raw_asset)
+            for rel_key, raw_asset in asset_snapshot.items():
+                zf.writestr(f"assets/{rel_key}", raw_asset)
             asset_snapshot.clear()
 
             if include_media:
@@ -472,22 +497,11 @@ def extract_backup_upload(
             assets_total_bytes = 0
             for rel_key, ainfo in asset_infos.items():
                 remaining_asset_budget = _MAX_BACKUP_ASSETS_TOTAL_BYTES - assets_total_bytes
-                max_entry = 64 * 1024 if rel_key == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
+                max_entry = MAX_SEED_STATE_BYTES if rel_key == SEED_STATE_FILENAME else MAX_UPLOAD_FILE_BYTES
                 per_file_cap = min(max_entry, remaining_asset_budget)
                 raw_asset = _read_zip_member_bounded(zf, ainfo, max_bytes=per_file_cap)
-                if len(raw_asset) != ainfo.file_size or b"\x00" in raw_asset:
+                if len(raw_asset) != ainfo.file_size:
                     raise ValueError("invalid_backup_assets")
-                try:
-                    decoded_asset = raw_asset.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise ValueError("invalid_backup_assets") from exc
-                if rel_key == SEED_STATE_FILENAME:
-                    try:
-                        parsed_seed = json.loads(decoded_asset)
-                    except ValueError as exc:
-                        raise ValueError("invalid_backup_assets") from exc
-                    if not isinstance(parsed_seed, dict):
-                        raise ValueError("invalid_backup_assets")
                 if extracted_assets is not None:
                     extracted_assets[rel_key] = raw_asset
                 assets_total_bytes += len(raw_asset)
@@ -505,14 +519,14 @@ def extract_backup_upload(
     return sqlite_dest, None, {}
 
 
-def _split_backup_markdown(text: str) -> tuple[dict[str, object], str]:
+def _split_backup_markdown(text: str, rel_key: str) -> tuple[dict[str, object], str]:
     # Match Path.read_text() in the loaders without changing the bytes to be published.
     try:
         meta, body = split_frontmatter(text.replace("\r\n", "\n").replace("\r", "\n"))
-    except _FILE_PARSE_ERRORS as exc:
-        raise ValueError("invalid_backup_assets") from exc
+    except (*_FILE_PARSE_ERRORS, RecursionError) as exc:
+        raise InvalidBackupAsset(rel_key) from exc
     if not body:
-        raise ValueError("invalid_backup_assets")
+        raise InvalidBackupAsset(rel_key)
     return meta, body
 
 
@@ -546,7 +560,7 @@ def _validate_restored_catalog(cat: str, files: Mapping[str, str], directory: Pa
     presets = []
     for leaf, text in _restored_catalog_files(cat, files, directory):
         if cat == "presets":
-            meta, body = _split_backup_markdown(text)
+            meta, body = _split_backup_markdown(text, f"{cat}/{leaf}")
             presets.append(_preset_document(meta, body, Path(leaf), is_dynamic=True))
             continue
         if cat == "templates":
@@ -557,7 +571,7 @@ def _validate_restored_catalog(cat: str, files: Mapping[str, str], directory: Pa
             valid, asset_id = rule.ok, rule.rule_id
         elif cat == "prompts" and leaf == BASE_CONTEXT_FILENAME:
             if not 0 < len(text.lstrip("\ufeff").strip()) <= MAX_PROMPT_BODY_CHARS:
-                raise ValueError("invalid_backup_assets")
+                raise InvalidBackupAsset(f"{cat}/{leaf}")
             continue
         elif cat == "prompts":
             prompt = validate_prompt_markdown(text)
@@ -568,13 +582,13 @@ def _validate_restored_catalog(cat: str, files: Mapping[str, str], directory: Pa
         else:
             raise ValueError("invalid_backup_assets")
         if not valid or asset_id in seen_ids:
-            raise ValueError("invalid_backup_assets")
+            raise InvalidBackupAsset(f"{cat}/{leaf}")
         seen_ids.add(asset_id)
     if presets:
         try:
             PresetCatalog(presets)
-        except ValueError as exc:
-            raise ValueError("invalid_backup_assets") from exc
+        except PresetConflictError as exc:
+            raise InvalidBackupAsset(f"{cat}/{exc.source_path.name}") from exc
 
 
 def validate_backup_assets(
@@ -588,11 +602,13 @@ def validate_backup_assets(
     seed_state_text: str | None = None
 
     for rel_key, raw_bytes in extracted_assets.items():
-        text = raw_bytes.decode("utf-8")
+        if b"\x00" in raw_bytes:
+            raise InvalidBackupAsset(rel_key)
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise InvalidBackupAsset(rel_key) from exc
         if rel_key == SEED_STATE_FILENAME:
-            parsed = json.loads(text)
-            if not isinstance(parsed, dict):
-                raise ValueError("invalid_backup_assets")
             seed_state_text = text
             continue
         if "/" not in rel_key:
@@ -601,12 +617,12 @@ def validate_backup_assets(
         if cat not in _BACKUP_ASSET_CATEGORIES or not _is_backup_asset_file(cat, leaf):
             raise ValueError("unsafe_assets_zip_path")
         if cat == "corpus":
-            _split_backup_markdown(text)
+            _split_backup_markdown(text, rel_key)
         elif cat == "eval":
             try:
                 parsed_eval = parse_eval_cases_jsonl(text, split="all")
-            except (ValueError, TypeError) as exc:
-                raise ValueError("invalid_backup_assets") from exc
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise InvalidBackupAsset(rel_key) from exc
             seen_ids: set[str] = set()
             intent_splits: dict[str, set[str]] = {}
             for item in parsed_eval:
@@ -617,14 +633,31 @@ def validate_backup_assets(
                     or item.expected_action not in VALID_ACTIONS
                     or item.abstain_reason not in VALID_ABSTAIN_REASONS
                 ):
-                    raise ValueError("invalid_backup_assets")
+                    raise InvalidBackupAsset(rel_key)
                 seen_ids.add(item.case_id)
                 intent_splits.setdefault(item.intent_group, set()).add(item.split)
             if any(len(splits) > 1 for splits in intent_splits.values()):
-                raise ValueError("invalid_backup_assets")
+                raise InvalidBackupAsset(rel_key)
         by_category.setdefault(cat, {})[leaf] = text
 
     for cat, files in by_category.items():
         if cat not in {"corpus", "eval"}:
             _validate_restored_catalog(cat, files, target_dirs.get(cat))
     return by_category, seed_state_text
+
+
+def _validate_export_snapshot(
+    snapshot: Mapping[str, bytes], empty: list[str], total: int, asset_dirs: Mapping[str, Path | None],
+) -> None:
+    categories, seed = validate_backup_assets(snapshot, target_dirs={}, empty_categories=set(empty))
+    try:
+        final_seed = prepare_seed_targets(
+            asset_dirs.get("runtime_root"), categories, asset_dirs, local_text=seed, backup_text=None,
+        )["root"]
+    except (ValueError, OSError) as exc:
+        if str(exc) == "backup_too_large":
+            raise
+        raise InvalidBackupAsset(SEED_STATE_FILENAME) from exc
+    final_bytes = total - len(snapshot.get(SEED_STATE_FILENAME, b"")) + len(final_seed.encode("utf-8"))
+    if final_bytes > _MAX_BACKUP_ASSETS_TOTAL_BYTES or len(snapshot) + int(seed is None) > _MAX_BACKUP_ASSET_FILES:
+        raise ValueError("backup_too_large")
