@@ -84,7 +84,8 @@ class SessionRowTests(unittest.TestCase):
         for attr in ('data-handled="1"', 'data-auto-handled="0"', 'data-staff-replied="1"', 'data-ignored="0"'):
             self.assertIn(attr, attrs)
         self.assertIn("会话 3 条消息", html)
-        self.assertRegex(html, r'<div class="inbox-session-meta">[^\n]*>馆员已回复</span>')
+        self.assertEqual(html.count(">馆员已回复<"), 1)
+        self.assertLess(html.index("手机可以联网吗？"), html.index(">馆员已回复<"))
         self.assertEqual(_row_seqs(render_inbox(self.store, inbox_filter="hide_replied")), [])
         for hidden in ("查看更早消息", "哪里可以充电？", "自习区有插座吗？", "旧批次参考草稿"):
             self.assertNotIn(hidden, html)
@@ -127,7 +128,8 @@ class SessionRowTests(unittest.TestCase):
             self.assertIn('data-auto-replied="0"', attrs)
             self.assertIn('data-auto-handled="0"', attrs)
             self.assertIn('data-handled="0"', attrs)
-            self.assertIn("未回复", html)
+            self.assertEqual(html.count(">未回复<"), 1)
+            self.assertLess(html.index("请问知网怎么用？"), html.index(">未回复<"))
             self.assertNotIn("inbox-session-cases", html)
 
         history = format_inbox_history_payload(self.store.get_inbox_message_history(latest.seq, scope="session"))
@@ -145,7 +147,10 @@ class SessionRowTests(unittest.TestCase):
         self.assertEqual(_row_seqs(render_inbox(self.store, inbox_filter="hide_replied")), [])
 
         self.reply("preset_exact", latest.batch.batch_id, "使用图书馆网站。")
-        attrs = _row_attrs(render_inbox(self.store), latest.seq)
+        html = render_inbox(self.store)
+        self.assertEqual(html.count(">智能客服已回复<"), 1)
+        self.assertIn(">智能客服已回复</summary>", html)
+        attrs = _row_attrs(html, latest.seq)
         self.assertIn('data-auto-handled="1"', attrs)
         self.assertEqual(_row_seqs(render_inbox(self.store, inbox_filter="unreplied")), [])
 

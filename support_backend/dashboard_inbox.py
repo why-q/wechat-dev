@@ -1292,7 +1292,7 @@ def _render_session_state(row: Mapping[str, Any], *, auto_replied: bool, staff_r
     if row["session_ignored"]:
         return '<span class="badge muted case-state">已忽略</span>'
     if not row["session_handled"]:
-        if not row["previous_batches"] and any(
+        if any(
             member.get("ignored") or member.get("auto_replied") or member.get("staff_replied")
             for member in row.get("messages", ())
         ):
@@ -1332,13 +1332,14 @@ def _render_inbox_session(
     )
     auto_replied = bool(row["session_auto_handled"] and not row["session_ignored"])
     staff_replied = bool(row["session_handled"] and row["session_staff_replied"])
-    session_state = _render_session_state(row, auto_replied=auto_replied, staff_replied=staff_replied)
     if previous_batches:
         state_html = '<span class="inbox-batch-label">最新批次</span>'
         if not has_sent_reply or is_ignored:
             state_html += _render_inbox_state(row)
+    elif has_sent_reply and auto_replied and not is_ignored:
+        state_html = ""
     else:
-        state_html = "" if has_sent_reply and auto_replied and not is_ignored else session_state
+        state_html = _render_session_state(row, auto_replied=auto_replied, staff_replied=staff_replied)
     emergency = any(case["case_kind"] == "emergency" and case["status"] == "open" for case in row["session_cases"])
     if not emergency:
         emergency = any(
@@ -1352,7 +1353,7 @@ def _render_inbox_session(
     session_meta = (
         '<div class="inbox-session-meta">'
         f'<span class="inbox-session-count">会话 {row["session_message_count"]} 条消息</span>'
-        f'{session_state if previous_batches else ""}{urgent_html}'
+        f'{urgent_html}'
         f'<time class="inbox-time" datetime="{escape_html(row["session_activity"])}" '
         f'title="最后交流 {escape_html(activity_full)}">最后交流 {escape_html(activity_short)}</time></div>'
     )
