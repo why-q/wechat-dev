@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
@@ -22,7 +22,7 @@ from .assets_migration import (
     resolve_active_eval_cases_path,
     resolve_active_presets_dirs,
 )
-from .dashboard_rag import MAX_UPLOAD_FILE_BYTES, _ZipDirectoryTooLarge, _preflight_zip_directory
+from .dashboard_rag import MAX_UPLOAD_FILE_BYTES, _FILE_PARSE_ERRORS, _ZipDirectoryTooLarge, _preflight_zip_directory
 from .db import SupportStore
 from .eval_schema import (
     DEFAULT_EVAL_CASES_PATH,
@@ -42,7 +42,7 @@ from .media import (
 )
 from .monitor import MAX_BACKUP_RELAY_BYTES, MAX_BACKUP_SQLITE_BYTES
 from .policies import validate_policy_markdown
-from .presets import split_frontmatter
+from .presets import PresetCatalog, _preset_document, split_frontmatter
 from .prompts import BASE_CONTEXT_FILENAME, MAX_PROMPT_BODY_CHARS, validate_prompt_markdown
 from .rag_pipeline import _lock_corpus_writes
 from .schema import SCHEMA_VERSION
@@ -505,14 +505,86 @@ def extract_backup_upload(
     return sqlite_dest, None, {}
 
 
+def _split_backup_markdown(text: str) -> tuple[dict[str, object], str]:
+    # Match Path.read_text() in the loaders without changing the bytes to be published.
+    try:
+        meta, body = split_frontmatter(text.replace("\r\n", "\n").replace("\r", "\n"))
+    except _FILE_PARSE_ERRORS as exc:
+        raise ValueError("invalid_backup_assets") from exc
+    if not body:
+        raise ValueError("invalid_backup_assets")
+    return meta, body
+
+
+def _restored_catalog_files(
+    cat: str, files: Mapping[str, str], directory: Path | None,
+) -> Iterator[tuple[str, str]]:
+    yield from files.items()
+    if directory is None or not directory.is_dir():
+        return
+    if directory.is_symlink():
+        raise ValueError("unsafe_assets_zip_path")
+    # The loader also sees protected files (e.g. hidden templates) left by a restore.
+    remaining = _MAX_BACKUP_ASSETS_TOTAL_BYTES
+    for path in directory.glob("1.*.md" if cat == "presets" else "*.md"):
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("unsafe_assets_zip_path")
+        if _is_backup_asset_file(cat, path.name):
+            continue
+        limit = min(remaining, MAX_UPLOAD_FILE_BYTES)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as source:
+            raw = source.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("backup_too_large")
+        remaining -= len(raw)
+        yield path.name, raw.decode("utf-8")
+
+
+def _validate_restored_catalog(cat: str, files: Mapping[str, str], directory: Path | None) -> None:
+    seen_ids: set[str] = set()
+    presets = []
+    for leaf, text in _restored_catalog_files(cat, files, directory):
+        if cat == "presets":
+            meta, body = _split_backup_markdown(text)
+            presets.append(_preset_document(meta, body, Path(leaf), is_dynamic=True))
+            continue
+        if cat == "templates":
+            template = validate_template_markdown(text)
+            valid, asset_id = template.ok, template.template_id
+        elif cat == "filters":
+            rule = validate_filter_rule_markdown(text)
+            valid, asset_id = rule.ok, rule.rule_id
+        elif cat == "prompts" and leaf == BASE_CONTEXT_FILENAME:
+            if not 0 < len(text.lstrip("\ufeff").strip()) <= MAX_PROMPT_BODY_CHARS:
+                raise ValueError("invalid_backup_assets")
+            continue
+        elif cat == "prompts":
+            prompt = validate_prompt_markdown(text)
+            valid, asset_id = prompt.ok, prompt.prompt_id
+        elif cat == "policies":
+            policy = validate_policy_markdown(text)
+            valid, asset_id = policy.ok, policy.policy_id
+        else:
+            raise ValueError("invalid_backup_assets")
+        if not valid or asset_id in seen_ids:
+            raise ValueError("invalid_backup_assets")
+        seen_ids.add(asset_id)
+    if presets:
+        try:
+            PresetCatalog(presets)
+        except ValueError as exc:
+            raise ValueError("invalid_backup_assets") from exc
+
+
 def validate_backup_assets(
     extracted_assets: Mapping[str, bytes],
+    *,
+    target_dirs: Mapping[str, Path | None],
+    empty_categories: set[str],
 ) -> tuple[dict[str, dict[str, str]], str | None]:
-    """Validate assets without changing the bytes counted in the backup manifest."""
-    if not extracted_assets:
-        return {}, None
-
-    by_category: dict[str, dict[str, str]] = {}
+    """Check the final catalogs under the publication locks, before history maintenance."""
+    by_category: dict[str, dict[str, str]] = {cat: {} for cat in empty_categories}
     seed_state_text: str | None = None
 
     for rel_key, raw_bytes in extracted_assets.items():
@@ -528,32 +600,8 @@ def validate_backup_assets(
         cat, leaf = rel_key.split("/", 1)
         if cat not in _BACKUP_ASSET_CATEGORIES or not _is_backup_asset_file(cat, leaf):
             raise ValueError("unsafe_assets_zip_path")
-        if cat in ("corpus", "presets"):
-            try:
-                _, body = split_frontmatter(text)
-            except Exception as exc:
-                raise ValueError("invalid_backup_assets") from exc
-            if not body.strip():
-                raise ValueError("invalid_backup_assets")
-        elif cat == "templates":
-            val_tpl = validate_template_markdown(text, allow_overwrite=True)
-            if not val_tpl.ok:
-                raise ValueError("invalid_backup_assets")
-        elif cat == "filters":
-            val_flt = validate_filter_rule_markdown(text, allow_overwrite=True)
-            if not val_flt.ok:
-                raise ValueError("invalid_backup_assets")
-        elif cat == "prompts" and leaf == BASE_CONTEXT_FILENAME:
-            if not 0 < len(text.lstrip("\ufeff").strip()) <= MAX_PROMPT_BODY_CHARS:
-                raise ValueError("invalid_backup_assets")
-        elif cat == "prompts":
-            val_prm = validate_prompt_markdown(text, allow_overwrite=True)
-            if not val_prm.ok:
-                raise ValueError("invalid_backup_assets")
-        elif cat == "policies":
-            val_pol = validate_policy_markdown(text, allow_overwrite=True)
-            if not val_pol.ok:
-                raise ValueError("invalid_backup_assets")
+        if cat == "corpus":
+            _split_backup_markdown(text)
         elif cat == "eval":
             try:
                 parsed_eval = parse_eval_cases_jsonl(text, split="all")
@@ -576,4 +624,7 @@ def validate_backup_assets(
                 raise ValueError("invalid_backup_assets")
         by_category.setdefault(cat, {})[leaf] = text
 
+    for cat, files in by_category.items():
+        if cat not in {"corpus", "eval"}:
+            _validate_restored_catalog(cat, files, target_dirs.get(cat))
     return by_category, seed_state_text

@@ -8114,16 +8114,11 @@ def create_dashboard_router(
                     empty_categories=empty_categories,
                 )
                 validated_assets: tuple[dict[str, dict[str, str]], str | None] | None = None
-                if restore_assets and (extracted_assets or empty_categories):
-                    validated_assets = await asyncio.to_thread(dashboard_backup.validate_backup_assets, extracted_assets)
-                    for cat in empty_categories:
-                        validated_assets[0][cat] = {}
-
                 reload_config = getattr(pipeline, "_reload_restored_configuration", None)
                 media_store = store.media_store
                 media_stats: dict[str, int] = {}
                 target_dirs: dict[str, Path | None] = {}
-                if validated_assets is not None:
+                if restore_assets and (extracted_assets or empty_categories):
                     _, corpus_dir, presets_dir, _, _, _ = _rag_paths_from_request(request, store)
                     templates_dir, filters_dir, _ = _extra_asset_paths_from_request(request, store)
                     prompts_dir, policies_dir = _prompt_policy_dirs_from_request(request, store)
@@ -8279,8 +8274,12 @@ def create_dashboard_router(
                                 finish_asset_restore(asset_stage)
 
                 run_maintenance = getattr(pipeline, "_run_history_maintenance", asyncio.to_thread)
-                if validated_assets is not None:
+                if target_dirs:
                     async with preset_publish_lock, templates_lock, filters_lock, prompts_lock, policies_lock:
+                        validated_assets = await asyncio.to_thread(
+                            dashboard_backup.validate_backup_assets, extracted_assets,
+                            target_dirs=target_dirs, empty_categories=empty_categories,
+                        )
                         restored_counts, relay_restored, assets_restored = await run_maintenance(_restore_history)
                 else:
                     restored_counts, relay_restored, assets_restored = await run_maintenance(_restore_history)

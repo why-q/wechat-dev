@@ -22,6 +22,8 @@ from support_backend import dashboard as dashboard_module
 from support_backend.asset_restore import recover_asset_restore
 from support_backend.dashboard import create_dashboard_router
 from support_backend.filters import FilterDecision
+from support_backend.presets import render_preset_markdown
+from support_backend.templates import render_template_markdown
 from tests.test_dashboard import _ASGIClient, _basic_auth
 
 
@@ -31,6 +33,7 @@ _SECOND_NAME = "b" * 32 + ".png"
 _ARCHIVE_RELAY = b'{"msg_id":"archived-relay"}\n'
 _ARCHIVE_CORPUS = b"# Archive\n\nArchived guide.\n"
 _CORPUS_FILE = "9. Handbook.md"
+_SEED_ASSETS = Path(__file__).resolve().parents[1] / "data" / "seed-assets"
 
 
 def _write_asset_manifest(archive: ZipFile) -> None:
@@ -182,6 +185,106 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, _PNG + b"live bytes")
         self.assertEqual(self.relay.log_path.read_bytes(), self.live_log)
+
+    def _restore_catalog_archive(self, db: Path, directory: Path, files: dict[str, bytes]) -> dict[str, str]:
+        category = directory.name
+        payload = _make_asset_backup({
+            "support.sqlite": db.read_bytes(),
+            "relay-events.jsonl": _ARCHIVE_RELAY,
+            **{f"assets/{category}/{name}": raw for name, raw in files.items()},
+        })
+        with ZipFile(io.BytesIO(payload)) as backup:
+            self.assertEqual(json.loads(backup.read("backup-manifest.json")), {
+                "includes_assets": True,
+                "asset_file_count": len(files),
+                "asset_total_bytes": sum(len(raw) for raw in files.values()),
+                "empty_asset_categories": [],
+                "asset_truncated": False,
+                "asset_omitted_count": 0,
+            })
+        dir_setting = "SUPPORT_DYNAMIC_PRESETS_DIR" if category == "presets" else f"SUPPORT_{category.upper()}_DIR"
+        with patch.dict(os.environ, {dir_setting: str(directory)}):
+            return self._restore("catalogs.zip", payload, restore_assets=True)
+
+    def _assert_catalog_conflict_rejected(
+        self, db: Path, category: str, *, archived: dict[str, bytes], live: dict[str, bytes],
+    ) -> None:
+        directory = self.store.db_path.parent / category
+        directory.mkdir(exist_ok=True)
+        for name, raw in live.items():
+            (directory / name).write_bytes(raw)
+        epoch = self.store.maintenance_epoch
+        events = self.store.list_events()
+
+        result = self._restore_catalog_archive(db, directory, archived)
+
+        self.assertEqual(result["result"], "history-restore-corrupt")
+        self.assertEqual(self.store.maintenance_epoch, epoch)
+        self.assertEqual(self.store.list_events(), events)
+        self.assertEqual(self.relay.log_path.read_bytes(), self.live_log)
+        self.assertEqual(self.media.read_bytes(_LIVE_NAME), _PNG + b"live bytes")
+        self.assertEqual({path.name: path.read_bytes() for path in directory.iterdir()}, live)
+
+    def test_restore_rejects_duplicate_catalog_ids_in_distinct_files(self) -> None:
+        db = self._export_archived_history("archived-catalogs")
+        for category, filename in (
+            ("templates", "greeting.md"),
+            ("filters", "greeting.md"),
+            ("policies", "article_cleaning_rules.md"),
+            ("prompts", "clarify_question.md"),
+        ):
+            with self.subTest(category=category):
+                seed = (_SEED_ASSETS / category / filename).read_bytes()
+                self._assert_catalog_conflict_rejected(
+                    db, category,
+                    archived={filename: seed, "renamed.md": seed + b"\nBackup revision.\n"},
+                    live={filename: seed + b"\nLocal revision.\n"},
+                )
+
+    def test_restore_rejects_conflicting_fixed_answers(self) -> None:
+        def answer(preset_id: str, alias: str) -> bytes:
+            return render_preset_markdown(
+                preset_id=preset_id, title=alias, aliases=[alias], applicability="All readers",
+                body="Check the library website for current information.",
+            ).encode()
+
+        db = self._export_archived_history("archived-presets")
+        first = answer("library_hours", "Library hours")
+        live = {"1. Live.md": answer("live_contact", "Library contacts")}
+        for conflict, second in (
+            ("duplicate-id", answer("library_hours", "Contact a librarian")),
+            ("normalized-alias", answer("another_hours", "ＬＩＢＲＡＲＹ　ＨＯＵＲＳ？")),
+        ):
+            with self.subTest(conflict=conflict):
+                self._assert_catalog_conflict_rejected(
+                    db, "presets", archived={"1. A.md": first, "1. B.md": second}, live=live,
+                )
+
+    def test_restore_rejects_same_id_shadowed_by_retained_hidden_template(self) -> None:
+        db = self._export_archived_history("archived-hidden-template")
+        archived = render_template_markdown(
+            template_id="custom_reply", title="Library notice", body="Backup notice.",
+        ).encode()
+        self._assert_catalog_conflict_rejected(
+            db, "templates", archived={"custom_reply.md": archived},
+            live={".custom-reply.md": archived.replace(b"Backup notice.", b"Live notice.")},
+        )
+
+    def test_restore_accepts_renamed_template_replacing_same_id(self) -> None:
+        db = self._export_archived_history("archived-template-replacement")
+        directory = self.store.db_path.parent / "templates"
+        directory.mkdir()
+        seed = (_SEED_ASSETS / "templates" / "greeting.md").read_bytes()
+        previous = directory / "old-greeting.md"
+        previous.write_bytes(seed + b"\nLocal revision.\n")
+
+        result = self._restore_catalog_archive(db, directory, {"greeting.md": seed})
+
+        self.assertEqual(result["result"], "history-restored")
+        self.assertEqual(self.store.maintenance_epoch, self.epoch + 1)
+        self.assertEqual([row["msg_id"] for row in self.store.list_events()], ["archived-template-replacement"])
+        self.assertFalse(previous.exists())
+        self.assertEqual((directory / "greeting.md").read_bytes(), seed)
 
     def test_invalid_sqlite_preserves_live_pending_work(self) -> None:
         shell = self.root / "shell.sqlite"
