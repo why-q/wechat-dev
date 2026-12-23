@@ -5985,8 +5985,13 @@ button.inbox-session-case-label {
   background: var(--teal-soft);
 }
 
-.ann-modal-item--pinned[open] > summary {
+.ann-modal-item--pinned[open] > summary,
+.ann-modal-item--pinned > summary:hover {
   background: transparent;
+}
+
+.ann-modal-item--pinned:has(> summary:hover) {
+  background: color-mix(in oklch, var(--ochre-soft), var(--ochre) 8%);
 }
 
 .ann-modal-item-title {
