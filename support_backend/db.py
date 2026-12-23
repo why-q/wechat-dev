@@ -15162,18 +15162,20 @@ class SupportStore:
         with self._lock:
             if clean_reader:
                 status = self.get_announcement_status_summary(clean_reader)
+                last_read_seq = status["last_read_seq"]
                 latest_seq = status["latest_seq"]
                 total_count = status["total"]
                 unread_count = status["unread_count"]
                 latest_unread_id = status["latest_id"]
                 latest_unread_title = status["latest_title"]
             else:
+                last_read_seq = 0
                 latest_seq = self._current_announcement_publish_seq_locked()
                 total_count = self._conn.execute("SELECT COUNT(*) FROM announcements").fetchone()[0]
                 unread_count = 0
                 latest_unread_id = None
                 latest_unread_title = ""
-            if after_seq is None:
+            if after_seq is None or (clean_reader and not unread_count):
                 return {
                     "latest_seq": latest_seq,
                     "has_more": False,
@@ -15183,27 +15185,19 @@ class SupportStore:
                     "latest_id": latest_unread_id,
                     "latest_title": latest_unread_title,
                 }
-            cursor_val = max(0, int(after_seq))
-            if clean_exclude:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM announcements
-                    WHERE publish_seq > ? AND last_sent_by <> ?
-                    ORDER BY publish_seq ASC
-                    LIMIT ?
-                    """,
-                    (cursor_val, clean_exclude, safe_limit + 1),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    """
-                    SELECT * FROM announcements
-                    WHERE publish_seq > ?
-                    ORDER BY publish_seq ASC
-                    LIMIT ?
-                    """,
-                    (cursor_val, safe_limit + 1),
-                ).fetchall()
+            # A refreshed tab's notification cursor can lag behind its read receipts.
+            cursor_val = max(int(after_seq), last_read_seq)
+            rows = self._conn.execute(
+                """
+                SELECT a.* FROM announcements AS a
+                LEFT JOIN announcement_version_reads AS r ON r.username = ? AND r.publish_seq = a.publish_seq
+                WHERE a.publish_seq > ? AND r.publish_seq IS NULL
+                  AND (? = '' OR a.last_sent_by <> ?)
+                ORDER BY a.publish_seq ASC
+                LIMIT ?
+                """,
+                (clean_reader, cursor_val, clean_exclude, clean_exclude, safe_limit + 1),
+            ).fetchall()
             has_more = len(rows) > safe_limit
             rows = rows[:safe_limit]
             items: list[dict[str, Any]] = []

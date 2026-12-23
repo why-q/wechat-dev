@@ -885,6 +885,9 @@ class AnnouncementsCoreStoreTests(unittest.TestCase):
         feed = self.store.list_announcements_for_user("lib")
         self.assertEqual([(a["title"], a["is_unread"]) for a in feed["items"]],
                          [("已读公告", False), ("未读公告", True)])
+        poll = self.store.poll_announcement_notifications(after_seq=0, reader_username="lib", limit=1)
+        self.assertEqual([item["title"] for item in poll["items"]], ["未读公告"])
+        self.assertFalse(poll["has_more"])
 
     def test_announcement_reads_survives_clear_history_and_restores_with_config(self) -> None:
         a1 = self.store.create_announcement(title="保留公告一", content="正文一", author_username="admin")

@@ -624,6 +624,13 @@ class AnnouncementsRoutesTests(unittest.TestCase):
             auth_headers=self.lib_headers,
         )
         self.assertEqual(self.store.get_announcement_unread_status("lib_alice")["unread_count"], 0)
+        refreshed_page = self.client.request("GET", "/dashboard/librarian", headers=self.lib_headers)
+        self.assertIn('id="dashboard-ann-dot" hidden', refreshed_page.text)
+        poll = json.loads(self.client.request(
+            "GET", "/dashboard/notifications/poll?after_announcement_seq=0", headers=self.lib_headers,
+        ).text)
+        self.assertEqual(poll["announcement_unread_count"], 0)
+        self.assertEqual(poll["announcement_items"], [])
 
         self.assertEqual(
             self.client.request(
