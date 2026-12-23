@@ -5974,12 +5974,19 @@ button.inbox-session-case-label {
   gap: 4px 12px;
 }
 
-.ann-modal-item-title-group {
+.ann-modal-item > summary > .ann-modal-item-title-group {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
-  min-width: 0;
+  gap: 10px;
+  white-space: normal;
+}
+
+.ann-modal-item--unread[open] > summary {
+  background: var(--teal-soft);
+}
+
+.ann-modal-item--pinned[open] > summary {
+  background: transparent;
 }
 
 .ann-modal-item-title {

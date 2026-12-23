@@ -633,6 +633,7 @@ function runScenario(cfg) {
     const dlg = body.querySelector('#dashboard-ann-dialog');
     const items = dlg ? dlg.querySelectorAll('.ann-modal-item').map((li) => ({
       id: li.getAttribute('data-ann-id'),
+      open: li.open,
       cls: li.className,
       focused: li.classList.contains('is-focused'),
       scrolled: li.scrolledIntoView,
@@ -984,6 +985,7 @@ function runScenario(cfg) {
         self.assertEqual(pinned_it["id"], "10")
         self.assertIn("ann-modal-item--pinned", pinned_it["cls"])
         self.assertIn("ann-modal-item--unread", pinned_it["cls"])
+        self.assertTrue(pinned_it["open"])
         self.assertNotIn("ann-modal-item--read", pinned_it["cls"])
         self.assertEqual(pinned_it["badges"], ["置顶", "未读"])
         self.assertIn('<script>alert("xss")</script>', pinned_it["title"])
@@ -995,6 +997,7 @@ function runScenario(cfg) {
         self.assertEqual(plain_it["id"], "11")
         self.assertNotIn("ann-modal-item--pinned", plain_it["cls"])
         self.assertNotIn("ann-modal-item--unread", plain_it["cls"])
+        self.assertFalse(plain_it["open"])
         self.assertIn("ann-modal-item--read", plain_it["cls"])
         self.assertEqual(plain_it["badges"], [])
         self.assertEqual(plain_it["meta"], "赵老师 · 2026-12-02 08:30")
