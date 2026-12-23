@@ -1410,6 +1410,7 @@ function mkNode(tag, attrs) {
 
 async function runCombined(opts) {
   const storage = Object.assign({}, opts.storage || {});
+  const session = opts.session || new Map();
   const body = mkNode('body');
   const bar = mkNode('div', { id: 'dashboard-notif-bar', 'data-poll-url': '/dashboard/notifications/poll', 'data-initial-open': '0', 'data-initial-emergency': '0' });
   const toasts = mkNode('div', { id: 'dashboard-notif-toasts' });
@@ -1446,6 +1447,11 @@ async function runCombined(opts) {
     AbortController: global.AbortController,
     CustomEvent: global.CustomEvent,
     isSecureContext: true,
+    sessionStorage: {
+      getItem: (key) => session.get(key) || null,
+      setItem: (key, value) => session.set(key, value),
+      removeItem: (key) => session.delete(key),
+    },
     localStorage: {
       getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
       setItem(k, v) { storage[k] = String(v); },
@@ -1640,8 +1646,10 @@ async function runCombined(opts) {
   });
 
   // 6) Paired positive check: failed POST /read restores red dot (does not falsely suppress unread)
+  const interrupted = new Map();
   const failedReadRestoresDot = await runCombined({
     unread: 1, total: 2, latestSeq: 5, autoOpen: false,
+    session: interrupted,
     storage: Object.assign({ library_dashboard_notif_announcement_cursor_v1: '5' }, seenAlice),
     run: async ({ btn, dot, pop, body, pendingFetches, flush }) => {
       pendingFetches.shift().resolve({ ok: true, status: 200, json: async () => ({ open_count: 0, emergency_count: 0, latest_id: 0, items: [], announcement_latest_seq: 5, announcement_items: [], announcement_unread_count: 1, announcement_total_count: 2 }) });
@@ -1654,13 +1662,35 @@ async function runCombined(opts) {
       readReq.resolve({ ok: false, status: 500, json: async () => ({}) });
       await flush();
       const dlg = body.querySelector('#dashboard-ann-dialog');
+      const failure = dlg.querySelector('.ann-modal-meta').textContent;
       dlg.close();
       await flush();
-      return { dotHidden: dot.hidden, popHidden: pop.hidden, btnUnread: btn.getAttribute('data-unread') };
+      return { failure, dotHidden: dot.hidden, popHidden: pop.hidden, btnUnread: btn.getAttribute('data-unread') };
     },
   });
 
+  // Refresh a real failed receipt. Never confirm a different account or a later publication.
+  const refresh = (user, session, latestSeq) => runCombined({
+    user, unread: 1, latestSeq, session,
+    storage: { ['library_dashboard_ann_daily_shown_v1:' + user]: today },
+    run: async ({ dot, pop, popSub, pendingFetches, flush }) => {
+      const req = pendingFetches.find((f) => f.url.endsWith('/announcements/read'));
+      const popupBeforeReply = !pop.hidden;
+      if (req) {
+        req.resolve({ ok: true, json: async () => ({ ok: true, last_read_seq: 5, latest_seq: latestSeq,
+          unread_count: latestSeq > 5 ? 1 : 0, latest_title: '重新发布' }) });
+        await flush();
+      }
+      return { body: req && req.opts.body, popupBeforeReply, dot: !dot.hidden, popup: !pop.hidden, title: popSub.textContent };
+    },
+  });
+  const otherAccount = await refresh('lib_bob', interrupted, 5);
+  const resent = await refresh('lib_alice', new Map(interrupted), 6);
+  const recovered = await refresh('lib_alice', interrupted, 5);
+  const later = await refresh('lib_alice', interrupted, 6);
+
   console.log(JSON.stringify({
+    otherAccount, resent, recovered, later,
     autoOpenStalePoll,
     focusClickRace,
     closeBeforeReadAck,
@@ -1715,6 +1745,18 @@ async function runCombined(opts) {
         self.assertFalse(r6["dotHidden"])
         self.assertTrue(r6["popHidden"])
         self.assertEqual(r6["btnUnread"], "1")
+        self.assertIn("已读状态未保存", r6["failure"])
+        self.assertNotIn("body", out["otherAccount"])
+        self.assertTrue(out["otherAccount"]["popup"])
+        self.assertEqual(out["recovered"]["body"], "publish_seqs=5")
+        self.assertFalse(out["recovered"]["popupBeforeReply"])
+        self.assertFalse(out["recovered"]["dot"])
+        self.assertFalse(out["recovered"]["popup"])
+        self.assertEqual(out["resent"]["body"], "publish_seqs=5")
+        self.assertTrue(out["resent"]["popup"])
+        self.assertEqual(out["resent"]["title"], "重新发布")
+        self.assertNotIn("body", out["later"])
+        self.assertTrue(out["later"]["popup"])
 
 
 class AnnouncementsCssCraftTests(unittest.TestCase):
