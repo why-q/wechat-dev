@@ -432,6 +432,37 @@ class AnnouncementsRoutesTests(unittest.TestCase):
         admin_cookies = _extract_cookie_pairs(admin_login.set_cookies)
         self.assertNotIn("library_dashboard_login_announce", admin_cookies)
 
+    def test_cached_basic_auth_cannot_switch_the_workbench_session_during_fetch(self) -> None:
+        item = self.store.create_announcement(title="值班公告", content="正文", author_username="admin")
+        seq = item["publish_seq"]
+        self.store.mark_displayed_announcements_read("admin", [seq])
+        login = self._post_form("/dashboard/login", {"username": "lib_alice", "password": "alice-password"})
+        token = _extract_cookie_pairs(login.set_cookies)["library_dashboard_session"]
+        session = {"Cookie": f"library_dashboard_session={token}"}
+        page = self.client.request("GET", "/dashboard/librarian", headers=session)
+        self.assertIn('data-unread="1"', page.text)
+        scope = re.search(r'data-notification-scope="([^"]+)"', page.text)[1]
+        mixed = {**session, **self.admin_headers, "X-Dashboard-Notification-Scope": scope}
+        poll = self.client.request("GET", "/dashboard/notifications/poll", headers=mixed)
+        self.assertEqual(poll.status_code, 200)
+        self.assertEqual(json.loads(poll.text)["announcement_unread_count"], 1)
+        feed = self.client.request("GET", "/dashboard/announcements/feed", headers=mixed)
+        self.assertTrue(json.loads(feed.text)["items"][0]["is_unread"])
+        receipt = self._post_form("/dashboard/announcements/read", {"publish_seqs": str(seq)}, auth_headers=mixed)
+        self.assertEqual(receipt.status_code, 200)
+        refreshed = self.client.request("GET", "/dashboard/librarian", headers=session)
+        self.assertIn('data-unread="0"', refreshed.text)
+        self.assertIn('id="dashboard-ann-dot" hidden', refreshed.text)
+        self.assertEqual(self.client.request("GET", "/dashboard/admin", headers=mixed).status_code, 403)
+
+        self._post_form("/dashboard/logout", {}, auth_headers=session)
+        stale = self.client.request("GET", "/dashboard/announcements/feed", headers=mixed)
+        self.assertEqual(stale.status_code, 401)
+        self.assertNotIn("www-authenticate", stale.headers)
+        basic = self.client.request("GET", "/dashboard/announcements/feed", headers=self.admin_headers)
+        self.assertEqual(basic.status_code, 200)
+        self.assertFalse(json.loads(basic.text)["items"][0]["is_unread"])
+
     def test_librarian_feed_mark_read_red_dot_and_resend_retriggers_unread(self) -> None:
         # Unauth rejected
         self.assertEqual(self.client.request("GET", "/dashboard/announcements/feed").status_code, 401)

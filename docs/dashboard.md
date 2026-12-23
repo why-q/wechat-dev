@@ -18,7 +18,7 @@
 
 ## 1. 认证与细粒度 RBAC
 
-- **登录与安全护栏**：`/dashboard/login` 下发 `HttpOnly; Secure; SameSite=Lax` Session Cookie 并兼容 `Authorization: Basic`；环境变量 `SUPPORT_DASHBOARD_ADMIN_PASSWORD` 保留为兜底超级管理员。PBKDF2-HMAC-SHA256 在线程与存储锁外校验，含哑哈希防用户名枚举与 IP/账号 LRU 限流；所有写表单校验同源 `Origin`。
+- **登录与安全护栏**：`/dashboard/login` 下发 `HttpOnly; Secure; SameSite=Lax` Session Cookie。携带会话 Cookie 时，页面和接口均使用该会话，失效后需要重新登录。只有未携带会话 Cookie 的请求才使用 `Authorization: Basic`，避免浏览器缓存的其他账号覆盖当前登录身份。环境变量 `SUPPORT_DASHBOARD_ADMIN_PASSWORD` 保留为兜底超级管理员。PBKDF2-HMAC-SHA256 在线程与存储锁外校验，含哑哈希防用户名枚举与 IP/账号 LRU 限流；所有写表单校验同源 `Origin`。
 - **独立馆员账号（`/dashboard/admin/users`）**：管理员可增删改账号、启停与重置密码，按需勾选 5 项权限：
   列表每个账号占一行。点击整行或「编辑」打开账号详情，在弹窗中保存权限与状态、重置密码或删除账号。点击列表右上角「新建账号」打开创建表单。关闭弹窗会丢弃未提交的修改。
   删除需二次确认，立即撤销会话和登录凭据；历史记录及操作人保留，删除的用户名不可重用。当前登录管理员不能删除自身；无环境变量兜底管理员时，不能删除最后一个启用的管理员。

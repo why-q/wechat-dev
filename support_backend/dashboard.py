@@ -3121,7 +3121,11 @@ async def _authenticate_principal(
     principal: DashboardPrincipal | None = None
 
     authorization = request.headers.get("authorization", "")
-    if authorization:
+    # Browsers may attach cached Basic credentials only to some paths on the same page.
+    if _SESSION_COOKIE_NAME in request.cookies:
+        principal = _principal_from_session(request, settings=settings, store=store)
+        challenge = ""
+    elif authorization:
         scheme, separator, encoded = authorization.partition(" ")
         if scheme.lower() != "basic" or not separator or not encoded or len(encoded) > 4096:
             return None, _plain_error(401, "authentication required", challenge=challenge)
@@ -3153,8 +3157,6 @@ async def _authenticate_principal(
             return None, _plain_error(401, "invalid credentials", challenge=challenge)
         rate_limiter.record_success(client_ip=client_ip, username=username, reservation=reservation)
         principal = verified.principal
-    else:
-        principal = _principal_from_session(request, settings=settings, store=store)
 
     if principal is None:
         if _wants_html_login_redirect(request):
