@@ -74,6 +74,7 @@ def _render_department_select(selected: str = "") -> str:
 def render_login_page(
     *,
     next_path: str = "/dashboard/librarian",
+    sso_enabled: bool = False,
     error: str = "",
     notice: str = "",
     style_tag: str = "",
@@ -93,6 +94,14 @@ def render_login_page(
     safe_org_name = str(organization_name or "").strip() or "汕头大学图书馆"
     safe_login_title = str(login_title or "").strip() or "图书馆智能客服 · 登录工作台"
     error_html = render_notice_html(error, "error") if error else render_notice_html(notice, "info")
+    sso_link = ""
+    footer = "请使用馆员或管理员账号登录"
+    if sso_enabled:
+        sso_link = (
+            '      <a class="button button--quiet login-submit" '
+            f'href="/dashboard/login/sso?next={quote(safe_next, safe="/")}">汕头大学单点登录</a>\n'
+        )
+        footer = "单点登录需先由管理员绑定汕大账号。"
     favicon_html = f'<link rel="icon" href="{escape_html(favicon_uri)}">\n  ' if favicon_uri else ""
     style_html = f"{style_tag}\n" if style_tag else ""
     preload_html = f"  {font_preload_tag}\n" if font_preload_tag else ""
@@ -149,16 +158,16 @@ def render_login_page(
         f"      {error_html}\n"
         '      <form class="login-form" method="post" action="/dashboard/login">\n'
         f'        <input type="hidden" name="next" value="{escape_html(safe_next)}">\n'
-        "        <label>账号"
+        f'        <label>{"工作台账号" if sso_enabled else "账号"}'
         '<input class="form-control" name="username" required autocomplete="username" autofocus placeholder="请输入馆员或管理员账号">'
         "</label>\n"
-        "        <label>密码"
+        f'        <label>{"工作台密码" if sso_enabled else "密码"}'
         '<input class="form-control" type="password" name="password" required autocomplete="current-password" placeholder="请输入密码">'
         "</label>\n"
         '        <button class="button login-submit" type="submit">登录工作台</button>\n'
         "      </form>\n"
-        f"{switcher_block}"
-        '      <p class="login-footer">请使用馆员或管理员账号登录</p>\n'
+        f"{sso_link}{switcher_block}"
+        f'      <p class="login-footer">{footer}</p>\n'
         "    </main>\n"
         "  </div>\n"
         f"{script_block}"
@@ -171,6 +180,7 @@ def render_admin_users_page(
     users: Sequence[Mapping[str, Any]],
     *,
     current_username: str,
+    sso_enabled: bool = False,
     notice: str = "",
     notice_kind: str = "info",
 ) -> str:
@@ -178,6 +188,18 @@ def render_admin_users_page(
     notice_html = render_notice_html(notice, notice_kind)
     default_perms = frozenset(DEFAULT_LIBRARIAN_PERMISSIONS)
     clean_current = str(current_username or "").strip()
+
+    binding_notice = '<p class="panel-note">更改或清空汕大账号后，该用户须重新登录。</p>' if sso_enabled else ""
+
+    def sso_field(value: str = "") -> str:
+        if not sso_enabled:
+            return ""
+        hint = "清空即解绑" if value else "选填"
+        return (
+            f'<label>汕大账号（{hint}，不含邮箱后缀）'
+            f'<input class="form-control" name="sso_username" value="{escape_html(value)}" '
+            'maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false"></label>'
+        )
 
     def dialog_head(key: str, title: str) -> str:
         return (
@@ -210,6 +232,7 @@ def render_admin_users_page(
         "</select>"
         "</label>"
         f"{_render_department_select()}"
+        f"{sso_field()}"
         "</div>"
         '<div class="user-perms-block">'
         '<span class="perm-label">权限配置</span>'
@@ -289,12 +312,14 @@ def render_admin_users_page(
                 f'<option value="0"{sel_inactive}>已停用</option>'
                 "</select>"
                 "</label>"
+                f'{sso_field(str(user.get("sso_username") or ""))}'
                 "</div>"
+                f"{binding_notice}"
                 '<div class="user-perms-block">'
                 f"{_render_permission_checkboxes(user_perms)}"
                 "</div>"
                 '<div class="user-form-actions">'
-                '<button class="button button--quiet" type="submit">保存权限与状态</button>'
+                f'<button class="button button--quiet" type="submit">{"保存账号设置" if sso_enabled else "保存权限与状态"}</button>'
                 "</div>"
                 "</form>"
                 '<div class="user-account-actions">'

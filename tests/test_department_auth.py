@@ -355,21 +355,27 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 send.assert_called_once()
 
     async def test_account_department_change_revokes_existing_session(self):
+        self.store.update_dashboard_user("unassigned_user", sso_username="campus_staff")
+        _, sso_token = self.store.create_dashboard_sso_session("campus_staff", ttl_seconds=3600)
         response = await self.client.post("/dashboard/login", data={"username": "unassigned_user", "password": "password-123"})
         self.assertEqual(response.status_code, 303)
         self.assertIn("private-reader-one", (await self.client.get("/dashboard/librarian?view=inbox")).text)
         self.assertNotIn("private-reader-one", (await self.client.get("/dashboard/librarian?view=cases")).text)
-        page = await self.request("admin", "GET", "/dashboard/admin/users")
+        # Admin Basic requests must not inherit the staff session from this client's cookie jar.
+        admin_headers = {"cookie": ""}
+        page = await self.request("admin", "GET", "/dashboard/admin/users", headers=admin_headers)
         self.assertIn("采编部", page.text)
-        result = await self.request("admin", "POST", "/dashboard/admin/users/unassigned_user/update", data={
+        result = await self.request("admin", "POST", "/dashboard/admin/users/unassigned_user/update", headers=admin_headers, data={
             "role": "librarian", "department": "circulation", "is_active": "1",
             "perm": list(ALL_LIBRARIAN_PERMISSIONS),
         })
         self.assertIn("updated", result.headers["location"])
+        self.assertIsNone(self.store.get_dashboard_session(sso_token))
+        self.assertEqual(self.store.get_dashboard_user("unassigned_user")["sso_username"], "campus_staff")
         self.assertEqual((await self.client.get("/dashboard/librarian")).status_code, 401)
         await self.client.post("/dashboard/login", data={"username": "unassigned_user", "password": "password-123"})
         self.assertIn("private-reader-one", (await self.client.get("/dashboard/librarian")).text)
-        await self.request("admin", "POST", "/dashboard/admin/users/unassigned_user/update", data={
+        await self.request("admin", "POST", "/dashboard/admin/users/unassigned_user/update", headers=admin_headers, data={
             "role": "librarian", "department": "", "is_active": "1",
             "perm": list(ALL_LIBRARIAN_PERMISSIONS),
         })

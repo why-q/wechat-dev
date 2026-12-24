@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 import csv
@@ -42,7 +43,7 @@ from fastapi.responses import (
     Response,
 )
 
-from . import dashboard_backup
+from . import cas, dashboard_backup
 from .articles import ArticleArchiveError
 from .asset_restore import (
     acknowledge_corpus_index_rebuild,
@@ -67,8 +68,12 @@ from .auth import (
     PERM_REPLY_READER,
     PERM_REVIEW_PRESET,
     PERM_VIEW_WORKBENCH,
+    RESERVED_BOOTSTRAP_USERNAMES,
     DashboardPrincipal,
+    SSOUsernameError,
     VerifiedDashboardCredentials,
+    generate_session_token,
+    hash_session_token,
     normalize_permissions,
     valid_password,
     valid_username,
@@ -299,7 +304,7 @@ from .prompts import (
 from .rag_pipeline import RagPromotionManager, VALID_CORPUS_MOVE_TARGETS, VALID_PROMOTE_TARGETS, _lock_corpus_writes
 from .responder import UNKNOWN_SCOPE_TEMPLATE_REPLY, VAGUE_COMPLAINT_REPLY
 from .runtime_logs import VALID_LOG_LEVELS, log_info, log_warning, normalize_component
-from .shared import atomic_write_text, escape_html, render_notice_html
+from .shared import atomic_write_text, env_bool, escape_html, render_notice_html
 from .templates import (
     REQUIRED_SYSTEM_TEMPLATE_IDS,
     SYSTEM_TEMPLATE_MAP,
@@ -313,6 +318,9 @@ from .templates import (
 
 _SESSION_COOKIE_NAME = "library_dashboard_session"
 _SESSION_TTL_SECONDS = 12 * 3600
+_SSO_COOKIE_NAME = "__Host-library_dashboard_sso"
+_SSO_TTL_SECONDS = 300
+_SSO_CALLBACK = "/dashboard/login/sso/callback"
 _LOGIN_ANNOUNCE_COOKIE_NAME = "library_dashboard_login_announce"
 _LOGIN_ANNOUNCE_TTL_SECONDS = 120
 _THEME_COOKIE_NAME = "library_dashboard_theme"
@@ -2411,7 +2419,6 @@ def _reply_reader_event_snapshot(form: Mapping[str, str]) -> int | None:
 _VALID_LIBRARIAN_VIEWS = frozenset({"all", "cases", "inbox", "feedback"})
 _LIBRARIAN_QUEUE_PAGE_KEYS = ("cases_page", "emergency_page", "closed_page")
 _VALID_PRESET_TABS = frozenset({"draft", "published", "rejected", "active"})
-_RESERVED_BOOTSTRAP_USERNAMES = frozenset({"admin", "librarian"})
 
 PresetLlmFn = Callable[[str, str], dict[str, Any]]
 
@@ -2913,7 +2920,7 @@ def _default_home_for_principal(
 
 def _is_path_allowed_for_principal(path: str, principal: DashboardPrincipal) -> bool:
     clean_path = urlsplit(path).path
-    if clean_path in ("/dashboard/login", "/dashboard/logout"):
+    if clean_path in ("/dashboard/login", "/dashboard/logout") or clean_path.startswith("/dashboard/login/"):
         return False
     if clean_path == "/dashboard/admin/monitor":
         return principal.is_admin or principal.has_permission(PERM_VIEW_WORKBENCH)
@@ -4131,6 +4138,7 @@ _USER_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "not-found": ("未找到该账号。", "error"),
     "invalid": ("操作未执行，请检查用户名（2–32位字母数字下划线）和密码（至少 6 位）。", "error"),
     "duplicate": ("该用户名已存在。", "error"),
+    "sso-invalid": ("汕大账号格式有误或已绑定其他账号。请核对账号，不要填写邮箱后缀。", "error"),
     "reserved": ("admin 与 librarian 为系统保留内置账号名，请使用其他用户名。", "error"),
     "self-protected": ("不能删除、停用当前登录的管理员账号或取消自身的管理员角色。", "error"),
     "last-admin": ("未配置环境变量管理员密码时，不能删除、停用或降级最后一个启用的管理员账号。", "error"),
@@ -5767,6 +5775,7 @@ def create_dashboard_router(
     admin_password: str = "",
     librarian_password: str = "",
     public_origin: str = "",
+    sso_enabled: bool = False,
     preset_generator_llm_fn: PresetLlmFn | None = None,
     preset_auditor_llm_fn: PresetLlmFn | None = None,
 ) -> APIRouter:
@@ -5777,6 +5786,9 @@ def create_dashboard_router(
         librarian_password=librarian_password,
     )
     login_rate_limiter = _LoginRateLimiter()
+    sso_rate_limiter = _LoginRateLimiter()
+    # The single relay process consumes each challenge before starting network I/O.
+    pending_sso: OrderedDict[str, tuple[float, str]] = OrderedDict()
     password_change_rate_limiter = _LoginRateLimiter(max_failures=5)
     staff_feedback_rate_limiter = _LoginRateLimiter(
         max_failures=_STAFF_FEEDBACK_RATE_LIMIT_MAX,
@@ -5905,33 +5917,19 @@ def create_dashboard_router(
             return _plain_error(404, "not found")
         return RedirectResponse("/dashboard/login", status_code=303, headers=_SECURITY_HEADERS)
 
-    @router.get("/dashboard/login")
-    async def login_page(request: Request) -> Response:
-        if not _secure_public_request(request, settings):
-            return _plain_error(404, "not found")
-        store = _store_from_request(request)
-        raw_next = _safe_next_path(request.query_params.get("next", ""), default="")
-        next_path = raw_next or "/dashboard/librarian"
-        principal = _principal_from_session(request, settings=settings, store=store)
-        if principal is not None:
-            dest = _clamp_destination_for_principal(raw_next, principal)
-            return RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
-        err_code = request.query_params.get("err", "").strip()
-        err_map = {
-            "invalid": "账号或密码错误，或该账号已被停用。",
-        }
-        notice_code = request.query_params.get("notice", "").strip()
-        notice_map = {
-            "pw-changed": "密码已修改，请使用新密码重新登录。",
-        }
+    def _login_form(
+        request: Request, store: SupportStore | None, next_path: str, *,
+        error: str = "", notice: str = "", status_code: int = 200, retry_after: str = "",
+    ) -> Response:
         theme = _theme_from_request(request)
         current_path = _current_path_from_request(request, default="/dashboard/login")
         branding = _site_branding_from_request(request, store)
         return _response(
             render_login_page(
-                next_path=next_path,
-                error=err_map.get(err_code, ""),
-                notice=notice_map.get(notice_code, ""),
+                next_path=next_path or "/dashboard/librarian",
+                sso_enabled=sso_enabled,
+                error=error,
+                notice=notice,
                 style_tag=_inline_css_tag(),
                 favicon_uri=_FAVICON_DATA_URI,
                 font_preload_tag=_font_preload_tag(),
@@ -5943,7 +5941,32 @@ def create_dashboard_router(
                 organization_name=branding.organization_name,
                 login_title=branding.login_title,
             ),
-            headers=_THEME_SECURITY_HEADERS,
+            status_code=status_code,
+            headers={**_THEME_SECURITY_HEADERS, "Retry-After": retry_after} if retry_after else _THEME_SECURITY_HEADERS,
+        )
+
+    @router.get("/dashboard/login")
+    async def login_page(request: Request) -> Response:
+        if not _secure_public_request(request, settings):
+            return _plain_error(404, "not found")
+        store = _store_from_request(request)
+        raw_next = _safe_next_path(request.query_params.get("next", ""), default="")
+        principal = _principal_from_session(request, settings=settings, store=store)
+        if principal is not None:
+            dest = _clamp_destination_for_principal(raw_next, principal)
+            return RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
+        errors = {
+            "invalid": "账号或密码错误，或该账号已被停用。",
+            "sso-expired": "单点登录请求无效或已过期，请重新登录。",
+            "sso-denied": "汕大账号未绑定或工作台账号已停用，请联系管理员。",
+            "sso-unavailable": "暂时无法完成单点登录，请稍后重试或使用工作台密码登录。",
+            "sso-limited": "单点登录尝试过多，请 5 分钟后重试。",
+        }
+        notices = {"pw-changed": "密码已修改，请使用新密码重新登录。"}
+        return _login_form(
+            request, store, raw_next,
+            error=errors.get(request.query_params.get("err", "").strip(), ""),
+            notice=notices.get(request.query_params.get("notice", "").strip(), ""),
         )
 
     @router.post("/dashboard/login")
@@ -5973,26 +5996,9 @@ def create_dashboard_router(
                 detail={"username": username or "unknown"},
                 store=store,
             )
-            theme = _theme_from_request(request)
-            retry_after = str(max(1, int(login_rate_limiter.window_seconds)))
-            branding = _site_branding_from_request(request, store)
-            return _response(
-                render_login_page(
-                    next_path=next_path or "/dashboard/librarian",
-                    error="登录失败次数过多，请 5 分钟后再试。",
-                    style_tag=_inline_css_tag(),
-                    favicon_uri=_FAVICON_DATA_URI,
-                    font_preload_tag=_font_preload_tag(),
-                    theme=theme,
-                    brand_logo_html=_render_brand_logo(40),
-                    theme_switcher_html=_render_theme_switcher(theme=theme, next_path="/dashboard/login"),
-                    script=_THEME_SWITCH_SCRIPT,
-                    site_name=branding.site_name,
-                    organization_name=branding.organization_name,
-                    login_title=branding.login_title,
-                ),
-                status_code=429,
-                headers={**_THEME_SECURITY_HEADERS, "Retry-After": retry_after},
+            return _login_form(
+                request, store, next_path, error="登录失败次数过多，请 5 分钟后再试。",
+                status_code=429, retry_after=str(max(1, int(login_rate_limiter.window_seconds))),
             )
         verified = await asyncio.to_thread(
             _verify_credentials,
@@ -6019,28 +6025,16 @@ def create_dashboard_router(
                 detail={"username": username or "unknown"},
                 store=store,
             )
-            theme = _theme_from_request(request)
-            branding = _site_branding_from_request(request, store)
-            return _response(
-                render_login_page(
-                    next_path=next_path or "/dashboard/librarian",
-                    error="账号或密码错误，或该账号已被停用。",
-                    style_tag=_inline_css_tag(),
-                    favicon_uri=_FAVICON_DATA_URI,
-                    font_preload_tag=_font_preload_tag(),
-                    theme=theme,
-                    brand_logo_html=_render_brand_logo(40),
-                    theme_switcher_html=_render_theme_switcher(theme=theme, next_path="/dashboard/login"),
-                    script=_THEME_SWITCH_SCRIPT,
-                    site_name=branding.site_name,
-                    organization_name=branding.organization_name,
-                    login_title=branding.login_title,
-                ),
-                status_code=401,
-                headers=_THEME_SECURITY_HEADERS,
+            return _login_form(
+                request, store, next_path, error="账号或密码错误，或该账号已被停用。", status_code=401,
             )
         login_rate_limiter.record_success(client_ip=client_ip, username=username, reservation=reservation)
-        principal = verified.principal
+        return _login_success(request, store, verified.principal, raw_token, next_path, method="password")
+
+    def _login_success(
+        request: Request, store: SupportStore, principal: DashboardPrincipal, raw_token: str,
+        next_path: str, *, method: str,
+    ) -> Response:
         if principal.source == "env_admin" and settings.admin_password:
             cookie_val = f"{raw_token}.{_env_session_tag(settings.admin_password, raw_token)}"
         elif principal.source == "env_librarian" and settings.librarian_password:
@@ -6052,11 +6046,13 @@ def create_dashboard_router(
             "auth.login_ok",
             f"后台登录成功：{principal.username}（{principal.role}）",
             flow_stage="后台鉴权 → 登录成功",
-            detail={"username": principal.username, "role": principal.role},
+            detail={"username": principal.username, "role": principal.role, "method": method},
             store=store,
         )
         dest = _clamp_destination_for_principal(next_path, principal)
         resp = RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
+        if sso_enabled and _SSO_COOKIE_NAME in request.cookies:
+            _clear_sso(request, resp)
         if not principal.is_admin:
             resp.set_cookie(
                 key=_LOGIN_ANNOUNCE_COOKIE_NAME,
@@ -6078,6 +6074,88 @@ def create_dashboard_router(
         )
         return resp
 
+    def _clear_sso(request: Request, resp: Response) -> None:
+        pending_sso.pop(hash_session_token(request.cookies[_SSO_COOKIE_NAME]), None)
+        resp.delete_cookie(_SSO_COOKIE_NAME, path="/", secure=True, httponly=True, samesite="lax")
+
+    def _sso_service(state: str) -> str:
+        return f"{settings.public_origin}{_SSO_CALLBACK}?state={state}"
+
+    @router.get("/dashboard/login/sso")
+    async def sso_login(request: Request) -> Response:
+        if not sso_enabled or not _secure_public_request(request, settings):
+            return _plain_error(404, "not found")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        next_path = _safe_next_path(request.query_params.get("next", ""), default="")
+        principal = _principal_from_session(request, settings=settings, store=store)
+        if principal is not None:
+            dest = _clamp_destination_for_principal(next_path, principal)
+            return RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
+
+        # Only the challenge goes to CAS; the browser secret and return path stay local.
+        secret = generate_session_token()
+        state = hash_session_token(secret)
+        now = time.monotonic()
+        while pending_sso and (len(pending_sso) >= 1024 or next(iter(pending_sso.values()))[0] <= now):
+            pending_sso.popitem(last=False)
+        pending_sso[state] = (now + _SSO_TTL_SECONDS, next_path)
+        resp = RedirectResponse(cas.login_url(_sso_service(state)), status_code=303, headers=_SECURITY_HEADERS)
+        resp.set_cookie(
+            _SSO_COOKIE_NAME, secret, max_age=_SSO_TTL_SECONDS, path="/", secure=True, httponly=True, samesite="lax",
+        )
+        return resp
+
+    @router.get(_SSO_CALLBACK)
+    async def sso_callback(request: Request) -> Response:
+        if not sso_enabled or not _secure_public_request(request, settings):
+            return _plain_error(404, "not found")
+        secret = request.cookies.get(_SSO_COOKIE_NAME, "")
+        state = hash_session_token(secret)
+        pending = pending_sso.pop(state, None) if request.query_params.getlist("state") == [state] else None
+        next_path = pending[1] if pending else ""
+
+        def failed(code: str) -> Response:
+            target = f"/dashboard/login?err=sso-{code}"
+            if next_path:
+                target += f"&next={quote(next_path, safe='/')}"
+            resp = RedirectResponse(target, status_code=303, headers=_SECURITY_HEADERS)
+            if pending:
+                _clear_sso(request, resp)
+            return resp
+
+        tickets = request.query_params.getlist("ticket")
+        if (not pending or pending[0] <= time.monotonic() or len(tickets) != 1
+                or not re.fullmatch(r"[!-~]{1,1024}", tickets[0])):
+            return failed("expired")
+        store = _store_from_request(request)
+        if store is None:
+            return failed("unavailable")
+        if _principal_from_session(request, settings=settings, store=store) is not None:
+            return failed("expired")
+        client_ip = _client_ip_from_request(request)
+        reservation = sso_rate_limiter.reserve_attempt(client_ip=client_ip, username="")
+        if reservation is None:
+            return failed("limited")
+        try:
+            campus_id = await asyncio.to_thread(cas.validate_ticket, _sso_service(state), tickets[0])
+        except cas.CasError:
+            result = "unavailable"
+        else:
+            session = store.create_dashboard_sso_session(campus_id, ttl_seconds=_SESSION_TTL_SECONDS) if campus_id else None
+            if session is not None:
+                sso_rate_limiter.record_success(client_ip=client_ip, username="", reservation=reservation)
+                principal, raw_token = session
+                return _login_success(request, store, principal, raw_token, next_path, method="cas")
+            result = "denied" if campus_id else "expired"
+        sso_rate_limiter.record_failure(client_ip=client_ip, username="", reservation=reservation)
+        log_warning(
+            "auth", "auth.login_failed", "汕大单点登录失败", flow_stage="后台鉴权 → 登录失败",
+            detail={"method": "cas", "reason": result}, store=store,
+        )
+        return failed(result)
+
     @router.post("/dashboard/logout")
     async def logout_submit(request: Request) -> Response:
         if not _secure_public_request(request, settings):
@@ -6089,6 +6167,8 @@ def create_dashboard_router(
         if store is not None and raw_token:
             store.delete_dashboard_session(raw_token)
         resp = RedirectResponse("/dashboard/login", status_code=303, headers=_SECURITY_HEADERS)
+        if sso_enabled and _SSO_COOKIE_NAME in request.cookies:
+            _clear_sso(request, resp)
         resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/dashboard/", secure=True, httponly=True, samesite="lax")
         _clear_login_announce_cookie(resp)
         return resp
@@ -12854,6 +12934,7 @@ def create_dashboard_router(
             + render_admin_users_page(
                 users,
                 current_username=principal.username,
+                sso_enabled=sso_enabled,
                 notice=notice,
                 notice_kind=notice_kind,
             )
@@ -12896,7 +12977,7 @@ def create_dashboard_router(
         perms = normalize_permissions(form.get("perm") or ())
         if not valid_username(username) or not valid_password(password) or role not in ("admin", "librarian") or (department and department not in DEPARTMENT_LABELS):
             return _redirect_users("invalid")
-        if username.lower() in _RESERVED_BOOTSTRAP_USERNAMES:
+        if username.lower() in RESERVED_BOOTSTRAP_USERNAMES:
             return _redirect_users("reserved")
         if store.get_dashboard_user(username) is not None:
             return _redirect_users("duplicate")
@@ -12910,7 +12991,10 @@ def create_dashboard_router(
                 permissions=ALL_LIBRARIAN_PERMISSIONS if role == "admin" else perms,
                 department=department,
                 is_active=True,
+                sso_username=(form.get("sso_username") or [None])[0] if sso_enabled else None,
             )
+        except SSOUsernameError:
+            return _redirect_users("sso-invalid")
         except ValueError:
             return _redirect_users("duplicate")
         log_info(
@@ -12922,6 +13006,7 @@ def create_dashboard_router(
                 "role": created["role"],
                 "permissions": created["permissions"],
                 "department": created["department"],
+                **({"sso_bound": True} if created["sso_username"] else {}),
             },
             store=store,
         )
@@ -12965,8 +13050,11 @@ def create_dashboard_router(
                 permissions=ALL_LIBRARIAN_PERMISSIONS if role == "admin" else perms,
                 department=department,
                 is_active=is_active,
+                sso_username=(form.get("sso_username") or [None])[0] if sso_enabled else None,
                 has_bootstrap_admin=bool(settings.admin_password),
             )
+        except SSOUsernameError:
+            return _redirect_users("sso-invalid")
         except LastActiveAdminError:
             return _redirect_users("last-admin")
         if updated is None:
@@ -12981,6 +13069,8 @@ def create_dashboard_router(
                 "permissions": updated["permissions"],
                 "department": updated["department"],
                 "is_active": updated["is_active"],
+                **({"sso_bound": bool(updated["sso_username"])}
+                   if updated["sso_username"] != existing_user["sso_username"] else {}),
             },
             store=store,
         )
@@ -13001,7 +13091,7 @@ def create_dashboard_router(
             return _plain_error(503, "dashboard data unavailable")
         if not valid_username(username) or form.get("confirm", "").strip().lower() != "yes":
             return _redirect_users("invalid")
-        if username.lower() in _RESERVED_BOOTSTRAP_USERNAMES:
+        if username.lower() in RESERVED_BOOTSTRAP_USERNAMES:
             return _redirect_users("reserved")
         result = store.delete_dashboard_user(
             username, operator=principal.username, has_bootstrap_admin=bool(settings.admin_password)
@@ -14682,4 +14772,5 @@ router = create_dashboard_router(
     admin_password=os.environ.get("SUPPORT_DASHBOARD_ADMIN_PASSWORD", ""),
     librarian_password=os.environ.get("SUPPORT_DASHBOARD_LIBRARIAN_PASSWORD", ""),
     public_origin=os.environ.get("SUPPORT_DASHBOARD_PUBLIC_ORIGIN", ""),
+    sso_enabled=env_bool("SUPPORT_DASHBOARD_SSO_ENABLED"),
 )
