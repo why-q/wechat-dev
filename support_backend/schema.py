@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 
 def utc_iso(epoch_seconds: float) -> str:
@@ -624,7 +624,8 @@ CREATE TABLE IF NOT EXISTS dashboard_users (
     last_login_utc TEXT,
     department TEXT,
     deleted_at_utc TEXT,
-    deleted_by TEXT
+    deleted_by TEXT,
+    sso_username TEXT COLLATE NOCASE
 );
 
 CREATE TABLE IF NOT EXISTS dashboard_sessions (

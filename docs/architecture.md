@@ -143,7 +143,7 @@ flowchart TD
   - 自动回复与馆员回复共用最近一次读者消息开启的额度。额度耗尽或窗口关闭时，新的自动回复只保留为参考草稿。
 - **影子级别**：`SUPPORT_AUTO_REPLY_SHADOW_LEVEL` 留空沿用现有规则。`full` 不自动发送；`templates` 向灰度名单内的读者正常发送各类自动回复，名单外只自动发送无需追问的固定答案。名单外的 RAG 答复与追问只留草稿，追问不进入等待状态。重启恢复待发回复时也按当前级别和名单检查。
 
-## 5. SQLite 存储与留存（`SCHEMA_VERSION = 21`）
+## 5. SQLite 存储与留存（`SCHEMA_VERSION = 22`）
 
 默认路径 `/var/lib/private/wechat-relay/library-support.db`（WAL 模式，`0600` 权限）；媒体附件分存同级 `media/`（`SUPPORT_MEDIA_DIR`）与 `staff-feedback-media/`（`SUPPORT_STAFF_FEEDBACK_MEDIA_DIR`），目录 `0700`、文件 `0600`。`staff_cases` 保存承办部门、可选校区及待确认状态；部门归属不由校区推断：
 
@@ -165,7 +165,7 @@ flowchart TD
 | | `builtin_template_overrides` | 历史内置模板覆写表（已迁移至 `templates/*.md`） |
 | | `announcements` / `announcement_reads` / `announcement_version_reads` | 公告内容、发布序号、各账号连续已读位置与提前看过的置顶公告版本 |
 | **系统与独立协同**（共 7 张；不受读者历史清空与恢复影响） | `schema_meta` | Schema 版本与公告单调序号等全局元数据 |
-| | `dashboard_users` / `dashboard_sessions` | 馆员独立账号、部门归属、权限位与会话；旧账号不自动分配部门 |
+| | `dashboard_users` / `dashboard_sessions` | 馆员独立账号、汕大账号绑定、部门归属、权限位与会话；旧账号不自动绑定或分配部门 |
 | | `service_health_checks` | 服务与外部 API 探活历史（默认留存 14 天） |
 | | `system_logs` | 四级结构化脱敏运行日志（默认留存 7 天 / `debug` 3 天） |
 | | `staff_feedback_items` / `staff_feedback_attachments` | 馆员向管理员内部反馈工单与图片/视频/录屏/文档附件 |

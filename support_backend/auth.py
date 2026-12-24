@@ -41,6 +41,7 @@ PERMISSION_LABELS: dict[str, str] = {
 }
 
 VALID_ROLES: tuple[str, ...] = ("admin", "librarian")
+RESERVED_BOOTSTRAP_USERNAMES = frozenset({"admin", "librarian"})
 
 DEPARTMENT_LABELS: dict[str, str] = {
     "acquisitions": "采编部",
@@ -58,6 +59,7 @@ _MAX_PBKDF2_ITERATIONS = 2_000_000
 _MIN_PASSWORD_LENGTH = 6
 _MAX_PASSWORD_BYTES = 256
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,31}$")
+_SSO_USERNAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 DUMMY_PASSWORD_HASH = (
     "pbkdf2_sha256$200000$cHfS83PRpGIeCAYJXwztjw==$jt9CEyZ4M/SZ9DG3RC6KiUV+cTkPSqBi1lBvaTqZZ2I="
 )
@@ -173,3 +175,21 @@ def normalize_permissions(raw: Iterable[str]) -> tuple[str, ...]:
 def valid_username(value: str) -> bool:
     """Return True iff value is a valid dashboard username."""
     return isinstance(value, str) and ".." not in value and _USERNAME_RE.fullmatch(value) is not None
+
+
+class SSOUsernameError(ValueError):
+    """A campus username is invalid or already bound to another account."""
+
+
+def normalize_sso_username(value: str | None) -> str | None:
+    """Return a bare lowercase campus username, or None for an empty binding."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise SSOUsernameError("invalid SSO username")
+    clean = value.strip()
+    if not clean:
+        return None
+    if not _SSO_USERNAME_RE.fullmatch(clean):
+        raise SSOUsernameError("invalid SSO username")
+    return clean.lower()

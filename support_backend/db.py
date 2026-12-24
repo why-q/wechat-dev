@@ -24,13 +24,16 @@ from .auth import (
     DEFAULT_LIBRARIAN_PERMISSIONS,
     DEPARTMENT_LABELS,
     DUMMY_PASSWORD_HASH,
+    RESERVED_BOOTSTRAP_USERNAMES,
     VALID_ROLES,
     DashboardPrincipal,
+    SSOUsernameError,
     VerifiedDashboardCredentials,
     generate_session_token,
     hash_password,
     hash_session_token,
     normalize_permissions,
+    normalize_sso_username,
     valid_password,
     valid_username,
     verify_password,
@@ -993,6 +996,12 @@ class SupportStore:
                     self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN deleted_at_utc TEXT")
                 if "deleted_by" not in user_cols:
                     self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN deleted_by TEXT")
+                if "sso_username" not in user_cols:
+                    self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN sso_username TEXT COLLATE NOCASE")
+                self._conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_dashboard_users_sso_username "
+                    "ON dashboard_users(sso_username) WHERE sso_username IS NOT NULL"
+                )
                 if "operator_username" not in case_msg_cols:
                     self._conn.execute(
                         "ALTER TABLE staff_case_messages ADD COLUMN operator_username TEXT NOT NULL DEFAULT ''"
@@ -10931,6 +10940,7 @@ class SupportStore:
         return {
             "user_id": int(row["user_id"]),
             "username": str(row["username"]),
+            "sso_username": row["sso_username"],
             "department": row["department"],
             "display_name": str(row["display_name"]),
             "role": str(row["role"]),
@@ -10964,6 +10974,7 @@ class SupportStore:
         role: str = "librarian",
         permissions: Iterable[str] | None = None,
         department: str | None = None,
+        sso_username: str | None = None,
         is_active: bool = True,
         now_epoch: float | None = None,
     ) -> dict[str, Any]:
@@ -10978,6 +10989,7 @@ class SupportStore:
             raise ValueError(f"invalid role: {role!r}")
         if department not in (None, "") and department not in DEPARTMENT_LABELS:
             raise ValueError(f"invalid department: {department!r}")
+        clean_sso = normalize_sso_username(sso_username)
 
         if permissions is None:
             norm_perms = (
@@ -10999,8 +11011,8 @@ class SupportStore:
                         INSERT INTO dashboard_users(
                             username, display_name, password_hash, role, permissions_json,
                             is_active, created_at_epoch, created_at_utc,
-                            updated_at_epoch, updated_at_utc, department
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            updated_at_epoch, updated_at_utc, department, sso_username
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             clean_user,
@@ -11014,15 +11026,18 @@ class SupportStore:
                             now_val,
                             now_utc,
                             department or None,
+                            clean_sso,
                         ),
                     )
                     user_id = int(cursor.lastrowid)
             except sqlite3.IntegrityError as exc:
+                if "dashboard_users.sso_username" in str(exc):
+                    raise SSOUsernameError("SSO username already bound") from exc
                 raise ValueError(f"username already exists: {clean_user}") from exc
             row = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc, department
+                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username
                 FROM dashboard_users
                 WHERE user_id = ?
                 """,
@@ -11037,7 +11052,7 @@ class SupportStore:
             rows = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc, department
+                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username
                 FROM dashboard_users
                 WHERE deleted_at_utc IS NULL
                 ORDER BY user_id ASC
@@ -11054,7 +11069,7 @@ class SupportStore:
             row = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc, department
+                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username
                 FROM dashboard_users
                 WHERE username = ? AND deleted_at_utc IS NULL
                 """,
@@ -11096,11 +11111,12 @@ class SupportStore:
         role: str | None = None,
         permissions: Iterable[str] | None = None,
         department: str | None = None,
+        sso_username: str | None = None,
         is_active: bool | None = None,
         now_epoch: float | None = None,
         has_bootstrap_admin: bool = False,
     ) -> dict[str, Any] | None:
-        """Update dashboard user metadata/permissions; disabling a user invalidates their sessions."""
+        """Update dashboard user metadata/permissions and revoke sessions on access changes."""
         clean_user = username.strip() if isinstance(username, str) else ""
         if not clean_user:
             return None
@@ -11117,7 +11133,7 @@ class SupportStore:
             self._conn.execute("BEGIN IMMEDIATE")
             existing = self._conn.execute(
                 """
-                SELECT user_id, username, display_name, role, permissions_json, is_active, department
+                SELECT user_id, username, display_name, role, permissions_json, is_active, department, sso_username
                 FROM dashboard_users
                 WHERE username = ? AND deleted_at_utc IS NULL
                 """,
@@ -11137,6 +11153,7 @@ class SupportStore:
                 new_perms_json = str(existing["permissions_json"])
             new_active = (1 if is_active else 0) if is_active is not None else int(existing["is_active"])
             new_department = existing["department"] if department is None else department or None
+            new_sso = existing["sso_username"] if sso_username is None else normalize_sso_username(sso_username)
             if (
                 existing["role"] == "admin"
                 and existing["is_active"]
@@ -11148,27 +11165,39 @@ class SupportStore:
             now_val = float(self._clock() if now_epoch is None else now_epoch)
             now_utc = _utc_iso(now_val)
 
-            self._conn.execute(
-                """
-                UPDATE dashboard_users
-                SET display_name = ?,
-                    role = ?,
-                    permissions_json = ?,
-                    is_active = ?,
-                    department = ?,
-                    updated_at_epoch = ?,
-                    updated_at_utc = ?
-                WHERE username = ? AND deleted_at_utc IS NULL
-                """,
-                (new_display, new_role, new_perms_json, new_active, new_department, now_val, now_utc, clean_user),
-            )
-            if is_active is False or new_role != str(existing["role"]) or new_department != existing["department"]:
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE dashboard_users
+                    SET display_name = ?,
+                        role = ?,
+                        permissions_json = ?,
+                        is_active = ?,
+                        department = ?,
+                        sso_username = ?,
+                        updated_at_epoch = ?,
+                        updated_at_utc = ?
+                    WHERE username = ? AND deleted_at_utc IS NULL
+                    """,
+                    (new_display, new_role, new_perms_json, new_active, new_department, new_sso,
+                     now_val, now_utc, clean_user),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "dashboard_users.sso_username" in str(exc):
+                    raise SSOUsernameError("SSO username already bound") from exc
+                raise
+            if (
+                is_active is False
+                or new_role != str(existing["role"])
+                or new_department != existing["department"]
+                or new_sso != existing["sso_username"]
+            ):
                 self._delete_user_sessions_locked(clean_user)
 
             row = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc, department
+                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username
                 FROM dashboard_users
                 WHERE username = ?
                 """,
@@ -11201,7 +11230,7 @@ class SupportStore:
             now_utc = _utc_iso(now_val)
             self._conn.execute(
                 "UPDATE dashboard_users SET is_active = 0, password_hash = '', permissions_json = '[]', "
-                "deleted_at_utc = ?, deleted_by = ?, updated_at_epoch = ?, updated_at_utc = ? "
+                "sso_username = NULL, deleted_at_utc = ?, deleted_by = ?, updated_at_epoch = ?, updated_at_utc = ? "
                 "WHERE username = ? AND deleted_at_utc IS NULL",
                 (now_utc, operator, now_val, now_utc, username),
             )
@@ -11371,29 +11400,60 @@ class SupportStore:
                 """,
                 (user_id, password_hash),
             ).fetchone()
-            if fresh is None:
-                return None
-            db_username = str(fresh["username"])
-            display_name = str(fresh["display_name"])
-            role = str(fresh["role"])
-            perms_json = str(fresh["permissions_json"])
+        if fresh is None:
+            return None
+        return VerifiedDashboardCredentials(self._dashboard_principal_from_row(fresh), password_hash)
 
+    def _dashboard_principal_from_row(self, row: sqlite3.Row) -> DashboardPrincipal:
+        role = str(row["role"])
         perms = (
             frozenset(ALL_LIBRARIAN_PERMISSIONS)
             if role == "admin"
-            else frozenset(normalize_permissions(self._parse_json_str_list(perms_json)))
+            else frozenset(normalize_permissions(self._parse_json_str_list(row["permissions_json"])))
         )
-        return VerifiedDashboardCredentials(
-            DashboardPrincipal(
-                username=db_username,
-                display_name=display_name,
-                role=role,
-                permissions=perms,
-                department=fresh["department"],
-                source="db",
-            ),
-            password_hash,
+        return DashboardPrincipal(
+            username=str(row["username"]),
+            display_name=str(row["display_name"]),
+            role=role,
+            permissions=perms,
+            department=row["department"],
+            source="db",
         )
+
+    def create_dashboard_sso_session(
+        self, sso_username: str, *, ttl_seconds: float
+    ) -> tuple[DashboardPrincipal, str] | None:
+        """Issue a session only for an explicitly bound account after CAS verification."""
+        try:
+            clean_sso = normalize_sso_username(sso_username)
+        except SSOUsernameError:
+            return None
+        if clean_sso is None:
+            return None
+
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                """
+                SELECT user_id, username, display_name, role, permissions_json, department
+                FROM dashboard_users
+                WHERE sso_username = ? AND is_active = 1 AND deleted_at_utc IS NULL
+                """,
+                (clean_sso,),
+            ).fetchone()
+            if row is None or row["username"].lower() in RESERVED_BOOTSTRAP_USERNAMES:
+                return None
+            principal = self._dashboard_principal_from_row(row)
+            now_val = float(self._clock())
+            self._conn.execute(
+                "UPDATE dashboard_users SET last_login_utc = ? WHERE user_id = ?",
+                (_utc_iso(now_val), row["user_id"]),
+            )
+            token = self._create_dashboard_session_locked(
+                principal.username, principal.role, now_epoch=now_val, ttl_seconds=ttl_seconds
+            )
+            assert token is not None
+            return principal, token
 
     def create_dashboard_session(
         self,
@@ -11405,8 +11465,6 @@ class SupportStore:
         expected_password_hash: str | None = None,
     ) -> str | None:
         """Issue a session unless the verified DB credential is no longer active."""
-        if ttl_seconds <= 0:
-            raise ValueError("ttl_seconds must be positive")
         clean_user = username.strip() if isinstance(username, str) else ""
         if not clean_user:
             raise ValueError("username must be non-empty")
@@ -11414,27 +11472,43 @@ class SupportStore:
         if clean_role not in VALID_ROLES:
             raise ValueError(f"invalid role: {role!r}")
 
+        with self._lock, self._conn:
+            return self._create_dashboard_session_locked(
+                clean_user,
+                clean_role,
+                ttl_seconds=ttl_seconds,
+                now_epoch=float(self._clock() if now_epoch is None else now_epoch),
+                expected_password_hash=expected_password_hash,
+            )
+
+    def _create_dashboard_session_locked(
+        self,
+        username: str,
+        role: str,
+        *,
+        ttl_seconds: float,
+        now_epoch: float,
+        expected_password_hash: str | None = None,
+    ) -> str | None:
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive")
         token = generate_session_token()
-        token_hash = hash_session_token(token)
-        with self._lock:
-            now_val = float(self._clock() if now_epoch is None else now_epoch)
-            expires_at = now_val + float(ttl_seconds)
-            with self._conn:
-                cursor = self._conn.execute(
-                    """
-                    INSERT INTO dashboard_sessions(
-                        token_hash, username, role, created_at_epoch, expires_at_epoch, last_seen_epoch
-                    ) SELECT ?, ?, ?, ?, ?, ?
-                    WHERE ? IS NULL OR EXISTS (
-                        SELECT 1 FROM dashboard_users
-                        WHERE username = ? AND is_active = 1 AND password_hash = ?
-                    )
-                    """,
-                    (
-                        token_hash, clean_user, clean_role, now_val, expires_at, now_val,
-                        expected_password_hash, clean_user, expected_password_hash,
-                    ),
-                )
+        expires_at = now_epoch + float(ttl_seconds)
+        cursor = self._conn.execute(
+            """
+            INSERT INTO dashboard_sessions(
+                token_hash, username, role, created_at_epoch, expires_at_epoch, last_seen_epoch
+            ) SELECT ?, ?, ?, ?, ?, ?
+            WHERE ? IS NULL OR EXISTS (
+                SELECT 1 FROM dashboard_users
+                WHERE username = ? AND is_active = 1 AND password_hash = ?
+            )
+            """,
+            (
+                hash_session_token(token), username, role, now_epoch, expires_at, now_epoch,
+                expected_password_hash, username, expected_password_hash,
+            ),
+        )
         return token if cursor.rowcount else None
 
     def get_dashboard_session(

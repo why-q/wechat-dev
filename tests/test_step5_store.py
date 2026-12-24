@@ -23,6 +23,7 @@ from support_backend.auth import (
     PERM_VIEW_WORKBENCH,
     PERMISSION_LABELS,
     DashboardPrincipal,
+    SSOUsernameError,
     generate_session_token,
     hash_password,
     hash_session_token,
@@ -375,6 +376,135 @@ class Step5StoreTests(unittest.TestCase):
                 store.set_dashboard_user_password("lib_wang", "a" * 257)
         finally:
             store.close()
+
+    def test_sso_migration_keeps_legacy_accounts_unbound_and_enforces_uniqueness(self):
+        with SupportStore(self.db_path) as store:
+            store.create_dashboard_user(username="legacy_user", password="legacy-password")
+            with store._conn as conn:
+                conn.execute("DROP INDEX idx_dashboard_users_sso_username")
+                conn.execute("ALTER TABLE dashboard_users DROP COLUMN sso_username")
+                conn.execute("UPDATE schema_meta SET value = '21' WHERE key = 'schema_version'")
+
+        with SupportStore(self.db_path) as store:
+            self.assertIsNone(store.get_dashboard_user("legacy_user")["sso_username"])
+            self.assertIsNone(store.create_dashboard_sso_session("legacy_user", ttl_seconds=60))
+            self.assertIsNotNone(store.verify_dashboard_user("legacy_user", "legacy-password"))
+            other = store.create_dashboard_user(username="other_user", password="other-password")
+            self.assertIsNone(other["sso_username"])
+            bound = store.update_dashboard_user("legacy_user", sso_username=" 9X.Test_1-A ")
+            self.assertEqual(bound["sso_username"], "9x.test_1-a")
+            self.assertEqual([u["sso_username"] for u in store.list_dashboard_users()], ["9x.test_1-a", None])
+            with self.assertRaises(SSOUsernameError):
+                store.create_dashboard_user(username="third_user", password="third-password", sso_username="9x.Test_1-a")
+            self.assertIsNone(store.get_dashboard_user("third_user"))
+
+        with SupportStore(self.db_path) as store:
+            result = store.create_dashboard_sso_session("9X.TEST_1-A", ttl_seconds=60)
+            self.assertIsNotNone(result)
+            self.assertEqual(result[0].username, "legacy_user")
+
+    def test_sso_binding_rejects_invalid_and_duplicate_names_without_partial_updates(self):
+        with SupportStore(self.db_path) as store:
+            with self.assertRaises(SSOUsernameError):
+                store.create_dashboard_user(username="bad_user", password="secret123", sso_username="user@example.edu")
+            created = store.create_dashboard_user(username="first", password="secret123", sso_username=" A ")
+            self.assertEqual(created["sso_username"], "a")
+            store.create_dashboard_user(username="second", password="secret123", sso_username="B" * 64)
+            token = store.create_dashboard_session("first", "librarian")
+            for invalid in ("_bad", ".bad", "-bad", "a b", "a@stu.edu.cn", "a/b", "K", "x" * 65):
+                with self.subTest(invalid=invalid):
+                    with self.assertRaises(SSOUsernameError):
+                        store.update_dashboard_user("first", sso_username=invalid)
+                    self.assertIsNone(store.create_dashboard_sso_session(invalid, ttl_seconds=60))
+            for empty in ("", " \t ", None):
+                self.assertIsNone(store.create_dashboard_sso_session(empty, ttl_seconds=60))
+            with self.assertRaises(SSOUsernameError):
+                store.update_dashboard_user("first", sso_username=" b" + "B" * 63, is_active=False)
+            first = store.get_dashboard_user("first")
+            self.assertIsNone(first["last_login_utc"])
+            self.assertTrue(first["is_active"])
+            self.assertEqual(first["sso_username"], "a")
+            self.assertIsNotNone(store.get_dashboard_session(token))
+            updated = store.update_dashboard_user("first", display_name="新显示名", sso_username=None)
+            self.assertEqual(updated["sso_username"], "a")
+            store.update_dashboard_user("first", sso_username=" A ")
+            self.assertIsNotNone(store.get_dashboard_session(token))
+
+    def test_sso_session_uses_local_permissions_and_revokes_on_rebind_unbind_or_delete(self):
+        clock = FakeClock()
+        with SupportStore(self.db_path, clock=clock) as store:
+            store.create_dashboard_user(
+                username="staff", password="secret123", display_name="测试馆员", department="technology",
+                permissions=[PERM_VIEW_WORKBENCH], sso_username="Campus.Id",
+            )
+            store.create_dashboard_user(username="campus.id", password="secret456")
+            self.assertIsNone(store.create_dashboard_sso_session("staff", ttl_seconds=60))
+            principal, token = store.create_dashboard_sso_session(" CAMPUS.ID ", ttl_seconds=60)
+            self.assertEqual(principal, DashboardPrincipal(
+                username="staff", display_name="测试馆员", role="librarian", source="db",
+                permissions=frozenset({PERM_VIEW_WORKBENCH}), department="technology",
+            ))
+            self.assertIsNotNone(store.get_dashboard_user("staff")["last_login_utc"])
+            self.assertIsNone(store.get_dashboard_user("campus.id")["last_login_utc"])
+            self.assertEqual(store.get_dashboard_session(token)["expires_at_epoch"], clock() + 60)
+            local_token = store.create_dashboard_session("staff", "librarian")
+            other_token = store.create_dashboard_session("campus.id", "librarian")
+            store.update_dashboard_user("staff", sso_username="new.id")
+            self.assertIsNone(store.get_dashboard_session(token))
+            self.assertIsNone(store.get_dashboard_session(local_token))
+            self.assertIsNotNone(store.get_dashboard_session(other_token))
+            self.assertIsNone(store.create_dashboard_sso_session("campus.id", ttl_seconds=60))
+            _, rebound = store.create_dashboard_sso_session("new.id", ttl_seconds=60)
+            cleared = store.update_dashboard_user("staff", sso_username="")
+            self.assertIsNone(cleared["sso_username"])
+            self.assertIsNone(store.get_dashboard_session(rebound))
+            self.assertIsNone(store.create_dashboard_sso_session("new.id", ttl_seconds=60))
+            store.update_dashboard_user("campus.id", sso_username="new.id")
+            self.assertIsNone(store.get_dashboard_session(other_token))
+            _, reassigned = store.create_dashboard_sso_session("new.id", ttl_seconds=60)
+            self.assertEqual(store.get_dashboard_session(reassigned)["username"], "campus.id")
+            store.delete_dashboard_user("campus.id", operator="admin", has_bootstrap_admin=True)
+            self.assertIsNone(store.get_dashboard_session(reassigned))
+            self.assertIsNone(store.create_dashboard_sso_session("new.id", ttl_seconds=60))
+            store.update_dashboard_user("staff", sso_username="new.id", is_active=False)
+            self.assertIsNone(store.create_dashboard_sso_session("new.id", ttl_seconds=60))
+            store.update_dashboard_user("staff", is_active=True)
+            _, expiring = store.create_dashboard_sso_session("new.id", ttl_seconds=60)
+            clock.advance(60)
+            self.assertIsNone(store.get_dashboard_session(expiring))
+
+    def test_sso_rejects_bootstrap_accounts_but_keeps_db_admin_permissions(self):
+        with SupportStore(self.db_path) as store:
+            for local, campus in (("AdMiN", "campus1"), ("LIBRARIAN", "campus2")):
+                store.create_dashboard_user(username=local, password="secret123", sso_username=campus)
+                self.assertIsNone(store.create_dashboard_sso_session(campus, ttl_seconds=60))
+                self.assertIsNone(store.get_dashboard_user(local)["last_login_utc"])
+            store.create_dashboard_user(
+                username="db_admin", password="secret123", role="admin", permissions=[], sso_username="campus3",
+            )
+            principal, admin_token = store.create_dashboard_sso_session("campus3", ttl_seconds=60)
+            self.assertTrue(principal.is_admin)
+            self.assertEqual(principal.permissions, frozenset(ALL_LIBRARIAN_PERMISSIONS))
+            store.update_dashboard_user(
+                "db_admin", role="librarian", permissions=[PERM_REPLY_READER], department="office",
+                has_bootstrap_admin=True,
+            )
+            self.assertIsNone(store.get_dashboard_session(admin_token))
+            staff, new_token = store.create_dashboard_sso_session("campus3", ttl_seconds=60)
+            self.assertEqual(staff.permissions, frozenset({PERM_REPLY_READER}))
+            self.assertEqual(staff.department, "office")
+            self.assertFalse(staff.is_admin)
+            self.assertEqual(store.get_dashboard_session(new_token)["role"], "librarian")
+
+    def test_sso_failed_session_insert_rolls_back_login_time(self):
+        with SupportStore(self.db_path) as store:
+            store.create_dashboard_user(username="staff", password="secret123", sso_username="campus1")
+            existing = store.create_dashboard_session("staff", "librarian")
+            with patch("support_backend.db.generate_session_token", return_value=existing):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    store.create_dashboard_sso_session("campus1", ttl_seconds=60)
+            self.assertIsNone(store.get_dashboard_user("staff")["last_login_utc"])
+            self.assertIsNotNone(store.get_dashboard_session(existing))
 
     def test_verify_dashboard_user_releases_lock_and_uses_dummy_hash_timing_oracle_guard(self):
         clock = FakeClock(1_800_000_000.0)
