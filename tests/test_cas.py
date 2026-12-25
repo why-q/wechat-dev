@@ -55,6 +55,76 @@ class CasTests(unittest.TestCase):
         connect.assert_called_once_with("sso.stu.edu.cn", timeout=5)
         return result, connection
 
+    def _diagnose(self, body: bytes, status: int = 200) -> tuple[list[tuple[str, str]] | None, FakeConnection]:
+        connection = FakeConnection(FakeResponse(status, body))
+        with patch.object(cas, "HTTPSConnection", return_value=connection) as connect:
+            result = cas.diagnose_ticket("https://client.test/callback", "ST-1")
+        connect.assert_called_once_with("sso.stu.edu.cn", timeout=5)
+        return result, connection
+
+    def test_diagnose_returns_only_trimmed_account_without_attributes(self) -> None:
+        body = _response(
+            "<cas:authenticationSuccess><cas:user>  Stu:User  </cas:user>"
+            "</cas:authenticationSuccess>"
+        )
+        result, connection = self._diagnose(body)
+        self.assertEqual(result, [("cas:user", "Stu:User")])
+        self.assertEqual(len(connection.requests), 1)
+
+    def test_diagnose_preserves_attribute_values_and_order(self) -> None:
+        body = _response(
+            "<cas:authenticationSuccess><cas:user>stu</cas:user>"
+            "<cas:attributes><cas:role>学生</cas:role><cas:role>助教</cas:role>"
+            '<cas:attribute name="院系" value="计算机系"/>'
+            '<cas:attribute name="班级"><cas:value>甲班</cas:value>'
+            "<cas:value>乙班</cas:value></cas:attribute></cas:attributes>"
+            "<cas:campus>汕头大学</cas:campus></cas:authenticationSuccess>"
+        )
+        result, _ = self._diagnose(body)
+        self.assertEqual(
+            result,
+            [
+                ("cas:user", "stu"),
+                ("role", "学生"),
+                ("role", "助教"),
+                ("院系", "计算机系"),
+                ("班级", "甲班"),
+                ("班级", "乙班"),
+                ("campus", "汕头大学"),
+            ],
+        )
+
+    def test_diagnose_omits_sensitive_attribute_values(self) -> None:
+        body = _response(
+            "<cas:authenticationSuccess><cas:user>stu</cas:user><cas:attributes>"
+            "<cas:role>教师</cas:role><cas:password>pw-secret</cas:password>"
+            "<cas:sessionId>session-secret</cas:sessionId>"
+            "<cas:proxyGrantingTicket>pgt-secret</cas:proxyGrantingTicket>"
+            '<cas:attribute name="api_key" value="key-secret"/>'
+            "</cas:attributes></cas:authenticationSuccess>"
+        )
+        result, _ = self._diagnose(body)
+        self.assertEqual(result, [("cas:user", "stu"), ("role", "教师")])
+        self.assertNotIn("pw-secret", repr(result))
+        self.assertNotIn("session-secret", repr(result))
+        self.assertNotIn("pgt-secret", repr(result))
+        self.assertNotIn("key-secret", repr(result))
+
+    def test_diagnose_failure_returns_no_attributes(self) -> None:
+        body = _response(
+            '<cas:authenticationFailure code="INVALID_TICKET">Rejected</cas:authenticationFailure>'
+        )
+        self.assertIsNone(self._diagnose(body)[0])
+
+    def test_diagnose_rejects_deep_xml(self) -> None:
+        nested = "<cas:deep>" * 34 + "value" + "</cas:deep>" * 34
+        body = _response(
+            "<cas:authenticationSuccess><cas:user>stu</cas:user>"
+            f"{nested}</cas:authenticationSuccess>"
+        )
+        with self.assertRaises(cas.CasError):
+            self._diagnose(body)
+
     def test_login_url_encodes_service_query(self) -> None:
         url = cas.login_url("https://client.test/callback?a=1&b=2")
         self.assertEqual(urlsplit(url).scheme, "https")
