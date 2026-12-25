@@ -14,6 +14,13 @@ def _response(result: str) -> bytes:
     return f'<cas:serviceResponse xmlns:cas="{_NS}">{result}</cas:serviceResponse>'.encode()
 
 
+def _success(fields: str) -> bytes:
+    return _response(
+        "<cas:authenticationSuccess><cas:user>staff.demo</cas:user>"
+        f"{fields}</cas:authenticationSuccess>"
+    )
+
+
 class FakeResponse:
     def __init__(self, status: int, body: bytes) -> None:
         self.status = status
@@ -48,7 +55,7 @@ class FakeConnection:
 
 
 class CasTests(unittest.TestCase):
-    def _validate(self, body: bytes, status: int = 200) -> tuple[str | None, FakeConnection]:
+    def _validate(self, body: bytes, status: int = 200) -> tuple[tuple[str, str | None] | None, FakeConnection]:
         connection = FakeConnection(FakeResponse(status, body))
         with patch.object(cas, "HTTPSConnection", return_value=connection) as connect:
             result = cas.validate_ticket("https://client.test/callback?a=1&b=2", "ST-1&x")
@@ -137,8 +144,8 @@ class CasTests(unittest.TestCase):
             "<cas:authenticationSuccess><cas:user>  Stu:User  </cas:user>"
             "</cas:authenticationSuccess>"
         )
-        user, connection = self._validate(body)
-        self.assertEqual(user, "Stu:User")
+        identity, connection = self._validate(body)
+        self.assertEqual(identity, ("Stu:User", None))
         self.assertEqual(len(connection.requests), 1)
         method, target = connection.requests[0]
         self.assertEqual(method, "GET")
@@ -146,6 +153,76 @@ class CasTests(unittest.TestCase):
         query = parse_qs(urlsplit(target).query)
         self.assertEqual(query["service"], ["https://client.test/callback?a=1&b=2"])
         self.assertEqual(query["ticket"], ["ST-1&x"])
+
+    def test_success_returns_school_email_without_changing_its_value(self) -> None:
+        value = "  Staff.Demo@example.test  "
+        for fields in (
+            f"<cas:attributes><cas:email>{value}</cas:email></cas:attributes>",
+            f"<attributes><email>{value}</email></attributes>",
+            f"<cas:email>{value}</cas:email>",
+            f'<cas:attribute name="email" value="{value}"/>',
+            f'<cas:attributes><attribute name="email"><value>{value}</value></attribute></cas:attributes>',
+        ):
+            with self.subTest(fields=fields):
+                identity, connection = self._validate(_success(fields))
+                self.assertEqual(identity, ("staff.demo", "Staff.Demo@example.test"))
+                self.assertEqual(len(connection.requests), 1)
+
+    def test_does_not_infer_email_from_other_fields(self) -> None:
+        body = _success(
+            "<cas:uid>staff.demo</cas:uid><cas:name>staff.demo@example.test</cas:name>"
+            "<cas:mail>staff.demo@example.test</cas:mail>"
+            '<cas:attribute name="username" value="staff.demo@example.test"/>'
+            "<cas:profile><cas:email>staff.demo@example.test</cas:email></cas:profile>"
+        )
+        self.assertEqual(self._validate(body)[0], ("staff.demo", None))
+
+    def test_leaves_email_format_validation_to_caller(self) -> None:
+        for value, expected in (("  local-part-only  ", "local-part-only"), ("  ", "")):
+            with self.subTest(value=value):
+                body = _success(f"<cas:email>{value}</cas:email>")
+                self.assertEqual(self._validate(body)[0], ("staff.demo", expected))
+
+    def test_rejects_duplicate_or_conflicting_email_inputs(self) -> None:
+        for fields in (
+            "<cas:email>first@example.test</cas:email><email>first@example.test</email>",
+            "<cas:email/><email>first@example.test</email>",
+            "<cas:email>first@example.test</cas:email>"
+            '<cas:attributes><cas:attribute name="email" value="second@example.test"/></cas:attributes>',
+            '<email value="first@example.test">first@example.test</email>',
+            '<attribute name="email" value="first@example.test"><value>second@example.test</value></attribute>',
+            "<email><value>first@example.test</value>second@example.test</email>",
+            "<email><value><other>first@example.test</other></value></email>",
+            "<email><other>first@example.test</other></email>",
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(cas.CasError, "^Ambiguous CAS email$"):
+                self._validate(_success(fields))
+
+    def test_rejects_multivalued_email_without_hiding_it_from_diagnostics(self) -> None:
+        body = _success(
+            '<cas:attributes><cas:attribute name="email"><cas:value>first@example.test</cas:value>'
+            "<cas:value>second@example.test</cas:value></cas:attribute></cas:attributes>"
+        )
+        with self.assertRaisesRegex(cas.CasError, "^Ambiguous CAS email$"):
+            self._validate(body)
+        self.assertEqual(self._diagnose(body)[0], [
+            ("cas:user", "staff.demo"), ("email", "first@example.test"), ("email", "second@example.test"),
+        ])
+
+    def test_rejects_foreign_namespaces_in_email_inputs(self) -> None:
+        for fields in (
+            '<x:email xmlns:x="urn:other">first@example.test</x:email>',
+            "<cas:email>first@example.test</cas:email>"
+            '<x:email xmlns:x="urn:other">second@example.test</x:email>',
+            '<x:attributes xmlns:x="urn:other"><cas:email>first@example.test</cas:email></x:attributes>',
+            '<x:attribute xmlns:x="urn:other" name="email" value="first@example.test"/>',
+            '<cas:attribute xmlns:x="urn:other" x:name="email" value="first@example.test"/>',
+            '<cas:attribute xmlns:x="urn:other" name="email" x:name="other" value="first@example.test"/>',
+            '<cas:email xmlns:x="urn:other" x:value="first@example.test"/>',
+            '<cas:email><x:value xmlns:x="urn:other">first@example.test</x:value></cas:email>',
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(cas.CasError, "^Ambiguous CAS email$"):
+                self._validate(_success(fields))
 
     def test_explicit_authentication_failure_returns_none(self) -> None:
         body = _response(

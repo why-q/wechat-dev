@@ -71,10 +71,12 @@ from .auth import (
     RESERVED_BOOTSTRAP_USERNAMES,
     DashboardPrincipal,
     SSOUsernameError,
+    StaffRosterError,
     VerifiedDashboardCredentials,
     generate_session_token,
     hash_session_token,
     normalize_permissions,
+    parse_staff_roster,
     valid_password,
     valid_username,
 )
@@ -321,6 +323,7 @@ _SESSION_TTL_SECONDS = 12 * 3600
 _SSO_COOKIE_NAME = "__Host-library_dashboard_sso"
 _SSO_TTL_SECONDS = 300
 _SSO_CALLBACK = "/dashboard/login/sso/callback"
+_STAFF_ACCESS_PATH = "/dashboard/account/access"
 _LOGIN_ANNOUNCE_COOKIE_NAME = "library_dashboard_login_announce"
 _LOGIN_ANNOUNCE_TTL_SECONDS = 120
 _THEME_COOKIE_NAME = "library_dashboard_theme"
@@ -347,7 +350,21 @@ _FEEDBACK_EXPORT_STATUS_LABELS = {
     "resolved": "已处理",
 }
 
-_ADMIN_USERS_SCRIPT = """document.addEventListener('click', function(event) {
+_ADMIN_USERS_SCRIPT = """document.getElementById('staff-roster')?.querySelector('[role="alert"]')?.closest('dialog').showModal();
+const userSearch = document.getElementById('user-search');
+if (userSearch) {
+    const rows = Array.from(document.querySelectorAll('.user-row'), row => [row, row.textContent.toLowerCase()]);
+    userSearch.addEventListener('input', function() {
+        const term = userSearch.value.trim().toLowerCase();
+        let matches = 0;
+        for (const [row, text] of rows) {
+            row.hidden = !text.includes(term);
+            if (!row.hidden) matches++;
+        }
+        document.getElementById('user-count').textContent = `共 ${matches} 个账号`;
+    });
+}
+document.addEventListener('click', function(event) {
     const trigger = event.target.closest('.user-row, .user-list-head button');
     if (trigger) {
         const dialog = document.getElementById(trigger.getAttribute('aria-controls'));
@@ -2428,6 +2445,7 @@ class _DashboardSettings:
     public_origin: str | None
     admin_password: str
     librarian_password: str
+    sso_enabled: bool
 
     @property
     def enabled(self) -> bool:
@@ -2904,9 +2922,16 @@ def _client_ip_from_request(request: Request) -> str:
     return str(client.host or "").strip() if client is not None else ""
 
 
+def _awaiting_permissions(principal: DashboardPrincipal) -> bool:
+    # Legacy local accounts can use staff feedback without business permissions.
+    return principal.source == "roster" and not principal.is_admin and not principal.permissions
+
+
 def _default_home_for_principal(
     principal: DashboardPrincipal, *, prefer_admin: bool = False
 ) -> str:
+    if _awaiting_permissions(principal):
+        return _STAFF_ACCESS_PATH
     if prefer_admin and principal.is_admin:
         return "/dashboard/admin"
     if principal.has_permission(PERM_VIEW_WORKBENCH):
@@ -2920,6 +2945,10 @@ def _default_home_for_principal(
 
 def _is_path_allowed_for_principal(path: str, principal: DashboardPrincipal) -> bool:
     clean_path = urlsplit(path).path
+    if _awaiting_permissions(principal):
+        return clean_path == _STAFF_ACCESS_PATH
+    if clean_path == _STAFF_ACCESS_PATH or (principal.source == "roster" and clean_path == "/dashboard/account/password"):
+        return False
     if clean_path in ("/dashboard/login", "/dashboard/logout") or clean_path.startswith("/dashboard/login/"):
         return False
     if clean_path == "/dashboard/admin/monitor":
@@ -3036,6 +3065,9 @@ def _principal_from_session(
         return None
     db_user = store.get_dashboard_user(username)
     if db_user is not None:
+        if db_user["sso_email"] and not settings.sso_enabled:
+            store.delete_dashboard_session(raw_token)
+            return None
         if not db_user.get("is_active"):
             if username == "admin" and sess_role == "admin" and settings.admin_password:
                 if env_tag and hmac.compare_digest(
@@ -3062,7 +3094,7 @@ def _principal_from_session(
             role=role,
             permissions=perms,
             department=str(db_user.get("department") or ""),
-            source="db",
+            source="roster" if db_user["sso_email"] else "db",
         )
     if username == "admin" and sess_role == "admin" and settings.admin_password:
         if not env_tag or not hmac.compare_digest(
@@ -3174,6 +3206,10 @@ async def _authenticate_principal(
             return None, RedirectResponse(login_url, status_code=303, headers=_SECURITY_HEADERS)
         return None, _plain_error(401, "authentication required", challenge=challenge)
 
+    if _awaiting_permissions(principal) and request.scope["path"] != _STAFF_ACCESS_PATH:
+        return None, _plain_error(403, "permission denied")
+    if principal.source == "roster" and request.scope["path"] == "/dashboard/account/password":
+        return None, _plain_error(403, "permission denied")
     if require_admin and not principal.is_admin:
         return None, _plain_error(403, "administrator access required")
     if required_permission and not principal.has_permission(required_permission):
@@ -3618,6 +3654,9 @@ def _page_frame(
     brand_logo_mobile = _render_brand_logo(26)
     theme_switcher = _render_theme_switcher(theme=safe_theme, next_path=current_path)
     account_current = ' aria-current="page"' if active == "account" else ""
+    password_link = "" if principal.source == "roster" else (
+        f'<a class="nav-account-link" href="/dashboard/account/password"{account_current} title="修改登录密码">修改密码</a>'
+    )
     branding = site_branding if site_branding is not None else PolicyCatalog.default().site_branding
     site_name = str(getattr(branding, "site_name", "") or "").strip() or "图书馆智能客服"
     org_name = str(getattr(branding, "organization_name", "") or "").strip() or "汕头大学图书馆"
@@ -3667,7 +3706,7 @@ def _page_frame(
             </div>
           </div>
           <div class="nav-user-actions">
-            <a class="nav-account-link" href="/dashboard/account/password"{account_current} title="修改登录密码">修改密码</a>
+            {password_link}
             <form method="post" action="/dashboard/logout">
               <button class="nav-logout" type="submit" title="退出登录">退出登录</button>
             </form>
@@ -4138,6 +4177,7 @@ _USER_RESULT_NOTICES: dict[str, tuple[str, str]] = {
     "not-found": ("未找到该账号。", "error"),
     "invalid": ("操作未执行，请检查用户名（2–32位字母数字下划线）和密码（至少 6 位）。", "error"),
     "duplicate": ("该用户名已存在。", "error"),
+    "invalid-name": ("请填写馆员姓名，最多 64 个字符。", "error"),
     "sso-invalid": ("汕大账号格式有误或已绑定其他账号。请核对账号，不要填写邮箱后缀。", "error"),
     "reserved": ("admin 与 librarian 为系统保留内置账号名，请使用其他用户名。", "error"),
     "self-protected": ("不能删除、停用当前登录的管理员账号或取消自身的管理员角色。", "error"),
@@ -5784,6 +5824,7 @@ def create_dashboard_router(
         public_origin=_normalize_https_origin(public_origin),
         admin_password=admin_password,
         librarian_password=librarian_password,
+        sso_enabled=sso_enabled,
     )
     login_rate_limiter = _LoginRateLimiter()
     sso_rate_limiter = _LoginRateLimiter()
@@ -5958,7 +5999,7 @@ def create_dashboard_router(
         errors = {
             "invalid": "账号或密码错误，或该账号已被停用。",
             "sso-expired": "单点登录请求无效或已过期，请重新登录。",
-            "sso-denied": "汕大账号未绑定或工作台账号已停用，请联系管理员。",
+            "sso-denied": "未找到可用的馆员账号，请联系管理员核对名单、绑定和启用状态。",
             "sso-unavailable": "暂时无法完成单点登录，请稍后重试或使用工作台密码登录。",
             "sso-limited": "单点登录尝试过多，请 5 分钟后重试。",
         }
@@ -6053,7 +6094,7 @@ def create_dashboard_router(
         resp = RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
         if sso_enabled and _SSO_COOKIE_NAME in request.cookies:
             _clear_sso(request, resp)
-        if not principal.is_admin:
+        if not principal.is_admin and not _awaiting_permissions(principal):
             resp.set_cookie(
                 key=_LOGIN_ANNOUNCE_COOKIE_NAME,
                 value="1",
@@ -6139,16 +6180,19 @@ def create_dashboard_router(
         if reservation is None:
             return failed("limited")
         try:
-            campus_id = await asyncio.to_thread(cas.validate_ticket, _sso_service(state), tickets[0])
+            identity = await asyncio.to_thread(cas.validate_ticket, _sso_service(state), tickets[0])
         except cas.CasError:
             result = "unavailable"
         else:
-            session = store.create_dashboard_sso_session(campus_id, ttl_seconds=_SESSION_TTL_SECONDS) if campus_id else None
-            if session is not None:
-                sso_rate_limiter.record_success(client_ip=client_ip, username="", reservation=reservation)
-                principal, raw_token = session
-                return _login_success(request, store, principal, raw_token, next_path, method="cas")
-            result = "denied" if campus_id else "expired"
+            result = "expired"
+            if identity is not None:
+                campus_id, email = identity
+                session = store.create_dashboard_sso_session(campus_id, email=email, ttl_seconds=_SESSION_TTL_SECONDS)
+                if session is not None:
+                    sso_rate_limiter.record_success(client_ip=client_ip, username="", reservation=reservation)
+                    principal, raw_token = session
+                    return _login_success(request, store, principal, raw_token, next_path, method="cas")
+                result = "denied"
         sso_rate_limiter.record_failure(client_ip=client_ip, username="", reservation=reservation)
         log_warning(
             "auth", "auth.login_failed", "汕大单点登录失败", flow_stage="后台鉴权 → 登录失败",
@@ -6172,6 +6216,29 @@ def create_dashboard_router(
         resp.delete_cookie(key=_SESSION_COOKIE_NAME, path="/dashboard/", secure=True, httponly=True, samesite="lax")
         _clear_login_announce_cookie(resp)
         return resp
+
+    @router.get(_STAFF_ACCESS_PATH)
+    async def staff_access(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if not _awaiting_permissions(principal):
+            dest = _default_home_for_principal(principal, prefer_admin=True)
+            return RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
+        name = escape_html(principal.display_name)
+        theme = _theme_from_request(request)
+        return _response(
+            f'<!doctype html><html lang="zh-CN" data-theme="{theme}"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>等待分配权限 · 馆员工作台</title>{_theme_meta_tags(theme)}{_inline_css_tag()}</head>'
+            '<body><div class="login-shell"><main class="login-card">'
+            f'<div class="login-brand">{_render_brand_logo(40)}<h1>等待分配权限</h1></div>'
+            f'<p class="staff-access-note">{name}，你已通过汕大认证。请联系管理员分配工作台权限。</p>'
+            f'<a class="button login-submit" href="{_STAFF_ACCESS_PATH}">刷新权限</a>'
+            '<form method="post" action="/dashboard/logout">'
+            '<button class="button button--quiet login-submit" type="submit">退出登录</button></form>'
+            '</main></div></body></html>'
+        )
 
     def _redirect_account_password(result: str) -> RedirectResponse:
         return RedirectResponse(
@@ -12922,19 +12989,25 @@ def create_dashboard_router(
         store = _store_from_request(request)
         if store is None:
             return _plain_error(503, "dashboard data unavailable")
-        users = store.list_dashboard_users()
-        notice, notice_kind = _USER_RESULT_NOTICES.get(
-            request.query_params.get("result", "").strip().lower(),
-            ("", "info"),
-        )
+        result = request.query_params.get("result", "").strip().lower()
+        notice, notice_kind = _USER_RESULT_NOTICES.get(result, ("", "info"))
+        imported = re.fullmatch(r"imported-([0-9]{1,4})-([0-9]{1,4})", result)
+        if imported:
+            notice = f"新增 {int(imported[1])} 人，跳过已有邮箱 {int(imported[2])} 人。已有账号保持不变。"
+        return _users_page(request, store, principal, notice=notice, notice_kind=notice_kind)
+
+    def _users_page(
+        request: Request, store: SupportStore, principal: DashboardPrincipal, *,
+        notice: str = "", notice_kind: str = "info", roster_error: str = "", roster_text: str = "",
+    ) -> Response:
         main = (
-            _compact_page_head(
-                title="账号与权限",
-            )
+            _compact_page_head(title="账号与权限")
             + render_admin_users_page(
-                users,
+                store.list_dashboard_users(),
                 current_username=principal.username,
                 sso_enabled=sso_enabled,
+                roster_error=roster_error,
+                roster_text=roster_text,
                 notice=notice,
                 notice_kind=notice_kind,
             )
@@ -12947,13 +13020,40 @@ def create_dashboard_router(
                 footer="账号权限管理",
                 script=_ADMIN_USERS_SCRIPT,
                 theme=_theme_from_request(request),
-                current_path=_current_path_from_request(request, default="/dashboard/admin/users"),
+                current_path="/dashboard/admin/users",
                 open_case_counts=_open_case_counts(store),
                 staff_feedback_badge_count=_staff_feedback_badge_count(principal, store),
                 site_branding=_site_branding_from_request(request, store),
             ),
+            status_code=400 if roster_error else 200,
             headers=_USERS_SECURITY_HEADERS,
         )
+
+    @router.post("/dashboard/admin/users/import")
+    async def admin_import_staff(request: Request) -> Response:
+        if not sso_enabled:
+            return _plain_error(404, "not found")
+        principal, error = await _auth(request, require_admin=True)
+        if error is not None or principal is None:
+            return error or _plain_error(403, "administrator access required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        form = await _read_form(request, max_bytes=128 * 1024, max_fields=1)
+        if form is None or "roster" not in form:
+            return _users_page(request, store, principal, roster_error="名单过大或格式有误，请分批粘贴三列数据。")
+        try:
+            staff = parse_staff_roster(form["roster"])
+        except StaffRosterError as exc:
+            return _users_page(request, store, principal, roster_error=str(exc), roster_text=form["roster"])
+        added, skipped = await asyncio.to_thread(store.import_dashboard_staff, staff)
+        log_info(
+            "dashboard", "user.roster_imported", "管理员导入馆员名单", flow_stage="账号权限 → 导入馆员名单",
+            detail={"operator": principal.username, "added": added, "skipped": skipped}, store=store,
+        )
+        return _redirect_users(f"imported-{added}-{skipped}")
 
     @router.post("/dashboard/admin/users/create")
     async def admin_create_user(request: Request) -> Response:
@@ -13028,7 +13128,6 @@ def create_dashboard_router(
         if not valid_username(username):
             return _redirect_users("invalid")
 
-        display_name = (form.get("display_name") or [""])[0].strip()
         role = (form.get("role") or ["librarian"])[0].strip().lower()
         is_active = (form.get("is_active") or ["1"])[0].strip() == "1"
         perms = normalize_permissions(form.get("perm") or ())
@@ -13039,6 +13138,9 @@ def create_dashboard_router(
         existing_user = store.get_dashboard_user(username)
         if existing_user is None:
             return _redirect_users("not-found")
+        display_name = (form.get("display_name") or [existing_user["display_name"]])[0].strip()
+        if existing_user["sso_email"] and (not display_name or len(display_name) > 64):
+            return _redirect_users("invalid-name")
         department = (form.get("department") or [str(existing_user.get("department") or "")])[0].strip()
         if department and department not in DEPARTMENT_LABELS:
             return _redirect_users("invalid")

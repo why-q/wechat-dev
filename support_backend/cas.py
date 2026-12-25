@@ -1,5 +1,6 @@
 """Shantou University CAS 2.0 login and service ticket validation."""
 
+from collections.abc import Iterator
 from contextlib import closing
 from http.client import HTTPException, HTTPSConnection
 from urllib.parse import urlencode
@@ -28,10 +29,39 @@ def login_url(service: str) -> str:
     return f"https://{_HOST}/login?" + urlencode({"service": service})
 
 
-def validate_ticket(service: str, ticket: str) -> str | None:
-    """Return the CAS user, or None only for an explicit authentication failure."""
+def validate_ticket(service: str, ticket: str) -> tuple[str, str | None] | None:
+    """Return the CAS user and optional email from the same validated response."""
     success = _validated_success(service, ticket)
-    return success[0] if success is not None else None
+    if success is None:
+        return None
+    user, result = success
+    email = None
+    for container, field, name in _attribute_fields(result, all_containers=True):
+        if name != "email":
+            if field.attrib and _local_name(field.tag) == "attribute" and any(
+                _local_name(key) == "name" and value.strip() == "email"
+                for key, value in field.attrib.items()
+            ):
+                raise CasError("Ambiguous CAS email")
+            continue
+        if (
+            email is not None
+            or (container is not None and container.tag not in ("attributes", _CAS + "attributes"))
+            or field.tag not in ("email", _CAS + "email", "attribute", _CAS + "attribute")
+            or any(key not in ("name", "value") and _local_name(key) in ("name", "value") for key in field.attrib)
+            or ((len(field) or "value" in field.attrib) and (field.text or "").strip())
+            or (len(field) and (
+                len(field) != 1
+                or "value" in field.attrib
+                or field[0].tag not in ("value", _CAS + "value")
+                or field[0].attrib
+                or len(field[0])
+                or (field[0].tail or "").strip()
+            ))
+        ):
+            raise CasError("Ambiguous CAS email")
+        email = next(_attribute_values(field))
+    return user, email
 
 
 def diagnose_ticket(service: str, ticket: str) -> list[tuple[str, str]] | None:
@@ -41,27 +71,45 @@ def diagnose_ticket(service: str, ticket: str) -> list[tuple[str, str]] | None:
         return None
     user, result = success
     rows = [("cas:user", user)]
+    for _, field, name in _attribute_fields(result):
+        key = normalize("NFKC", name).casefold()
+        compact = "".join(c for c in key if c.isalnum())
+        sensitive = any(part in compact for part in _SENSITIVE_FIELDS if part != "key")
+        sensitive |= compact == "key" or compact.startswith("key") or compact.endswith("key")
+        if not compact or sensitive:
+            continue
+        rows.extend((name, value) for value in _attribute_values(field))
+    return rows
+
+
+def _local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _attribute_fields(
+    result: Element, *, all_containers: bool = False,
+) -> Iterator[tuple[Element | None, Element, str]]:
     for node in result:
         if node.tag == _CAS + "user":
             continue
-        # Read only the expected attribute levels; never flatten arbitrary XML subtrees.
-        for field in node if node.tag == _CAS + "attributes" else (node,):
-            name = field.tag.rsplit("}", 1)[-1]
+        # Include look-alike containers for login so it can reject forged email fields.
+        container = node if (
+            node.tag == _CAS + "attributes" or (all_containers and _local_name(node.tag) == "attributes")
+        ) else None
+        for field in node if container is not None else (node,):
+            name = _local_name(field.tag)
             if name == "attribute":
                 name = field.get("name", "").strip()
-            key = normalize("NFKC", name).casefold()
-            compact = "".join(c for c in key if c.isalnum())
-            sensitive = any(part in compact for part in _SENSITIVE_FIELDS if part != "key")
-            sensitive |= compact == "key" or compact.startswith("key") or compact.endswith("key")
-            if not compact or sensitive:
-                continue
-            if len(field):
-                for child in field:
-                    if not len(child) and child.tag.rsplit("}", 1)[-1] == "value":
-                        rows.append((name, (child.text or "").strip()))
-            else:
-                rows.append((name, field.get("value", field.text or "").strip()))
-    return rows
+            yield container, field, name
+
+
+def _attribute_values(field: Element) -> Iterator[str]:
+    if len(field):
+        for child in field:
+            if not len(child) and _local_name(child.tag) == "value":
+                yield (child.text or "").strip()
+    else:
+        yield field.get("value", field.text or "").strip()
 
 
 def _validated_success(service: str, ticket: str) -> tuple[str, Element] | None:

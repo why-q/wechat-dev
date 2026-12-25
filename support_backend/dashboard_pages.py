@@ -101,7 +101,7 @@ def render_login_page(
             '      <a class="button button--quiet login-submit" '
             f'href="/dashboard/login/sso?next={quote(safe_next, safe="/")}">汕头大学单点登录</a>\n'
         )
-        footer = "单点登录需先由管理员绑定汕大账号。"
+        footer = "已列入馆员名单的员工请使用单点登录。"
     favicon_html = f'<link rel="icon" href="{escape_html(favicon_uri)}">\n  ' if favicon_uri else ""
     style_html = f"{style_tag}\n" if style_tag else ""
     preload_html = f"  {font_preload_tag}\n" if font_preload_tag else ""
@@ -181,6 +181,8 @@ def render_admin_users_page(
     *,
     current_username: str,
     sso_enabled: bool = False,
+    roster_text: str = "",
+    roster_error: str = "",
     notice: str = "",
     notice_kind: str = "info",
 ) -> str:
@@ -190,6 +192,7 @@ def render_admin_users_page(
     clean_current = str(current_username or "").strip()
 
     binding_notice = '<p class="panel-note">更改或清空汕大账号后，该用户须重新登录。</p>' if sso_enabled else ""
+    roster_notice = '<p class="panel-note">仅限汕大单点登录。普通馆员未勾选权限时只能查看登录状态。</p>'
 
     def sso_field(value: str = "") -> str:
         if not sso_enabled:
@@ -208,6 +211,29 @@ def render_admin_users_page(
             f'<h2 id="{key}-title">{escape_html(title)}</h2>'
             '<button class="button button--quiet button--xs" type="button" data-user-close>关闭</button>'
             '</div>'
+        )
+
+    import_button = import_panel = ""
+    if sso_enabled:
+        import_button = (
+            '<button class="button button--quiet button--xs" type="button" '
+            'aria-haspopup="dialog" aria-controls="staff-roster">导入馆员名单</button>'
+        )
+        import_panel = (
+            f'{dialog_head("staff-roster", "导入馆员名单")}'
+            '<form class="user-create-form" method="post" action="/dashboard/admin/users/import">'
+            f'{render_notice_html(roster_error, "error")}'
+            '<label>从 Excel 复制三列：邮箱、姓名、部门'
+            '<textarea class="form-control" name="roster" rows="7" required spellcheck="false" '
+            'autocomplete="off" aria-describedby="roster-hint" '
+            'placeholder="邮箱&#9;姓名&#9;部门&#10;sample@stu.edu.cn&#9;示例馆员&#9;流通部">'
+            f'{escape_html(roster_text)}</textarea></label>'
+            '<p class="panel-note" id="roster-hint">每行一人，可带表头。仅接受学校统一管理的 @stu.edu.cn 邮箱。'
+            f'部门可留空，或填写：{"、".join(DEPARTMENT_LABELS.values())}。</p>'
+            '<p class="panel-note">新员工只能通过汕大认证登录，默认没有业务权限。'
+            '已有邮箱会跳过，未列出的账号不会停用。</p>'
+            '<div class="user-form-actions"><button class="button" type="submit">导入名单</button></div>'
+            '</form></dialog>'
         )
 
     create_panel = (
@@ -246,14 +272,24 @@ def render_admin_users_page(
     )
 
     user_list = [u for u in users if isinstance(u, Mapping)]
+    search = ""
     if not user_list:
         list_body = '<p class="panel-note">当前暂无数据库馆员账号（环境变量超级管理员始终可用）。</p>'
+        if sso_enabled:
+            list_body = '<p class="panel-footnote">尚无馆员账号。导入名单后，点击员工姓名分配权限。</p>'
     else:
+        if sso_enabled:
+            search = (
+                '<input class="form-control" id="user-search" type="search" autocomplete="off" '
+                'aria-label="搜索账号、姓名或部门" placeholder="搜索邮箱、姓名、账号或部门">'
+            )
         cards: list[str] = []
         for index, user in enumerate(user_list):
             dialog_id = f"user-edit-{index}"
             department = str(user.get("department") or "")
             username = str(user.get("username") or "").strip()
+            email = str(user.get("sso_email") or "")
+            identity = email or username
             display_name = str(user.get("display_name") or "").strip()
             role = str(user.get("role") or "librarian").strip()
             is_active = bool(user.get("is_active", True))
@@ -271,6 +307,8 @@ def render_admin_users_page(
                 if is_active
                 else '<span class="badge muted">已停用</span>'
             )
+            if email and is_active and role != "admin" and not user_perms:
+                status_badge = '<span class="badge ochre">待授权</span>'
             self_badge = (
                 '<span class="badge muted">当前登录</span>'
                 if clean_current and username == clean_current
@@ -284,15 +322,24 @@ def render_admin_users_page(
             sel_active = " selected" if is_active else ""
             sel_inactive = " selected" if not is_active else ""
 
+            password_action = "" if email else (
+                f'<details name="{dialog_id}-action">'
+                '<summary class="button button--reset-quiet button--xs">重置密码</summary>'
+                f'<form class="user-pw-form" method="post" action="/dashboard/admin/users/{action_user}/password">'
+                '<input class="form-control" type="password" name="new_password" minlength="6" required '
+                'autocomplete="new-password" placeholder="输入新密码（至少 6 位）">'
+                '<button class="button button--quiet button--xs" type="submit">更新密码并强制重新登录</button>'
+                '</form></details>'
+            )
             cards.append(
                 f'<button class="user-row" type="button" aria-haspopup="dialog" aria-controls="{dialog_id}">'
-                f'<code>{escape_html(username)}</code>'
+                f'<code>{escape_html(identity)}</code>'
                 f'<span class="user-row-name">{display_html}{self_badge}</span>'
                 f'<span>{DEPARTMENT_LABELS.get(department, "未分配")}</span>'
                 f'<span class="user-row-role">{role_badge}</span>{status_badge}'
                 '<span class="user-row-edit">编辑</span>'
                 '</button>'
-                f'{dialog_head(dialog_id, "编辑账号 · " + username)}'
+                f'{dialog_head(dialog_id, "编辑账号 · " + identity)}'
                 f'<p class="queue-time">{self_badge} 最近登录：{escape_html(last_login)}</p>'
                 f'<form class="user-edit-form" method="post" action="/dashboard/admin/users/{action_user}/update">'
                 '<div class="user-edit-fields">'
@@ -312,9 +359,9 @@ def render_admin_users_page(
                 f'<option value="0"{sel_inactive}>已停用</option>'
                 "</select>"
                 "</label>"
-                f'{sso_field(str(user.get("sso_username") or ""))}'
+                f'{"" if email else sso_field(str(user.get("sso_username") or ""))}'
                 "</div>"
-                f"{binding_notice}"
+                f'{roster_notice if email else binding_notice}'
                 '<div class="user-perms-block">'
                 f"{_render_permission_checkboxes(user_perms)}"
                 "</div>"
@@ -323,14 +370,7 @@ def render_admin_users_page(
                 "</div>"
                 "</form>"
                 '<div class="user-account-actions">'
-                f'<details name="{dialog_id}-action">'
-                '<summary class="button button--reset-quiet button--xs">重置密码</summary>'
-                f'<form class="user-pw-form" method="post" action="/dashboard/admin/users/{action_user}/password">'
-                '<input class="form-control" type="password" name="new_password" minlength="6" required '
-                'autocomplete="new-password" placeholder="输入新密码（至少 6 位）">'
-                '<button class="button button--quiet button--xs" type="submit">更新密码并强制重新登录</button>'
-                "</form>"
-                "</details>"
+                f'{password_action}'
                 f'<details name="{dialog_id}-action">'
                 '<summary class="button button--danger-quiet button--xs">删除账号</summary>'
                 f'<form class="trash-confirm-popover" method="post" action="/dashboard/admin/users/{action_user}/delete">'
@@ -348,14 +388,15 @@ def render_admin_users_page(
         '<section class="panel panel--span-12" aria-labelledby="user-list-title">'
         '<div class="panel-head user-list-head">'
         '<div class="panel-head-title"><h2 id="user-list-title">账号与权限列表</h2>'
-        f'<span class="period-chip">共 {len(user_list)} 个账号</span></div>'
+        f'<span class="period-chip" id="user-count" aria-live="polite">共 {len(user_list)} 个账号</span></div>'
+        f'<div class="panel-head-actions">{import_button}'
         '<button class="button button--xs" type="button" aria-haspopup="dialog" aria-controls="user-create">新建账号</button>'
-        "</div>"
-        f"{list_body}"
+        "</div></div>"
+        f"{search}{list_body}"
         "</section>"
     )
 
-    return f'{notice_html}<div class="dashboard-grid">{list_panel}{create_panel}</div>'
+    return f'{notice_html}<div class="dashboard-grid">{list_panel}{import_panel}{create_panel}</div>'
 
 
 def render_account_password_page(

@@ -4222,6 +4222,18 @@ button.inbox-session-case-label {
   white-space: nowrap;
 }
 
+#user-search {
+  margin: 12px 0 4px;
+}
+
+.user-row[hidden] {
+  display: none;
+}
+
+#staff-roster textarea {
+  tab-size: 4;
+}
+
 .user-row:last-of-type {
   border-bottom: 0;
 }
@@ -4394,15 +4406,36 @@ button.inbox-session-case-label {
     font-size: 13px;
   }
 
-  .user-row-name,
   .user-row-role {
+    display: none;
+  }
+
+  .user-row-name {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .user-row-name:has(.user-display-name) + span,
+  .user-row:has(.user-display-name) > .badge,
+  .user-row:has(.user-display-name) > .user-row-edit {
+    grid-row: 1 / span 2;
+  }
+
+  .user-row:has(.user-display-name) code {
+    grid-column: 1;
+    grid-row: 2;
+    font-size: 12px;
+    font-weight: 400;
+  }
+
+  .user-row-name:not(:has(.user-display-name)) {
     display: none;
   }
 
   .user-list-head .panel-head-title {
     flex-wrap: wrap;
     gap: 2px 8px;
-    flex: 1;
+    flex: 1 0 auto;
   }
 }
 
@@ -4715,6 +4748,11 @@ button.inbox-session-case-label {
 
 .login-theme-row {
   margin-top: 16px;
+}
+
+.staff-access-note {
+  overflow-wrap: anywhere;
+  line-height: 1.65;
 }
 
 .login-brand h1 {

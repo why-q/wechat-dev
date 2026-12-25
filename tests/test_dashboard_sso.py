@@ -66,12 +66,122 @@ class DashboardSSOTests(unittest.TestCase):
         separator = "&" if "?" in service else "?"
         return self.client.request("GET", service + separator + query, headers={"cookie": cookie})
 
+    def _admin_cookie(self):
+        login = self._post(_LOGIN, username="admin", password="local-password")
+        return f"{_SESSION}={_extract_cookie_pairs(login.set_cookies)[_SESSION]}"
+
+    def test_import_is_admin_only_and_bad_rows_do_not_partially_create_accounts(self):
+        path = _USERS + "/import"
+        admin = self._admin_cookie()
+        line = "first@stu.edu.cn\t测试甲\t流通部"
+        self.assertEqual(self._post(path, roster=line).status_code, 401)
+        request = dict(body=urlencode({"roster": line}).encode(), headers={
+            "origin": "https://other.example", "cookie": admin, "content-type": "application/x-www-form-urlencoded",
+        })
+        self.assertEqual(self.client.request("POST", path, **request).status_code, 403)
+        self.assertEqual(self._client().request("POST", path, **request).status_code, 404)
+        bad = self._post(path, admin, roster=line + "\nsecond@stu.edu.cn\t</textarea><script>\t未知部门")
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("第 2 行", bad.text)
+        self.assertIn("&lt;/textarea&gt;&lt;script&gt;", bad.text)
+        self.assertEqual(self._post(path, admin, roster=line, role="admin").status_code, 400)
+        self.assertEqual(self.store.list_dashboard_users(), [])
+
+    def test_staff_sign_in_without_permissions_then_admin_grants_revokes_and_disables(self):
+        admin = self._admin_cookie()
+        path = _USERS + "/import"
+        roster = "邮箱\t姓名\t部门\r\nFirst@STU.edu.cn\t测试甲\t流通部\r\nsecond@stu.edu.cn\t测试乙\t技术部"
+        imported = self._post(path, admin, roster=roster)
+        self.assertEqual(imported.status_code, 303)
+        users = self.client.request("GET", imported.headers["location"], headers={"cookie": admin})
+        self.assertIn("新增 2 人", users.text)
+        self.assertIn("待授权", users.text)
+        self.assertIn("first@stu.edu.cn", users.text)
+        first, second = self.store.list_dashboard_users()
+        username = first["username"]
+        update = f"{_USERS}/{username}/update"
+        self.assertNotIn(f'action="{_USERS}/{username}/password"', users.text)
+        self.assertEqual(second["permissions"], [])
+        xml = _response(
+            '<cas:authenticationSuccess><cas:user>not-mail-prefix</cas:user>'
+            '<cas:attributes><cas:email>first@stu.edu.cn</cas:email><cas:role>admin</cas:role>'
+            '<cas:department>technology</cas:department></cas:attributes></cas:authenticationSuccess>'
+        )
+        with patch.object(cas, "HTTPSConnection", return_value=FakeConnection(FakeResponse(200, xml))):
+            response = self._callback(*self._start("/dashboard/staff-feedback"))
+        pending = "/dashboard/account/access"
+        self.assertEqual(response.headers["location"], pending)
+        cookies = _extract_cookie_pairs(response.set_cookies)
+        self.assertNotIn("library_dashboard_login_announce", cookies)
+        session = f"{_SESSION}={cookies[_SESSION]}"
+
+        def get(url):
+            return self.client.request("GET", url, headers={"cookie": session})
+
+        page = get(pending)
+        self.assertIn("测试甲", page.text)
+        self.assertIn("等待分配权限", page.text)
+        self.assertNotIn("测试乙", page.text)
+        self.assertIn('action="/dashboard/logout"', page.text)
+        self.assertEqual(get(_LOGIN + "?next=/dashboard/admin").headers["location"], pending)
+        for url in (_USERS, "/dashboard/librarian", "/dashboard/presets", "/dashboard/announcements/feed",
+                    "/dashboard/staff-feedback", "/dashboard/account/password", "/dashboard/notifications/poll"):
+            with self.subTest(url=url):
+                self.assertEqual(get(url).status_code, 403)
+        self.assertEqual(self._post(update, session, role="admin").status_code, 403)
+        self.assertEqual(self._post(path, session, roster=roster).status_code, 403)
+        self.assertEqual(self._post(update, admin, perm="view_workbench").status_code, 303)
+        self.assertEqual(get(pending).headers["location"], "/dashboard/librarian")
+        workbench = get("/dashboard/librarian")
+        self.assertEqual(workbench.status_code, 200)
+        self.assertNotIn('href="/dashboard/account/password"', workbench.text)
+        self.assertEqual(get(_USERS).status_code, 403)
+        self.assertEqual(get("/dashboard/account/password").status_code, 403)
+        repeated = self._post(path, admin, roster=roster.replace("流通部", "办公室"))
+        self.assertIn("跳过已有邮箱 2 人", self.client.request(
+            "GET", repeated.headers["location"], headers={"cookie": admin},
+        ).text)
+        self.assertEqual(self.store.get_dashboard_user(username)["department"], "circulation")
+        self.assertEqual(get("/dashboard/librarian").status_code, 200)
+        self.assertEqual(self._post(update, admin, role="librarian").status_code, 303)
+        self.assertEqual(get("/dashboard/librarian").status_code, 403)
+        self.assertIn("等待分配权限", get(pending).text)
+        self._post(update, admin, is_active="0")
+        self.assertEqual(get(pending).status_code, 401)
+        self._post(path, admin, roster=roster)
+        with patch.object(cas, "validate_ticket", return_value=("not-mail-prefix", "first@stu.edu.cn")):
+            self.assertEqual(self._callback(*self._start()).headers["location"], _LOGIN + "?err=sso-denied")
+        logs = repr(self.store.query_system_logs()["items"])
+        self.assertIn("user.roster_imported", logs)
+        for private in ("@stu.edu.cn", "测试甲", "测试乙", "not-mail-prefix"):
+            self.assertNotIn(private, logs)
+
+    def test_disabling_sso_revokes_roster_access_without_blocking_local_admin(self):
+        admin = self._admin_cookie()
+        self._post(_USERS + "/import", admin, roster="staff@stu.edu.cn\t员工\t办公室")
+        with patch.object(cas, "validate_ticket", return_value=("staff", "staff@stu.edu.cn")):
+            signed_in = self._callback(*self._start())
+        token = _extract_cookie_pairs(signed_in.set_cookies)[_SESSION]
+        disabled = self._client()
+        blocked = disabled.request("GET", "/dashboard/account/access", headers={"cookie": f"{_SESSION}={token}"})
+        self.assertEqual(blocked.status_code, 401)
+        self.assertIsNone(self.store.get_dashboard_session(token))
+        self.assertEqual(disabled.request("GET", _USERS, headers={"cookie": admin}).status_code, 200)
+
+    def test_same_school_domain_or_matching_prefix_does_not_authorize_unlisted_people(self):
+        self._post(_USERS + "/import", self._admin_cookie(), roster="employee@stu.edu.cn\t测试员\t办公室")
+        for email in (None, "other@stu.edu.cn", "employee@external.example"):
+            with self.subTest(email=email), patch.object(cas, "validate_ticket", return_value=("employee", email)):
+                response = self._callback(*self._start())
+                self.assertEqual(response.headers["location"], _LOGIN + "?err=sso-denied")
+                self.assertNotIn(_SESSION, _extract_cookie_pairs(response.set_cookies))
+        self.assertIsNone(self.store.list_dashboard_users()[0]["sso_username"])
+
     def test_admin_binding_and_cas_round_trip_share_local_permissions_and_revocation(self):
         destination = "/dashboard/librarian?view=cases&show=all"
         page = self.client.request("GET", _LOGIN + "?" + urlencode({"next": destination}))
         self.assertIn('href="/dashboard/login/sso?next=/dashboard/librarian%3Fview%3Dcases%26show%3Dall"', page.text)
-        login = self._post(_LOGIN, username="admin", password="local-password")
-        admin = f"{_SESSION}={_extract_cookie_pairs(login.set_cookies)[_SESSION]}"
+        admin = self._admin_cookie()
         created = self._post(
             _USERS + "/create", admin, username="staff_one", password="local-password", sso_username="Campus.One",
             department="circulation", perm="view_workbench",
@@ -104,7 +214,7 @@ class DashboardSSOTests(unittest.TestCase):
         self.assertEqual(self._post(_USERS + "/staff_one/update", session, sso_username="other").status_code, 403)
         self.assertEqual(self._post(_USERS + "/staff_one/update", admin, sso_username="", perm="view_workbench").status_code, 303)
         self.assertIsNone(self.store.get_dashboard_session(cookies[_SESSION]))
-        with patch.object(cas, "validate_ticket", return_value="campus.one"):
+        with patch.object(cas, "validate_ticket", return_value=("campus.one", None)):
             denied = self._callback(*self._start())
             self.assertEqual(denied.headers["location"], _LOGIN + "?err=sso-denied")
         logs = repr(self.store.query_system_logs()["items"])
@@ -137,7 +247,7 @@ class DashboardSSOTests(unittest.TestCase):
 
     def test_no_implicit_account_match_and_password_fallback_after_unavailable_cas(self):
         self.store.create_dashboard_user(username="unbound", password="local-password")
-        with patch.object(cas, "validate_ticket", return_value="unbound"):
+        with patch.object(cas, "validate_ticket", return_value=("unbound", "unbound@stu.edu.cn")):
             denied = self._callback(*self._start())
             self.assertEqual(denied.headers["location"], _LOGIN + "?err=sso-denied")
             self.assertNotIn(_SESSION, _extract_cookie_pairs(denied.set_cookies))
@@ -155,7 +265,7 @@ class DashboardSSOTests(unittest.TestCase):
         self.store.create_dashboard_user(
             username="reviewer", password="local-password", sso_username="staff", permissions=["review_preset"],
         )
-        with patch.object(cas, "validate_ticket", return_value="staff") as validate:
+        with patch.object(cas, "validate_ticket", return_value=("staff", None)) as validate:
             for target in ("https://foreign.example/", "/dashboard/admin/users", _SSO, _SSO + "/callback"):
                 response = self._callback(*self._start(target))
                 self.assertEqual(response.headers["location"], "/dashboard/presets")
