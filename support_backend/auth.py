@@ -7,9 +7,11 @@ import binascii
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+from io import StringIO
 import re
 import secrets
 from typing import Iterable
+from unicodedata import category
 
 PERM_VIEW_WORKBENCH = "view_workbench"
 PERM_REPLY_READER = "reply_reader"
@@ -60,6 +62,8 @@ _MIN_PASSWORD_LENGTH = 6
 _MAX_PASSWORD_BYTES = 256
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,31}$")
 _SSO_USERNAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
+_STAFF_EMAIL_RE = re.compile(r"[a-z0-9_.-]{1,64}@stu\.edu\.cn", re.ASCII | re.IGNORECASE)
+_DEPARTMENT_KEYS_BY_LABEL = {label: key for key, label in DEPARTMENT_LABELS.items()}
 DUMMY_PASSWORD_HASH = (
     "pbkdf2_sha256$200000$cHfS83PRpGIeCAYJXwztjw==$jt9CEyZ4M/SZ9DG3RC6KiUV+cTkPSqBi1lBvaTqZZ2I="
 )
@@ -193,3 +197,65 @@ def normalize_sso_username(value: str | None) -> str | None:
     if not _SSO_USERNAME_RE.fullmatch(clean):
         raise SSOUsernameError("invalid SSO username")
     return clean.lower()
+
+
+class StaffRosterError(ValueError):
+    """The pasted staff roster is invalid."""
+
+
+def _invalid_staff_char(char: str) -> bool:
+    return char == "\ufffd" or category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+
+
+def normalize_staff_email(value: str | None) -> str | None:
+    """Return a lowercase school email, or None if the address is missing or invalid."""
+    if not isinstance(value, str) or any(_invalid_staff_char(char) for char in value):
+        return None
+    clean = value.strip()
+    if clean.startswith(".") or ".@" in clean or ".." in clean or not _STAFF_EMAIL_RE.fullmatch(clean):
+        return None
+    return clean.lower()
+
+
+def parse_staff_roster(text: str) -> list[tuple[str, str, str | None]]:
+    """Parse pasted rows as (email, name, department key), preserving input order."""
+    roster: list[tuple[str, str, str | None]] = []
+    seen: dict[str, int] = {}
+    first_row = True
+    first_data_line = 1
+    for line_number, line in enumerate(StringIO(text), 1):
+        if line.endswith("\n"):
+            line = line.removesuffix("\n").removesuffix("\r")
+        if line_number == 1:
+            line = line.removeprefix("\ufeff")
+        location = f"第 {line_number} 行"
+        if any(char != "\t" and _invalid_staff_char(char) for char in line):
+            raise StaffRosterError(f"{location}含控制字符或无法解码的字符；请清理单元格后重新复制。")
+        if not line.strip():
+            continue
+        fields = line.split("\t", 3)
+        if len(fields) != 3:
+            raise StaffRosterError(f"{location}不是三列；请按邮箱、姓名、部门三列复制，空部门也要保留该列。")
+        email_cell, name, department = (field.strip() for field in fields)
+        if first_row:
+            first_row = False
+            if (email_cell, name, department) == ("邮箱", "姓名", "部门"):
+                first_data_line = line_number + 1
+                continue
+        email = normalize_staff_email(email_cell)
+        if email is None:
+            raise StaffRosterError(f"{location}邮箱无效；请填写完整且有效的 @stu.edu.cn 邮箱。")
+        if not 1 <= len(name) <= 64:
+            raise StaffRosterError(f"{location}姓名须有 1 至 64 个字符；请填写或缩短姓名。")
+        key = department if department in DEPARTMENT_LABELS else _DEPARTMENT_KEYS_BY_LABEL.get(department)
+        if key is None and department not in ("", "未分配"):
+            raise StaffRosterError(f"{location}部门未知；请填写现有部门的名称或代码，未分配可留空。")
+        if email in seen:
+            raise StaffRosterError(f"第 {seen[email]} 行和{location}的邮箱重复；请只保留一行。")
+        if len(roster) == 1000:
+            raise StaffRosterError(f"{location}超出 1000 人上限；请缩减名单至 1000 人以内。")
+        seen[email] = line_number
+        roster.append((email, name, key))
+    if not roster:
+        raise StaffRosterError(f"第 {first_data_line} 行起没有员工数据；请至少粘贴一行员工信息。")
+    return roster
