@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import threading
 import time
+import uuid
 from typing import Any, Callable, Iterable, Literal, Sequence, overload
 import unicodedata
 
@@ -31,6 +32,7 @@ from .auth import (
     VerifiedDashboardCredentials,
     generate_session_token,
     hash_password,
+    normalize_staff_email,
     hash_session_token,
     normalize_permissions,
     normalize_sso_username,
@@ -998,9 +1000,15 @@ class SupportStore:
                     self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN deleted_by TEXT")
                 if "sso_username" not in user_cols:
                     self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN sso_username TEXT COLLATE NOCASE")
+                if "sso_email" not in user_cols:
+                    self._conn.execute("ALTER TABLE dashboard_users ADD COLUMN sso_email TEXT COLLATE NOCASE")
                 self._conn.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_dashboard_users_sso_username "
                     "ON dashboard_users(sso_username) WHERE sso_username IS NOT NULL"
+                )
+                self._conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_dashboard_users_sso_email "
+                    "ON dashboard_users(sso_email) WHERE sso_email IS NOT NULL"
                 )
                 if "operator_username" not in case_msg_cols:
                     self._conn.execute(
@@ -10941,6 +10949,7 @@ class SupportStore:
             "user_id": int(row["user_id"]),
             "username": str(row["username"]),
             "sso_username": row["sso_username"],
+            "sso_email": row["sso_email"],
             "department": row["department"],
             "display_name": str(row["display_name"]),
             "role": str(row["role"]),
@@ -11037,7 +11046,7 @@ class SupportStore:
             row = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username
+                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username, sso_email
                 FROM dashboard_users
                 WHERE user_id = ?
                 """,
@@ -11046,13 +11055,61 @@ class SupportStore:
             assert row is not None
             return self._row_to_dashboard_user(row)
 
+    def import_dashboard_staff(self, staff: Sequence[tuple[str, str, str | None]]) -> tuple[int, int]:
+        """Import validated school-roster staff without changing existing email accounts."""
+        normalized: list[tuple[str, str, str | None]] = []
+        seen_emails: set[str] = set()
+        for email, display_name, department in staff:
+            clean_email = normalize_staff_email(email)
+            if clean_email is None:
+                raise ValueError("invalid staff email")
+            if clean_email in seen_emails:
+                raise ValueError("duplicate staff email")
+            seen_emails.add(clean_email)
+            normalized.append((clean_email, display_name, department))
+
+        added = skipped = 0
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            pending = []
+            for email, display_name, department in normalized:
+                if self._conn.execute(
+                    "SELECT 1 FROM dashboard_users WHERE sso_email = ? LIMIT 1", (email,)
+                ).fetchone():
+                    skipped += 1
+                else:
+                    pending.append((email, display_name, department))
+
+            now_val = float(self._clock())
+            now_utc = _utc_iso(now_val)
+            for email, display_name, department in pending:
+                username = f"stu_{uuid.uuid4().hex[:12]}"
+                while self._conn.execute(
+                    "SELECT 1 FROM dashboard_users WHERE username = ? COLLATE NOCASE "
+                    "OR sso_username = ? COLLATE NOCASE LIMIT 1",
+                    (username, username),
+                ).fetchone():
+                    username = f"stu_{uuid.uuid4().hex[:12]}"
+                self._conn.execute(
+                    """
+                    INSERT INTO dashboard_users(
+                        username, display_name, password_hash, role, permissions_json, is_active,
+                        created_at_epoch, created_at_utc, updated_at_epoch, updated_at_utc,
+                        department, sso_email
+                    ) VALUES (?, ?, '', 'librarian', '[]', 1, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (username, display_name, now_val, now_utc, now_val, now_utc, department, email),
+                )
+                added += 1
+        return added, skipped
+
     def list_dashboard_users(self) -> list[dict[str, Any]]:
         """List all dashboard users without ever exposing password_hash."""
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username
+                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username, sso_email
                 FROM dashboard_users
                 WHERE deleted_at_utc IS NULL
                 ORDER BY user_id ASC
@@ -11069,7 +11126,7 @@ class SupportStore:
             row = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username
+                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username, sso_email
                 FROM dashboard_users
                 WHERE username = ? AND deleted_at_utc IS NULL
                 """,
@@ -11133,7 +11190,8 @@ class SupportStore:
             self._conn.execute("BEGIN IMMEDIATE")
             existing = self._conn.execute(
                 """
-                SELECT user_id, username, display_name, role, permissions_json, is_active, department, sso_username
+                SELECT user_id, username, display_name, role, permissions_json, is_active,
+                       department, sso_username, sso_email
                 FROM dashboard_users
                 WHERE username = ? AND deleted_at_utc IS NULL
                 """,
@@ -11141,6 +11199,11 @@ class SupportStore:
             ).fetchone()
             if existing is None:
                 return None
+            if existing["sso_email"] is not None:
+                if sso_username is not None:
+                    raise SSOUsernameError("roster SSO username is assigned by CAS login")
+                if clean_role is not None and clean_role != "librarian":
+                    raise ValueError("roster users cannot be promoted to admin")
 
             new_display = (
                 display_name.strip() if isinstance(display_name, str) else str(existing["display_name"])
@@ -11197,7 +11260,7 @@ class SupportStore:
             row = self._conn.execute(
                 """
                 SELECT user_id, username, display_name, role, permissions_json, is_active,
-                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username
+                       created_at_utc, updated_at_utc, last_login_utc, department, sso_username, sso_email
                 FROM dashboard_users
                 WHERE username = ?
                 """,
@@ -11230,7 +11293,8 @@ class SupportStore:
             now_utc = _utc_iso(now_val)
             self._conn.execute(
                 "UPDATE dashboard_users SET is_active = 0, password_hash = '', permissions_json = '[]', "
-                "sso_username = NULL, deleted_at_utc = ?, deleted_by = ?, updated_at_epoch = ?, updated_at_utc = ? "
+                "sso_username = NULL, sso_email = NULL, deleted_at_utc = ?, deleted_by = ?, "
+                "updated_at_epoch = ?, updated_at_utc = ? "
                 "WHERE username = ? AND deleted_at_utc IS NULL",
                 (now_utc, operator, now_val, now_utc, username),
             )
@@ -11259,7 +11323,7 @@ class SupportStore:
                     """
                     UPDATE dashboard_users
                     SET password_hash = ?, updated_at_epoch = ?, updated_at_utc = ?
-                    WHERE username = ? AND deleted_at_utc IS NULL
+                    WHERE username = ? AND deleted_at_utc IS NULL AND sso_email IS NULL
                     """,
                     (pw_hash, now_val, now_utc, clean_user),
                 )
@@ -11292,23 +11356,28 @@ class SupportStore:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT user_id, password_hash, is_active
+                SELECT user_id, password_hash, is_active, sso_email
                 FROM dashboard_users
                 WHERE username = ?
                 """,
                 (clean_user,),
             ).fetchone()
             snapshot = (
-                (int(row["user_id"]), str(row["password_hash"]), bool(row["is_active"]))
+                (
+                    int(row["user_id"]),
+                    str(row["password_hash"]),
+                    bool(row["is_active"]),
+                    row["sso_email"] is not None,
+                )
                 if row is not None
                 else None
             )
 
-        if snapshot is None or not snapshot[2]:
+        if snapshot is None or not snapshot[2] or snapshot[3]:
             verify_password(current_password, DUMMY_PASSWORD_HASH)
             return "not_found"
 
-        user_id, password_hash, _ = snapshot
+        user_id, password_hash, _, _ = snapshot
         if not verify_password(current_password, password_hash):
             return "wrong_current"
         if new_password == current_password:
@@ -11323,7 +11392,8 @@ class SupportStore:
                     """
                     UPDATE dashboard_users
                     SET password_hash = ?, updated_at_epoch = ?, updated_at_utc = ?
-                    WHERE user_id = ? AND is_active = 1 AND password_hash = ?
+                    WHERE user_id = ? AND is_active = 1 AND deleted_at_utc IS NULL
+                      AND sso_email IS NULL AND password_hash = ?
                     """,
                     (new_hash, now_val, now_utc, user_id, password_hash),
                 )
@@ -11417,32 +11487,68 @@ class SupportStore:
             role=role,
             permissions=perms,
             department=row["department"],
-            source="db",
+            source="roster" if "sso_email" in row.keys() and row["sso_email"] is not None else "db",
         )
 
     def create_dashboard_sso_session(
-        self, sso_username: str, *, ttl_seconds: float
+        self, sso_username: str, *, ttl_seconds: float, email: str | None = None
     ) -> tuple[DashboardPrincipal, str] | None:
-        """Issue a session only for an explicitly bound account after CAS verification."""
+        """Issue a session only for an explicit binding or a verified roster email."""
         try:
             clean_sso = normalize_sso_username(sso_username)
         except SSOUsernameError:
             return None
         if clean_sso is None:
             return None
+        clean_email = normalize_staff_email(email) if email is not None else None
+        if email is not None and clean_email is None:
+            return None
 
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            row = self._conn.execute(
-                """
-                SELECT user_id, username, display_name, role, permissions_json, department
-                FROM dashboard_users
-                WHERE sso_username = ? AND is_active = 1 AND deleted_at_utc IS NULL
-                """,
+            fields = (
+                "user_id, username, display_name, role, permissions_json, department, "
+                "sso_email, sso_username, is_active, deleted_at_utc"
+            )
+            username_row = self._conn.execute(
+                f"SELECT {fields} FROM dashboard_users WHERE sso_username = ?",
                 (clean_sso,),
             ).fetchone()
-            if row is None or row["username"].lower() in RESERVED_BOOTSTRAP_USERNAMES:
+            email_row = (
+                self._conn.execute(
+                    f"SELECT {fields} FROM dashboard_users WHERE sso_email = ?",
+                    (clean_email,),
+                ).fetchone()
+                if clean_email is not None
+                else None
+            )
+            if (
+                username_row is not None and email_row is not None
+                and username_row["user_id"] != email_row["user_id"]
+            ):
                 return None
+            row = email_row or username_row
+            if (
+                row is None or not row["is_active"] or row["deleted_at_utc"] is not None
+                or str(row["username"]).lower() in RESERVED_BOOTSTRAP_USERNAMES
+            ):
+                return None
+
+            is_roster = row["sso_email"] is not None
+            if is_roster:
+                if clean_email != row["sso_email"]:
+                    return None
+                if row["sso_username"] is not None and row["sso_username"] != clean_sso:
+                    return None
+                if row["sso_username"] is None:
+                    self._conn.execute(
+                        "UPDATE dashboard_users SET sso_username = ? "
+                        "WHERE user_id = ? AND sso_username IS NULL",
+                        (clean_sso, row["user_id"]),
+                    )
+            elif username_row is None or username_row["user_id"] != row["user_id"]:
+                return None
+
             principal = self._dashboard_principal_from_row(row)
             now_val = float(self._clock())
             self._conn.execute(

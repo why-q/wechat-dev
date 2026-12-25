@@ -403,6 +403,166 @@ class Step5StoreTests(unittest.TestCase):
             self.assertIsNotNone(result)
             self.assertEqual(result[0].username, "legacy_user")
 
+    def test_sso_email_v22_migration_and_nocase_uniqueness(self):
+        with SupportStore(self.db_path) as store:
+            store.create_dashboard_user(username="legacy_one", password="secret123")
+            store.create_dashboard_user(username="legacy_two", password="secret123")
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                conn.execute("DROP INDEX IF EXISTS idx_dashboard_users_sso_email")
+                conn.execute("ALTER TABLE dashboard_users DROP COLUMN sso_email")
+                conn.execute("UPDATE schema_meta SET value = '22' WHERE key = 'schema_version'")
+        finally:
+            conn.close()
+
+        with SupportStore(self.db_path) as store:
+            self.assertEqual(store.overview_metrics()["schema_version"], SCHEMA_VERSION)
+            self.assertIsNotNone(store.verify_dashboard_user("legacy_one", "secret123"))
+            self.assertEqual(store.get_dashboard_user("legacy_one")["sso_email"], None)
+            self.assertEqual(store.get_dashboard_user("legacy_two")["sso_email"], None)
+            with store._conn:
+                store._conn.execute(
+                    "UPDATE dashboard_users SET sso_email = 'Staff@stu.edu.cn' WHERE username = 'legacy_one'"
+                )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    store._conn.execute(
+                        "UPDATE dashboard_users SET sso_email = 'staff@stu.edu.cn' WHERE username = 'legacy_two'"
+                    )
+
+    def test_dashboard_staff_import_is_atomic_and_immutable(self):
+        with SupportStore(self.db_path) as store:
+            with self.assertRaises(ValueError):
+                store.import_dashboard_staff([
+                    ("new.user@stu.edu.cn", "新馆员", "technology"),
+                    ("NEW.USER@stu.edu.cn", "重复馆员", "office"),
+                ])
+            self.assertEqual(store.list_dashboard_users(), [])
+
+            self.assertEqual(
+                store.import_dashboard_staff([("new.user@stu.edu.cn", "新馆员", "technology")]),
+                (1, 0),
+            )
+            user = store.list_dashboard_users()[0]
+            username = user["username"]
+            self.assertTrue(username.startswith("stu_"))
+            self.assertTrue(valid_username(username))
+            self.assertEqual(user["sso_email"], "new.user@stu.edu.cn")
+            self.assertEqual(user["sso_username"], None)
+            self.assertEqual(user["display_name"], "新馆员")
+            self.assertEqual(user["department"], "technology")
+            self.assertEqual(user["role"], "librarian")
+            self.assertEqual(user["permissions"], [])
+            self.assertNotIn("password_hash", user)
+            self.assertIsNone(store.verify_dashboard_user(username, "LocalPassword#123"))
+            self.assertFalse(store.set_dashboard_user_password(username, "LocalPassword#123"))
+            self.assertEqual(
+                store.change_dashboard_user_password(username, "LocalPassword#123", "OtherPassword#123"),
+                "not_found",
+            )
+            with self.assertRaises(SSOUsernameError):
+                store.update_dashboard_user(username, sso_username="campus.user")
+            with self.assertRaises(ValueError):
+                store.update_dashboard_user(username, role="admin")
+
+            store.update_dashboard_user(username, permissions=[PERM_VIEW_WORKBENCH])
+            self.assertEqual(store.get_dashboard_user(username)["permissions"], [PERM_VIEW_WORKBENCH])
+            self.assertEqual(
+                store.import_dashboard_staff([("NEW.USER@stu.edu.cn", "覆盖名", "office")]),
+                (0, 1),
+            )
+            user = store.get_dashboard_user(username)
+            self.assertEqual(user["display_name"], "新馆员")
+            self.assertEqual(user["department"], "technology")
+            self.assertEqual(user["permissions"], [PERM_VIEW_WORKBENCH])
+
+    def test_dashboard_staff_cas_requires_matching_email_and_fixed_username(self):
+        with SupportStore(self.db_path) as store:
+            manual = store.create_dashboard_user(
+                username="manual_bind", password="secret123", sso_username="campus.user"
+            )
+            self.assertIsNotNone(store.create_dashboard_sso_session(
+                "campus.user", ttl_seconds=60, email="manual.user@stu.edu.cn"
+            ))
+            self.assertEqual(manual["sso_username"], "campus.user")
+            store.import_dashboard_staff([("roster.user@stu.edu.cn", "名单馆员", None)])
+            roster_user = store.list_dashboard_users()[-1]
+            username = roster_user["username"]
+
+            self.assertIsNone(store.create_dashboard_sso_session(
+                "campus.user", ttl_seconds=60, email="roster.user@stu.edu.cn"
+            ))
+            self.assertIsNone(store.get_dashboard_user(username)["sso_username"])
+            result = store.create_dashboard_sso_session(
+                "Campus.Roster", ttl_seconds=60, email="ROSTER.USER@stu.edu.cn"
+            )
+            self.assertIsNotNone(result)
+            principal, token = result
+            self.assertEqual(principal.source, "roster")
+            self.assertEqual(principal.username, username)
+            self.assertEqual(store.get_dashboard_user(username)["sso_username"], "campus.roster")
+            self.assertEqual(store.get_dashboard_session(token)["username"], username)
+            self.assertIsNone(store.create_dashboard_sso_session(
+                "campus.roster", ttl_seconds=60, email="wrong.user@stu.edu.cn"
+            ))
+            self.assertIsNone(store.create_dashboard_sso_session(
+                "changed.campus", ttl_seconds=60, email="roster.user@stu.edu.cn"
+            ))
+            self.assertIsNone(store.create_dashboard_sso_session("campus.roster", ttl_seconds=60))
+
+    def test_dashboard_staff_disable_delete_and_reimport(self):
+        with SupportStore(self.db_path) as store:
+            self.assertEqual(
+                store.import_dashboard_staff([("return.user@stu.edu.cn", "原馆员", "circulation")]),
+                (1, 0),
+            )
+            old_user = store.list_dashboard_users()[0]
+            old_username = old_user["username"]
+            first = store.create_dashboard_sso_session(
+                "returning.user", ttl_seconds=60, email="return.user@stu.edu.cn"
+            )
+            self.assertEqual(first[0].source, "roster")
+            _, token = first
+
+            store.update_dashboard_user(old_username, is_active=False)
+            self.assertIsNone(store.get_dashboard_session(token))
+            self.assertIsNone(store.create_dashboard_sso_session(
+                "returning.user", ttl_seconds=60, email="return.user@stu.edu.cn"
+            ))
+            self.assertEqual(
+                store.import_dashboard_staff([("return.user@stu.edu.cn", "覆盖名", "office")]),
+                (0, 1),
+            )
+            self.assertFalse(store.get_dashboard_user(old_username)["is_active"])
+
+            self.assertEqual(
+                store.delete_dashboard_user(old_username, operator="admin", has_bootstrap_admin=True),
+                "deleted",
+            )
+            old_row = store._conn.execute(
+                "SELECT username, display_name, sso_email, deleted_at_utc FROM dashboard_users WHERE username = ?",
+                (old_username,),
+            ).fetchone()
+            self.assertEqual(old_row["username"], old_username)
+            self.assertEqual(old_row["display_name"], "原馆员")
+            self.assertIsNone(old_row["sso_email"])
+            self.assertIsNotNone(old_row["deleted_at_utc"])
+
+            self.assertEqual(
+                store.import_dashboard_staff([("return.user@stu.edu.cn", "新馆员", "office")]),
+                (1, 0),
+            )
+            new_user = store.list_dashboard_users()[0]
+            self.assertNotEqual(new_user["username"], old_username)
+            self.assertEqual(new_user["display_name"], "新馆员")
+            self.assertEqual(new_user["department"], "office")
+            next_login = store.create_dashboard_sso_session(
+                "new.cas.user", ttl_seconds=60, email="return.user@stu.edu.cn"
+            )
+            self.assertEqual(next_login[0].source, "roster")
+            self.assertEqual(next_login[0].username, new_user["username"])
+
     def test_sso_binding_rejects_invalid_and_duplicate_names_without_partial_updates(self):
         with SupportStore(self.db_path) as store:
             with self.assertRaises(SSOUsernameError):
