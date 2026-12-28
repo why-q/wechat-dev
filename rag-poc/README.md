@@ -1,7 +1,7 @@
 # 公众号馆藏 RAG 离线 PoC（归档参考）
 
 > [!NOTE]
-> 仓库主服务由 [support_backend](../support_backend/) 提供，`wechat-relay.service` 配置使用 `rag-poc/.venv` 构建并加载仅收录 `0.*` 文档的索引 `rag-poc/index_v2/`（详见 [系统架构](../docs/architecture.md) 与 [模型配置](../docs/model-config.md)）。本目录只保留离线 PoC CLI（`rag_poc.cli` -> 默认 `rag-poc/index/`）及旧单机回滚路径。这些仓库文件不证明线上服务当前状态。
+> 仓库主服务由 [support_backend](../support_backend/) 提供。`wechat-relay.service` 使用 `rag-poc/.venv` 启动服务，不在启动命令中构建索引。Tier 2 只索引 `0.*` 文档。启动时，若 `SUPPORT_RUNTIME_INDEX_DIR` 中有 `docstore.json`，服务优先加载该目录（模板设为 `/var/lib/private/wechat-relay/index_v2`）；否则选用 `SUPPORT_INDEX_DIR`，模板将仓库的 `rag-poc/index_v2/` 作为可选只读基线。详见[系统架构](../docs/architecture.md)与[模型配置](../docs/model-config.md)。离线 PoC CLI（`rag_poc.cli`）默认使用独立的 `rag-poc/index/`，与旧单机回滚路径一同保留。这些仓库文件不证明线上服务当前状态。
 
 ## 概述
 
@@ -19,7 +19,7 @@ uv sync --locked
 cp .env.example .env
 ```
 
-编辑 `rag-poc/.env` 填入 OpenAI 兼容的 6 项配置（不要复用微信凭证）：
+编辑 `rag-poc/.env` 填入 OpenAI 兼容的配置（不要复用微信凭证）。`index` 只需向量模型的三项配置；`query` 和 `check-config` 需要全部六项。除环回地址外，模型端点必须使用 HTTPS。
 
 | 环境变量 | 说明 |
 |---|---|
@@ -38,7 +38,7 @@ uv run --locked python -m rag_poc.cli check-config --live
 
 ## 离线建库、查询与测试
 
-项目 `corpus/` 只收录文件名以 `0.` 开头的公开语料。用 `--corpus` 指定独立目录时，会递归收录支持的文件，无需 `0.` 前缀。语料发现会跳过符号链接，也不接受经过符号链接的语料根路径。
+`index` 从项目 `corpus/` 建库时，只读取文件名以 `0.` 开头的公开语料，不读取同目录的 `1.*` 固定答案或 `9.*` 资料。用 `--corpus` 指定独立目录时，会递归收录支持的文件，无需 `0.` 前缀。语料发现会跳过符号链接，也不接受经过符号链接的语料根路径。索引在本地存储，建库和查询会调用配置的模型 API；请只使用公开资料和合成问题，不要传入真实读者消息、OpenID 或个人信息。
 
 ```bash
 # 默认读取 corpus/ 中的 0.*，写入 index/（分块 512 / 重叠 80，检索 top-k=4 / 阈值 0.2）

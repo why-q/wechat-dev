@@ -7,7 +7,7 @@
 
 ## 1. 配置文件结构（`models.json`）
 
-提供商和模型的 `enabled` 默认为 `true`。要停用，请写 `false`，不要加引号。热加载遇到无效配置时，服务继续使用上一次有效的配置。
+提供商和模型的 `enabled` 默认为 `true`。要停用，请写 `false`，不要加引号。热重载遇到无效配置时保留上一次有效配置；已加载的文件被移除后，服务改用旧环境变量派生的配置。
 
 - **`providers[]`**：`id`、`name`、`protocol`（`openai_chat` | `openai_responses` | `systemone`）、`base_url`、`api_key`、`default_timeout_seconds`、`max_concurrency`（默认 `2`，范围 `1..64`）、`enabled`。
 - **`models[]`**：`id`、`name`、`provider_id`、`model_name`、`capabilities`（`chat` / `decision` / `embedding`）、`reasoning_effort`（`default` | `none` | `low` | `medium` | `high`）、`reasoning_style`（`openai_reasoning_effort` | `deepseek_thinking` | `none`）、`timeout_seconds`、`temperature`、`enabled`。
@@ -16,12 +16,12 @@
   - `tier2_rag_chat`：Tier 2 检索合成与澄清生成
   - `preset_workflow`：`1.*` 模板草稿生成与 AI 双审
   - `eval_judge`：评测 `--judge` 语义裁判
-  - `rag_embedding`：向量检索与建库（**严禁跨不同 `model_name` 运行时回退**，仅允许同模型镜像线路，保护 `index_v2` 向量空间一致）
+  - `rag_embedding`：向量检索与建库。所有主备候选必须使用同一个 `model_name`；更换向量模型时须重建 `index_v2`。
 
 ## 2. 统一调用与故障转移（`llm_client.py` / `model_config.py`）
 
 - **协议支持**：
-  - `openai_chat` / `openai_responses`：基于官方 `openai` Python SDK 调用；自动规范化结尾路径，遇 `400/422` 不支持推理参数或 `temperature` 时渐进剥离降级重试一次。
+  - `openai_chat` / `openai_responses`：使用官方 `openai` Python SDK，并规范化端点路径。上游以 `400/422` 拒绝不兼容参数时，改用去掉相应参数的请求重试；若错误指出 `temperature`，优先移除它。
   - `systemone`：对接 `/v1/systemone` 多题 `Choice` 协议。超时或报错时回退至槽位中的 `openai_chat` / `openai_responses` 候选，以结构化 JSON 完成分诊。自学习候选只从成功的 SystemOne 决策采集。
 - **单次请求超时**：各候选优先使用模型的 `timeout_seconds`，未设置时使用提供商的 `default_timeout_seconds`。旧环境变量派生的 SystemOne 默认 3 秒，可通过 `SUPPORT_DECISION_TIMEOUT_SECONDS` 配置，派生的 Chat 候选为 25 秒。分诊总耗时还包括排队、备用模型调用、兼容性重试和退避等待。
 - **并发闸门与退避重试**：
@@ -35,17 +35,15 @@
 
 ## 3. 安全护栏
 
-- **密钥隔离**：前端与接口永不明文回显 `api_key`（仅展示掩码）；留空编辑仅在 `base_url` 主机与协议未变更时沿用旧 Key，跨主机或换协议必须重填 Key，防止窃取。
+- **密钥隔离**：前端与接口仅展示掩码。编辑提供商时，只有端点仍同源（URL 方案、主机、端口相同）且提供商协议未变，留空才会沿用原 `api_key`；否则须重新填写。
 - 模型端点在配置和调用时都必须使用 HTTPS。仅 `localhost` 和环回 IP 可以使用 HTTP。主服务与保留的离线 PoC 都不跟随模型请求的重定向。
 - 主服务默认拒绝内网、环回地址及其 IDNA 变体。接入私有模型服务或本机模型时可开启 `SUPPORT_ALLOW_PRIVATE_MODEL_URLS=true`。非环回地址仍须使用 HTTPS。
 - Responses 请求均发送 `store=false`，包括连通测试和兼容性重试。
 
 ## 4. 后台管理与建库命令
 
-- **后台入口**：模型与服务商列表在条目行末提供编辑、删除操作，模型还提供连通测试；删除需要确认。业务模型路由直接显示各槽位的主模型和回退顺序，点击单条路由的编辑图标打开对应弹窗。点击「新增模型」「新增提供商」打开创建表单。
-
-- 管理页面 `/dashboard/admin/models` 按「服务提供商 → 模型列表 → 业务模型路由」组织，支持留空 ID 自动生成 slug、新增模型时内联创建自定义提供商及单模型一键连通测试。
-- 命令行重建 `0.*` 索引默认自动探测 `models.json`：
+- `/dashboard/admin/models` 按「服务提供商 → 模型列表 → 业务模型路由」组织。提供商和模型可新增、编辑和确认删除，模型可单独测试连通性。新增时留空 ID 自动生成；新增模型时也可新建提供商。业务模型路由显示各槽位的主模型和回退顺序，可逐槽位编辑。
+- `build-index` 不会自动查找中继默认的 `models.json`。显式传入 `--models-config` 时使用指定文件；若文件缺失则报错。两个参数 `--models-config` 和 `--env-file` 都未传时，才从 `SUPPORT_MODELS_CONFIG_PATH` 自动选取存在的文件。使用 `--env-file` 且要使用模型注册表时，需同时传 `--models-config`：
   ```bash
   rag-poc/.venv/bin/python -m support_backend build-index \
     --corpus rag-poc/corpus \
