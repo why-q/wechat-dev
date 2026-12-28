@@ -15,17 +15,19 @@ flowchart LR
     U(["读者公众号私信"]) --> WX["微信云托管 /wechat · app.py"]
     WX -->|"HTTPS POST + Bearer Token"| NG["Nginx · wechat-dev.997881.xyz"]
     NG -->|"127.0.0.1:8090"| RL["relay_receiver.py"]
-    RL --> FLT["前置过滤 · 7 类分流"]
+    RL --> FLT["前置过滤 · 8 类分流"]
     FLT -->|"unsupported / invalid"| IGN(["仅入库审计 / 上下文关联"])
     FLT -->|gray_enroll| ENR["切换白名单 + 回执"]
-    FLT -->|greeting| GRT["零延迟直返问候"]
+    FLT -->|greeting| GRT["直接生成问候，不走 AI 分诊"]
     FLT -->|emergency| EMG["写 emergency 工单 + 热线回复"]
     FLT -->|feedback| FB["写 feedback_records + 回执"]
-    FLT -->|question| T1["调度合批 -> Tier 1a 1.* 别名/自学习 -> Tier 1b 决策/工单续接"]
-    T1 -->|直返路由达标| DIRECT["问候/反馈/引导直返或转人工"]
-    T1 -->|未直接命中| T2["Tier 2 0.* 向量检索 RAG & 可核对引用"]
-    T1 & T2 -->|"需人工 / 无依据 / 2次澄清"| FBK["先建 staff_todo + 兜底模板"]
-    GRT & EMG & FB & T1 & DIRECT & T2 & FBK --> OUT["custom/send 实发或 shadow 审计"]
+    FLT -->|human_request| HR["直接登记 staff_todo；新请求回执一次"]
+    FLT -->|question| T1["即时分诊 / 可选防抖 → Tier 1a 别名和自学习 → Tier 1b 决策和工单续接"]
+    T1 -->|固定答案或直返路由| DIRECT["固定答案、问候、反馈或引导"]
+    T1 -->|公开咨询无预设等| T2["Tier 2 0.* 向量检索 RAG 和出处核对"]
+    T1 & T2 -->|需补充且未追问| CLR["同一问题最多追问一次"]
+    T1 & T2 -->|"需人工 / 无依据 / 已追问仍不明确"| FBK["先建 staff_todo + 兜底模板"]
+    ENR & GRT & EMG & FB & HR & DIRECT & T2 & CLR & FBK --> OUT["按出站规则尝试 custom/send 或留影子草稿"]
     OUT <--> DASH["HTTPS 管理后台 /dashboard/*"]
 ```
 
@@ -37,9 +39,9 @@ flowchart LR
 | [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 主服务：Token 鉴权、`x-wx-*` 校验、原始回调日志（`relay-events.jsonl`，`0600`，默认保留 30 天）与 `/relay/*` 接口 |
 | [support_backend/](support_backend/) | 核心业务模块：存储（`schema.py`/`db.py`）、过滤与调度（`filters.py`/`pipeline.py`）、问答与检索（`presets.py`/`decision_client.py`/`knowledge.py`/`responder.py`）、自学习与多模态（`learned_rules.py`/`media.py`）、动态 Markdown 资产迁移与热加载（`assets_migration.py`/`templates.py`/`filter_rules.py`/`prompts.py`/`policies.py`/`articles.py`/`obsidian_cleaner.py`/`rag_pipeline.py`）、模型路由（`model_config.py`/`llm_client.py`）、评测（`eval_*.py`）、监控日志与通知（`monitor.py`/`runtime_logs.py`/`notifications.py`）与后台页面（`dashboard*.py`） |
 | [rag-poc/](rag-poc/) | 只读初始种子语料（`corpus/`：`0.*` 5 份、`1.*` 3 份、`9.*` 3 份）、`uv.lock` 虚拟环境与离线 PoC CLI |
-| [data/](data/) | 脱敏真实样本（[Questions.md](data/Questions.md)）、评测报告目录（`eval/reports/`）与启动种子资产（`seed-assets/`：32 份 Markdown 文件，包括 8 条过滤规则、4 项策略、8 个系统提示词、`BASE.md` 和 11 个模板；`eval/cases.jsonl` 含 68 道只读基线题） |
+| [data/](data/) | 脱敏真实样本（[Questions.md](data/Questions.md)）、评测报告目录（`eval/reports/`）与启动种子资产（`seed-assets/`：31 份 Markdown 文件，包括 8 条过滤规则、4 项策略、8 个系统提示词、`BASE.md` 和 10 个模板；`eval/cases.jsonl` 含 68 道只读基线题） |
 | [deploy/](deploy/) | Nginx 反代配置（[nginx-wechat-dev-test.conf](deploy/nginx-wechat-dev-test.conf)）与环境变量模板（[wechat-relay.env.example](deploy/wechat-relay.env.example)） |
-| [docs/](docs/) | 馆员指南、主题技术文档、后台运行时共享样式/字体与静态演示页（[dashboard-demo/](docs/dashboard-demo/)） |
+| [docs/](docs/) | 馆员指南、技术文档和[演示资源](docs/dashboard-demo/)。查看当前界面请用[隔离演示站](docs/dashboard.md#本机截图演示站)，静态 HTML 只保留历史快照。后台仍使用其中的样式和字体。 |
 
 ## 环境变量与部署
 
@@ -83,15 +85,16 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 ## 核心路由一览
 
 - **管理后台（`/dashboard/*`，仅 HTTPS + Session Cookie / Basic Auth + 同源 `Origin` 校验）**：
-  - `/dashboard/login`、`/dashboard/account/password`：登录会话管理与数据库账号自助改密
+  - `/dashboard/login`、`/dashboard/account/password`：登录与本地数据库账号自助改密；名单账号使用汕大单点登录，未分配部门的账号先到 `/dashboard/account/department` 选择部门
   - `/dashboard/librarian`、`/dashboard/media/{attachment_id}`：馆员工作台（紧急置顶、四态工单、部门工单转派及校区标签、48h 图文直复、影子采用、私信纠偏、意见反馈导出 `/dashboard/feedback/export`）与鉴权看图
   - `/dashboard/admin`、`/dashboard/flow`：管理员总览、运营图表、动态白名单、历史备份/恢复/清空与分诊审计纠偏。拥有工作台查看权限的馆员和管理员均可查看分流航图。
   - `/dashboard/presets`（含 `/dashboard/admin/learned-rules`）、`/dashboard/admin/users`：`1.*` 模板 AI 双审与自学习词库管理、独立馆员账号与细粒度权限
   - `/dashboard/admin/rag`、`/dashboard/admin/models`：9 页签「知识与规则」动态 Markdown 资产库与热重载、多提供商模型与槽位主备配置
   - `/dashboard/eval`、`/dashboard/admin/monitor`、`/dashboard/admin/logs`：分层评测工作台、内置依赖健康监控（馆员只读可见）、四级结构化运行日志与导出
   - `/dashboard/announcements`、`/dashboard/staff-feedback`、`/dashboard/notifications/poll`：管理员公告板与馆员登录/每日浮窗、馆员多模态/录屏问题反馈协同、脱敏增量轮询
-- **转发与运维接口（`/relay/*`，Bearer Token 鉴权；`GET /healthz` 公开探活）**：
-  - `POST /relay/wechat`、`GET /relay/events`、`POST /relay/send-test`
+- **转发与运维接口（`/relay/*`，Bearer Token 鉴权；`GET /healthz` 公开探活，不验证微信实际收发）**：
+  - 回调令牌：`POST /relay/wechat`、`POST /relay/heartbeat`（只记录心跳，不携带读者消息，成功返回 `204`）。下列运维接口使用管理令牌：
+  - `GET /relay/events`、`POST /relay/send-test`
   - `GET /relay/support/{overview,events,batches,feedbacks,cases,replies,triage-runs,allowlist,presets}`
     - 工单按更新时间和编号倒序返回。读取下一页时保持 `status` 不变，把上页的 `next_cursor` 传给 `cursor`。`next_cursor` 为 `null` 时已到末页。翻页期间更新的工单可能移到前页。
   - `POST /relay/support/{cases,cases/{id}/close,allowlist/remove,allowlist/clear,flush-due,purge-expired}`
@@ -99,11 +102,13 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 
 ## 日常运维与测试
 
-线上更新 `0.*` 资料后，在管理后台的知识库页面点「立即重建向量索引」，查看完成状态和索引块数。服务会使用当前生效的语料并热加载 `SUPPORT_RUNTIME_INDEX_DIR`。启动时优先读取该目录，重建下方的仓库基线不会替换已有的运行时索引。
+线上更新 `0.*` 资料后，在管理后台的知识库页面点「立即重建向量索引」，查看完成状态和索引块数。服务会使用当前生效的语料并热加载 `SUPPORT_RUNTIME_INDEX_DIR`。启动时若该目录有 `docstore.json`，优先加载运行时索引；没有该文件时才选用 `SUPPORT_INDEX_DIR` 指定的基线。重建下方的仓库基线不会替换已有的运行时索引。
 
 原始回调按中继接收时间默认保留 30 天。可在 `/etc/wechat-relay.env` 将 `RELAY_LOG_RETENTION_DAYS` 设为正整数并重启服务。中继在启动、每小时维护及恢复备份中的回调日志时清理过期记录。缺少有效接收时间的旧记录会继续保留。待写入业务库的回调在写入完成后才清理。读者消息、工单等业务历史沿用业务库的保留规则。
 
 请监测状态目录的磁盘余量和日志大小。在线备份及恢复支持的原始回调日志大小上限为 64 MiB。日志超过上限时，请先停服并离线备份完整状态目录，妥善保管其中的读者数据。
+
+后台在线备份用于恢复读者业务历史，不是整套服务的备份。咨询图片和知识、规则及评测题库须分别勾选；下载后还应核对清单及所需文件。在线备份不包含账号、会话、模型配置和馆员内部反馈。整机迁移或需要完整备份时，按[离线归档流程](docs/observability.md#容量预警与离线归档)停服备份。
 
 ```bash
 # 仅重建仓库中的离线基线（自动读取 models.json，也支持 --env-file rag-poc/.env）
@@ -128,9 +133,9 @@ rag-poc/.venv/bin/python -m support_backend eval --layer deterministic --split a
 
 ## 文档索引
 
-- [馆员工作台使用指南](docs/librarian-guide.md)：面向一线馆员的日常接单、多图回复、模板投稿、公告与问题反馈指南
+- [馆员工作台使用指南](docs/librarian-guide.md) · [馆员录屏脚本](docs/librarian-video-scripts.md)：接单、多图回复、跨部门交接、模板投稿和反馈
 - [系统架构与消息处理链路](docs/architecture.md)：转发、Filter、调度合批、工单续接、Tier 1/2 RAG、自学习词库、多模态边界与 SQLite 表结构
-- [管理后台、权限体系与前端规范](docs/dashboard.md)：RBAC、图文直复、模板双审、公告板、历史维护、馆员反馈、分级通知与阅览室视觉规范
+- [管理后台、权限体系与前端规范](docs/dashboard.md) · [界面偏好](docs/ui-preferences.md)：账号权限、工单流转、通知、备份恢复与界面规范
 - [知识与规则资产库、文章清洗与索引热重载](docs/knowledge-assets.md)：6 类可写运行时 Markdown 资产、9 页签资产库、Obsidian 清洗与文章归档
 - [模型配置、协议路由与并发控制](docs/model-config.md)：`models.json`、`openai_chat`/`openai_responses`/`systemone` 路由与限流退避
 - [全链路分层评测与样本回流](docs/evaluation.md)：三层评测引擎、仓库 68 题只读基线及数量可变的运行期题库、`/dashboard/eval` 与只读脱敏导出

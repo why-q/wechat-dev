@@ -26,10 +26,10 @@ flowchart TD
     A([收到消息或事件]) --> B{前置过滤 filters.py}
     B -->|unsupported / invalid| IGN([仅入库审计])
     B -->|gray_enroll| ENR[切换灰度名单状态并回执（含静态名单）]
-    B -->|greeting| GRT[零延迟直返问候语]
+    B -->|greeting| GRT[直接生成问候语]
     B -->|emergency| EMG[建 emergency 工单 + 热线回复]
     B -->|feedback| FB[写 feedback_records + 回执]
-    B -->|显式人工请求| HR[直接登记 staff_todo，不进入 AI 分诊]
+    B -->|human_request| HR[直接登记 staff_todo，不进入 AI 分诊]
     B -->|question| SCH[即时抢占 / 可选防抖合批]
 
     SCH --> T1A{"Tier 1a：1.* 别名 / 自学习词库"}
@@ -41,14 +41,15 @@ flowchart TD
     T1B -->|greeting / vague_complaint / unknown 且置信度达标| DIRECT[直返对应引导语，不建单]
     T1B -->|emergency 且置信度达标| EMG
     T1B -->|preset 命中且双置信度达标| M
-    T1B -->|staff_action / emergency 或 clarify 低置信降级| FBK[先建 staff_todo + 兜底模板]
+    T1B -->|staff_action / 紧急或澄清置信度不足 / 已追问仍不明确| FBK[先建 staff_todo + 兜底模板]
+    T1B -->|clarify 达标且未追问| CLR[同一问题只追问一次]
     T1B -->|public_qa 无预设 / 低置信直返 / 超时降级| T2{"Tier 2：0.* 向量检索 RAG"}
 
     T2 -->|充分依据| LEN{"字数 > 220?"}
     LEN -->|否| M
     LEN -->|是| LONG[简短结论 + 来源 URL 与小节标题]
     T2 -->|emergency| EMG
-    T2 -->|需澄清且未达上限| CLR[同一问题只追问一次]
+    T2 -->|需澄清且未追问| CLR
     T2 -->|无依据 / 异常 / 澄清超限| FBK
 ```
 
@@ -65,11 +66,11 @@ flowchart TD
 结构化协议检查（非文本、空文本、纯 URL、表情/标点剥离、环境变量灰度口令）保留在 `filters.py`；业务词集、正则与文案统一托管于 `/var/lib/private/wechat-relay/` 下的可写 Markdown 根目录，支持零停机热重载（必需槽位损坏时自动回退内置默认并在健康监控告警）：
 
 - **过滤规则**（`SUPPORT_FILTERS_DIR` / `FilterRuleCatalog`）：8 组内置前置过滤与续接兜底规则 + 自定义规则。
-- **固定模板**（`SUPPORT_TEMPLATES_DIR` / `TemplateCatalog`）：11 个系统必需模板（含 AI 答复提示）+ 自定义模板。
+- **固定模板**（`SUPPORT_TEMPLATES_DIR` / `TemplateCatalog`）：10 个系统必需模板（含 AI 答复提示）+ 自定义模板。
 - **LLM 提示词**（`SUPPORT_PROMPTS_DIR` / `PromptCatalog`）：8 个系统必需提示词（决策、RAG、澄清、模板生成/自审/双审、评测裁判）+ 自定义提示词。
 - **业务策略**（`SUPPORT_POLICIES_DIR` / `PolicyCatalog`）：4 类系统策略（自学习准入护栏、脱敏与公有联络保留、文章清洗、站点品牌与长文出处格式）+ 自定义策略。
 
-前置过滤按优先级判定 8 类消息：
+前置过滤有以下 8 种结果。表格按结果说明，不代表规则执行顺序：
 
 | 分类 | 触发条件 | 动作 |
 |---|---|---|
@@ -86,8 +87,10 @@ flowchart TD
 
 - **去重**：按 `(account_id, MsgId)` 幂等去重；线上分诊受 `SUPPORT_MAX_CONCURRENT_TRIAGE`（默认 `4`）并发限流。
 - **即时抢占模式（默认，`SUPPORT_MERGE_ENABLED=false`）**：普通咨询立即分诊，发送前读者补充问题就合并重判。判断为明显没说完时，等待读者补充 30 秒。补充后立即重判；到期仍未补充的咨询优先使用空出的分诊名额，不再为同一版本等待。已交给微信发送的消息不能撤回。
-- 旧部署需检查环境变量。默认不限制抢占次数。显式配置 `SUPPORT_IMMEDIATE_MAX_PREEMPTS` 会保留次数和 15 秒限制，超限后新消息排队。设为 `0` 则不抢占。
-- **防抖合并模式（可选，`SUPPORT_MERGE_ENABLED=true`）**：读者连续发消息时，等 5 秒没有新消息再一起处理。从第一条算起，最多等 15 秒。不同读者的到期批次可以并行分诊，同一读者的批次按序处理。清空或恢复历史会等待在途合批分诊结束。
+- 旧部署需检查环境变量。默认不限制抢占次数。显式配置非负的 `SUPPORT_IMMEDIATE_MAX_PREEMPTS` 后，抢占受次数和 `SUPPORT_MAX_WAIT_SECONDS`（默认 15 秒）限制，超限后新消息排队。设为 `0` 则不抢占。
+- **防抖合并模式（可选，`SUPPORT_MERGE_ENABLED=true`）**：读者连续发消息时，默认等 5 秒没有新消息再一起处理，从第一条算起最多等 15 秒。不同读者的到期批次可以并行分诊，同一读者的批次按序处理。
+- **历史维护与批次操作**：清空或恢复历史会先请求取消可取消的任务，再等待在途防抖派发和已开始的回复发送。私信逐条入库，整批转派、转人工或忽略时按当前批次成员核对，过期操作不会修改资料。单条忽略不丢弃同批剩余问题，未完成的分诊会重判剩余问题。忽略关联紧急工单须明确确认误报。
+- **私信回复与工单进度**：私信回复只标记所回复的消息，不改工单状态。馆员可回复撰写时已看到的消息；期间新增的消息不会标记为已回复。从工单发出的回复只更新该工单，不改变其他工单的状态。
 - **停机与重启恢复**：中继进入停机流程后，客服管线默认给在途任务 5 秒完成，超时后请求取消。systemd 的服务停止超时为 30 秒。重启后自动恢复 `processing`/`queued` 及已 `flushed` 但缺失 `triage_runs` 的批次。
 - **回调日志**：日志旁的私有 SQLite 索引（默认 `.relay-events.jsonl.sqlite3`）保存消息编号、文件位置和待导入的原始回调。保留日志和索引，限制为服务账号读写。启动时补录当前历史代次中已落盘但未导入的回调。清空或恢复历史后，旧代次的回调不再补录。
 - **发送回执**：分诊结果与待发内容一起保存。重启时重新核对待发回复的上下文，已过期或已被人工接手的回复会取消。发送中断或回执不明时，先在微信后台核对，系统不会自动重发。恢复历史备份不会重发快照内的待发回复。
@@ -105,19 +108,21 @@ flowchart TD
 
 ### 部门账号与读者数据范围
 
-部门归属独立于管理员、馆员角色和操作权限。名单员工首次登录选择部门后直接进入工作台，获得 `view_workbench`、`reply_reader`、`close_case`、`draft_preset` 四项默认权限，不获得 `review_preset`；管理员可调整或撤销权限。重复导入仅补充新邮箱，不重置已有账号。`other` 与其他普通部门使用相同权限规则，不自动增加权限。`view_workbench` 允许查看全部读者私信、历史、附件、意见反馈与分流航图。`reply_reader` 允许在私信里回复，包括已转派的对话；只有当前承办部门及管理员可以更改关联工单。新工单默认归流通部，校区只标记事项。工单详情、内部备注、流转和通知按当前承办部门隔离，管理员保留全局权限。有 `draft_preset` 的馆员可生成草稿，公共模板不按部门隔离。旧数据库账号的部门由管理员在账号页分配；环境变量共用馆员账号如需承办工单，须由管理员创建并分配独立账号。
+部门归属独立于管理员、馆员角色和操作权限。导入名单时，新账号默认获得 `view_workbench`、`reply_reader`、`close_case`、`draft_preset` 四项权限，不获得 `review_preset`。名单账号只用汕大单点登录；首次登录时，未分配部门的馆员须先选择部门，有工作台查看权限才可进入工作台。`other` 与其他普通部门使用相同权限规则。管理员可调整或撤销权限；撤销全部权限后，名单账号进入待授权页。重复导入仅补充新邮箱，不重置已有账号。
+
+`view_workbench` 允许查看全部读者私信、历史、附件和意见反馈，也能打开分流航图。`reply_reader` 允许在私信里回复，包括已转派的对话；只有当前承办部门及管理员可以更改关联工单。新工单默认归流通部，校区只标记事项。工单详情、内部备注、流转和通知按当前承办部门隔离，管理员保留全局权限。有 `draft_preset` 的馆员可生成草稿，公共模板不按部门隔离。旧数据库账号的部门由管理员在账号页分配；环境变量共用馆员账号如需承办工单，须由管理员创建并分配独立账号。
 
 ### Tier 1 与 Tier 2 分流（`presets.py` / `knowledge.py`）
 - 启动时若部分种子文件迁移失败，服务继续运行。系统日志 `assets.migration_failed` 会列出失败类别、数量及前 10 个文件名。修复源文件或目录权限后重启，服务会重试未完成的类别。
-- **运行时单一可写根目录**：首次启动通过幂等 Seed 迁移（`.seed-state.json`）将只读种子 `rag-poc/corpus/` 迁入 `/var/lib/private/wechat-relay/`。迁移后 `1.*` 卡片读取 `SUPPORT_DYNAMIC_PRESETS_DIR`（`presets/`），`0.*`/`9.*` 语料读取 `SUPPORT_DYNAMIC_CORPUS_DIR`（`corpus/`）；未迁移环境回退读取 `rag-poc/corpus/`。
+- **运行时单一可写根目录**：首次启动从 `rag-poc/corpus/` 初始化语料和固定答案，从 `data/seed-assets/` 初始化模板、过滤规则、提示词、策略和评测题库。已初始化的类别记入 `.seed-state.json`，不再从种子自动补回已删除的内容。部署模板把可写资料放在 `/var/lib/private/wechat-relay/`：`1.*` 固定答案读取 `SUPPORT_DYNAMIC_PRESETS_DIR`（`presets/`），`0.*`/`9.*` 语料读取 `SUPPORT_DYNAMIC_CORPUS_DIR`（`corpus/`）。相应类别尚未初始化时，加载器同时考虑只读种子目录与已有的运行时文件。
 - **Tier 1a（精确别名与自学习直返）**：对问题与 `aliases` 执行对称归一化（`NFKC`、空白折叠、去句末标点、大小写折叠），按优先级匹配手工 `1.*.md` `aliases`（`exact_alias`）→ 已生效自学习精确词（`learned_exact`）→ 已审核锚定正则（`learned_regex`）。
-- **Tier 1b（决策路由）**：主选 `/v1/systemone`，故障时按 `models.json` 自动回退 `openai_chat` / `openai_responses` 结构化 JSON（见 [model-config.md](model-config.md)）。单次判定 `route`、`preset_id` 与 `case_relation`，并执行分级 `route_confidence` 门控（无置信度备用模型 `confidence=None` 透传放行）：
+- **Tier 1b（决策路由）**：按 `models.json` 中 `tier1_decision` 槽位的主备顺序调用，可混排 `/v1/systemone`、`openai_chat` 和 `openai_responses`（见 [model-config.md](model-config.md)）。一次请求判定路由、预设，以及有候选工单时的续接关系。按路由检查置信度；Chat 和 Responses 可省略置信度，省略时不按阈值拒绝：
   - `public_qa` 命中 `preset_id` 须同时满足 `route >= SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE`（`0.60`）且 `preset >= SUPPORT_PRESET_MIN_CONFIDENCE`（`0.65`），否则降级 Tier 2；
   - `feedback` 须 `>= SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE`（`0.60`），识别非显式关键词的口语改进建议或表扬并入 `feedback_records` 与回执，否则降级 Tier 2；
   - `greeting` / `vague_complaint` / `unknown` 须 `>= SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE`（`0.65`）方直返模板且不建工单，否则降级 Tier 2；
   - `clarify` 须 `>= SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE`（`0.40`），低置信度降级 `staff_action`；
   - `emergency` 须 `>= SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE`（`0.35`）下发热线并建 `emergency` 工单，低置信度降级普通 `staff_todo`；`staff_action` 先建 `staff_todo` 再发兜底模板。
-  - `triage_runs.decision_confidence` 对非预设路由统一记录 `route_confidence`。
+  - 分诊审计的 `triage_runs.decision_confidence` 随分支记录对应置信度，例如预设匹配、路由或工单关系置信度。
 - **Tier 2（仅 `0.*` 公开语料 RAG）**：仅收录 `0.` 前缀文档，提取 `source` 并剥离 YAML，按 `MarkdownNodeParser` + `SentenceSplitter(512, 80)` 分块，默认 `top_k=4`、`min_score=0.2`。剔除模型裸链，严格依据命中节点元数据核对出处；超 `220` 字时返回简短结论 + 按站点策略格式化的来源与小节标题。支持 `emergency` 出口（`tier2_emergency`）；根据过去 24 小时内成功发出的追问判断是否已澄清。同一问题追问后仍不明确就转人工，新问题独立处理。开启 `SUPPORT_RAG_PRESET_SCAN_ENABLED=true`（默认关闭）时，Tier 2 命中回复可复用 `maybe_scan_preset_draft` 生成待双审 `1.*` 草稿。
 - **AI 答复提示**：仅 Tier 2 答复附加，可在「知识与规则 → 固定模板」编辑；提示正文上限 600 UTF-8 字节，整条消息上限 1800 字节。旧运行目录缺少此模板时使用内置文案，首次保存后持久化。
 
@@ -149,7 +154,7 @@ flowchart TD
 
 | 分组 / 留存策略 | 表名 | 职责 |
 |---|---|---|
-| **读者业务历史**（`OPERATIONAL_HISTORY_TABLES`，共 13 张，支持管理员手动清空及备份还原） | `inbound_events` | 全量入站审计、去重、`link_meta_json`、上下文消费标记与忽略标记。私信永久保存 |
+| **读者业务历史**（`OPERATIONAL_HISTORY_TABLES`，共 12 张，支持管理员手动清空及备份还原） | `inbound_events` | 全量入站审计、去重、`link_meta_json`、上下文消费标记与忽略标记。私信永久保存 |
 | | `media_attachments` | 收发图片的元数据和本地文件随私信永久保存 |
 | | `daily_inbound_stats` | 按日聚合统计 |
 | | `merge_batches` / `batch_messages` | 活动/排队/已冲刷批次与构成文本 |
@@ -158,14 +163,14 @@ flowchart TD
 | | `feedback_records` | 读者非紧急建议与表扬 |
 | | `triage_runs` / `triage_feedback` | 全链路分诊审计与误判标注 |
 | | `outbound_replies` | 待发、发送中、成功、失败、结果未确认、已取消和参考草稿 |
-| **当前待办** | `pending_inbound_work` | 待处理回执和图片下载，随入站消息清理，不从备份恢复发送任务 |
+| **当前待办** | `pending_inbound_work` | 待处理回执和图片下载，随入站消息清理，不打包进后台在线备份 |
 | **可恢复配置**（`RESTORABLE_CONFIG_TABLES`，共 8 张；清空历史保留，支持恢复可选同步） | `auto_reply_allowlist` / `static_allowlist_opt_out` | 动态灰度白名单与退出静态名单的记录 |
 | | `preset_drafts` | `1.*` 标准模板草稿、双审记录、乐观锁与 `revision_note` |
 | | `learned_routing_rules` | 决策分流自学习词库（候选、晋升、命中统计与熔断） |
 | | `builtin_template_overrides` | 历史内置模板覆写表（已迁移至 `templates/*.md`） |
 | | `announcements` / `announcement_reads` / `announcement_version_reads` | 公告内容、发布序号、各账号连续已读位置与提前看过的置顶公告版本 |
-| **系统与独立协同**（共 7 张；不受读者历史清空与恢复影响） | `schema_meta` | Schema 版本与公告单调序号等全局元数据 |
-| | `dashboard_users` / `dashboard_sessions` | 馆员独立账号、校内邮箱名单、汕大账号绑定、部门归属、权限与会话；导入名单不授予业务权限 |
+| **系统与独立协同**（共 7 张；不作为读者历史表清空或替换） | `schema_meta` | Schema 版本、历史维护代次与公告单调序号等全局元数据。清空或恢复会推进维护代次；恢复配置时公告序号不会回退 |
+| | `dashboard_users` / `dashboard_sessions` | 馆员独立账号、校内邮箱名单、汕大账号绑定、部门归属、权限与会话；新名单账号导入时获得四项默认权限 |
 | | `service_health_checks` | 服务与外部 API 探活历史（默认留存 14 天） |
 | | `system_logs` | 四级结构化脱敏运行日志（默认留存 7 天 / `debug` 3 天） |
 | | `staff_feedback_items` / `staff_feedback_attachments` | 馆员向管理员内部反馈工单与图片/视频/录屏/文档附件 |
