@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import csv
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -52,6 +53,7 @@ DEPARTMENT_LABELS: dict[str, str] = {
     "special_collections": "特藏部",
     "technology": "技术部",
     "office": "办公室",
+    "other": "其他",
 }
 
 _PBKDF2_SCHEME = "pbkdf2_sha256"
@@ -218,10 +220,10 @@ def normalize_staff_email(value: str | None) -> str | None:
 
 
 def parse_staff_roster(text: str) -> list[tuple[str, str, str | None]]:
-    """Parse pasted rows as (email, name, department key), preserving input order."""
+    """Parse name/email CSV or legacy email/name/department TSV in input order."""
     roster: list[tuple[str, str, str | None]] = []
     seen: dict[str, int] = {}
-    first_row = True
+    tsv = None
     first_data_line = 1
     for line_number, line in enumerate(StringIO(text), 1):
         if line.endswith("\n"):
@@ -231,17 +233,35 @@ def parse_staff_roster(text: str) -> list[tuple[str, str, str | None]]:
         location = f"第 {line_number} 行"
         if any(char != "\t" and _invalid_staff_char(char) for char in line):
             raise StaffRosterError(f"{location}含控制字符或无法解码的字符；请清理单元格后重新复制。")
-        if not line.strip():
+        stripped = line.strip()
+        if not stripped:
             continue
-        fields = line.split("\t", 3)
-        if len(fields) != 3:
-            raise StaffRosterError(f"{location}不是三列；请按邮箱、姓名、部门三列复制，空部门也要保留该列。")
-        email_cell, name, department = (field.strip() for field in fields)
+        first_row = tsv is None
         if first_row:
-            first_row = False
-            if (email_cell, name, department) == ("邮箱", "姓名", "部门"):
-                first_data_line = line_number + 1
-                continue
+            # The legacy first cell is an unquoted email or header, never a comma.
+            tab = line.find("\t")
+            tsv = tab >= 0 and line.find(",", 0, tab) == -1 and not stripped.startswith('"')
+        if tsv:
+            fields = line.split("\t", 3)
+            if len(fields) != 3:
+                raise StaffRosterError(f"{location}不是三列；请按邮箱、姓名、部门三列复制，空部门也要保留该列。")
+            email_cell, name, department = (field.strip() for field in fields)
+            is_header = first_row and (email_cell, name, department) == ("邮箱", "姓名", "部门")
+        else:
+            if "\t" in line:
+                raise StaffRosterError(f"{location}含制表符；请清理单元格，按姓名、邮箱两列另存为 CSV。")
+            try:
+                fields = next(csv.reader((line,), skipinitialspace=True, strict=True))
+            except csv.Error:
+                raise StaffRosterError(f"{location}的 CSV 格式无效；请检查引号，或从表格另存为 CSV。") from None
+            if len(fields) != 2:
+                raise StaffRosterError(f"{location}不是两列；请按姓名、邮箱两列填写，并用逗号分隔。")
+            name, email_cell = (field.strip() for field in fields)
+            department = ""
+            is_header = first_row and (name.lower(), email_cell.lower()) in (("name", "email"), ("姓名", "邮箱"))
+        if is_header:
+            first_data_line = line_number + 1
+            continue
         email = normalize_staff_email(email_cell)
         if email is None:
             raise StaffRosterError(f"{location}邮箱无效；请填写完整且有效的 @stu.edu.cn 邮箱。")

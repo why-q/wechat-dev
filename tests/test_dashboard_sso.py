@@ -156,6 +156,49 @@ class DashboardSSOTests(unittest.TestCase):
         for private in ("@stu.edu.cn", "测试甲", "测试乙", "not-mail-prefix"):
             self.assertNotIn(private, logs)
 
+    def test_csv_roster_requires_first_login_department_choice_and_other_is_regular_department(self):
+        admin = self._admin_cookie()
+        import_path = _USERS + "/import"
+        imported = self._post(import_path, admin, roster="Name,Email\n示例馆员,choose@stu.edu.cn")
+        self.assertEqual(imported.status_code, 303)
+        user = self.store.list_dashboard_users()[0]
+        self.assertEqual(user["department"], None)
+        self.assertEqual(user["display_name"], "示例馆员")
+        self.assertEqual(user["sso_email"], "choose@stu.edu.cn")
+
+        with patch.object(cas, "validate_ticket", return_value=("campus.choose", "choose@stu.edu.cn")):
+            signed_in = self._callback(*self._start("/dashboard/librarian"))
+        self.assertEqual(signed_in.headers["location"], "/dashboard/account/department")
+        cookies = _extract_cookie_pairs(signed_in.set_cookies)
+        session = f"{_SESSION}={cookies[_SESSION]}"
+        department_page = self.client.request("GET", "/dashboard/account/department", headers={"cookie": session})
+        self.assertEqual(department_page.status_code, 200)
+        self.assertIn('value="other">其他</option>', department_page.text)
+        self.assertIn("选择所属部门", department_page.text)
+        self.assertNotIn("业务权限", department_page.text)
+
+        invalid = self._post("/dashboard/account/department", session, department="not-a-department")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("请选择所属部门", invalid.text)
+        saved = self._post("/dashboard/account/department", session, department="other")
+        self.assertEqual(saved.status_code, 303)
+        self.assertEqual(saved.headers["location"], "/dashboard/account/access")
+        refreshed = _extract_cookie_pairs(saved.set_cookies)
+        new_session = f"{_SESSION}={refreshed[_SESSION]}"
+        self.assertNotEqual(refreshed[_SESSION], cookies[_SESSION])
+        access = self.client.request("GET", "/dashboard/account/access", headers={"cookie": new_session})
+        self.assertEqual(access.status_code, 200)
+        self.assertIn("已选择部门。请联系管理员分配工作台权限", access.text)
+
+        username = user["username"]
+        updated = self._post(f"{_USERS}/{username}/update", admin, perm="view_workbench")
+        self.assertEqual(updated.status_code, 303)
+        self.assertEqual(
+            self.client.request("GET", "/dashboard/account/access", headers={"cookie": new_session}).headers["location"],
+            "/dashboard/librarian",
+        )
+        self.assertEqual(self.store.get_dashboard_user(username)["department"], "other")
+
     def test_disabling_sso_revokes_roster_access_without_blocking_local_admin(self):
         admin = self._admin_cookie()
         self._post(_USERS + "/import", admin, roster="staff@stu.edu.cn\t员工\t办公室")

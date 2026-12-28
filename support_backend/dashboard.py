@@ -159,6 +159,7 @@ from .dashboard_pages import (
     render_admin_users_page,
     render_login_page,
     render_presets_review_page,
+    render_staff_department_page,
 )
 from .dashboard_rag import (
     HIGH_RISK_FILTER_CATEGORIES,
@@ -324,6 +325,7 @@ _SSO_COOKIE_NAME = "__Host-library_dashboard_sso"
 _SSO_TTL_SECONDS = 300
 _SSO_CALLBACK = "/dashboard/login/sso/callback"
 _STAFF_ACCESS_PATH = "/dashboard/account/access"
+_STAFF_DEPARTMENT_PATH = "/dashboard/account/department"
 _LOGIN_ANNOUNCE_COOKIE_NAME = "library_dashboard_login_announce"
 _LOGIN_ANNOUNCE_TTL_SECONDS = 120
 _THEME_COOKIE_NAME = "library_dashboard_theme"
@@ -2927,9 +2929,15 @@ def _awaiting_permissions(principal: DashboardPrincipal) -> bool:
     return principal.source == "roster" and not principal.is_admin and not principal.permissions
 
 
+def _awaiting_department(principal: DashboardPrincipal) -> bool:
+    return principal.source == "roster" and not principal.is_admin and not principal.department
+
+
 def _default_home_for_principal(
     principal: DashboardPrincipal, *, prefer_admin: bool = False
 ) -> str:
+    if _awaiting_department(principal):
+        return _STAFF_DEPARTMENT_PATH
     if _awaiting_permissions(principal):
         return _STAFF_ACCESS_PATH
     if prefer_admin and principal.is_admin:
@@ -2945,9 +2953,11 @@ def _default_home_for_principal(
 
 def _is_path_allowed_for_principal(path: str, principal: DashboardPrincipal) -> bool:
     clean_path = urlsplit(path).path
+    if _awaiting_department(principal):
+        return clean_path in (_STAFF_DEPARTMENT_PATH, _STAFF_ACCESS_PATH)
     if _awaiting_permissions(principal):
         return clean_path == _STAFF_ACCESS_PATH
-    if clean_path == _STAFF_ACCESS_PATH or (principal.source == "roster" and clean_path == "/dashboard/account/password"):
+    if clean_path in (_STAFF_ACCESS_PATH, _STAFF_DEPARTMENT_PATH) or (principal.source == "roster" and clean_path == "/dashboard/account/password"):
         return False
     if clean_path in ("/dashboard/login", "/dashboard/logout") or clean_path.startswith("/dashboard/login/"):
         return False
@@ -3206,7 +3216,9 @@ async def _authenticate_principal(
             return None, RedirectResponse(login_url, status_code=303, headers=_SECURITY_HEADERS)
         return None, _plain_error(401, "authentication required", challenge=challenge)
 
-    if _awaiting_permissions(principal) and request.scope["path"] != _STAFF_ACCESS_PATH:
+    if _awaiting_department(principal) and request.scope["path"] not in (_STAFF_DEPARTMENT_PATH, _STAFF_ACCESS_PATH):
+        return None, _plain_error(403, "department selection required")
+    if _awaiting_permissions(principal) and request.scope["path"] not in (_STAFF_ACCESS_PATH, _STAFF_DEPARTMENT_PATH):
         return None, _plain_error(403, "permission denied")
     if principal.source == "roster" and request.scope["path"] == "/dashboard/account/password":
         return None, _plain_error(403, "permission denied")
@@ -6217,11 +6229,75 @@ def create_dashboard_router(
         _clear_login_announce_cookie(resp)
         return resp
 
+    @router.get(_STAFF_DEPARTMENT_PATH)
+    async def staff_department_page(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if not _awaiting_department(principal):
+            return RedirectResponse(_default_home_for_principal(principal, prefer_admin=True), status_code=303, headers=_SECURITY_HEADERS)
+        theme = _theme_from_request(request)
+        return _response(
+            f'<!doctype html><html lang="zh-CN" data-theme="{theme}"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">'
+            f'<title>选择所属部门 · 馆员工作台</title>{_theme_meta_tags(theme)}{_inline_css_tag()}</head>'
+            '<body><div class="login-shell"><main class="login-card">'
+            f'{render_staff_department_page(display_name=principal.display_name)}'
+            '<form method="post" action="/dashboard/logout">'
+            '<button class="button button--quiet login-submit" type="submit">退出登录</button></form>'
+            '</main></div></body></html>'
+        )
+
+    @router.post(_STAFF_DEPARTMENT_PATH)
+    async def staff_department_submit(request: Request) -> Response:
+        principal, error = await _auth(request)
+        if error is not None or principal is None:
+            return error or _plain_error(401, "authentication required")
+        if not _csrf_valid(request, settings):
+            return _plain_error(403, "same-origin request required")
+        store = _store_from_request(request)
+        if store is None:
+            return _plain_error(503, "dashboard data unavailable")
+        form = await _read_form(request, max_bytes=4096, max_fields=2)
+        department = (form or {}).get("department", "").strip()
+        if department not in DEPARTMENT_LABELS:
+            theme = _theme_from_request(request)
+            return _response(
+                f'<!doctype html><html lang="zh-CN" data-theme="{theme}"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                f'<title>选择所属部门 · 馆员工作台</title>{_theme_meta_tags(theme)}{_inline_css_tag()}</head>'
+                '<body><div class="login-shell"><main class="login-card">'
+                f'{render_staff_department_page(display_name=principal.display_name, error="请选择所属部门。")}'
+                '<form method="post" action="/dashboard/logout">'
+                '<button class="button button--quiet login-submit" type="submit">退出登录</button></form>'
+                '</main></div></body></html>',
+                status_code=400,
+            )
+        updated = await asyncio.to_thread(store.set_dashboard_user_department, principal.username, department)
+        if updated is None:
+            return _plain_error(409, "department selection is no longer available")
+        raw_token = await asyncio.to_thread(
+            store.create_dashboard_session, principal.username, principal.role, ttl_seconds=_SESSION_TTL_SECONDS
+        )
+        if raw_token is None:
+            return _plain_error(409, "account is no longer active")
+        fresh = DashboardPrincipal(
+            username=updated["username"],
+            display_name=updated["display_name"],
+            role=updated["role"],
+            permissions=frozenset(ALL_LIBRARIAN_PERMISSIONS if updated["role"] == "admin" else normalize_permissions(updated["permissions"])),
+            source="roster",
+            department=updated["department"] or "",
+        )
+        return _login_success(request, store, fresh, raw_token, "", method="department")
+
     @router.get(_STAFF_ACCESS_PATH)
     async def staff_access(request: Request) -> Response:
         principal, error = await _auth(request)
         if error is not None or principal is None:
             return error or _plain_error(401, "authentication required")
+        if _awaiting_department(principal):
+            return RedirectResponse(_STAFF_DEPARTMENT_PATH, status_code=303, headers=_SECURITY_HEADERS)
         if not _awaiting_permissions(principal):
             dest = _default_home_for_principal(principal, prefer_admin=True)
             return RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
@@ -6233,7 +6309,7 @@ def create_dashboard_router(
             f'<title>等待分配权限 · 馆员工作台</title>{_theme_meta_tags(theme)}{_inline_css_tag()}</head>'
             '<body><div class="login-shell"><main class="login-card">'
             f'<div class="login-brand">{_render_brand_logo(40)}<h1>等待分配权限</h1></div>'
-            f'<p class="staff-access-note">{name}，你已通过汕大认证。请联系管理员分配工作台权限。</p>'
+            f'<p class="staff-access-note">{name}，你已通过汕大认证且已选择部门。请联系管理员分配工作台权限。</p>'
             f'<a class="button login-submit" href="{_STAFF_ACCESS_PATH}">刷新权限</a>'
             '<form method="post" action="/dashboard/logout">'
             '<button class="button button--quiet login-submit" type="submit">退出登录</button></form>'

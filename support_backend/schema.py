@@ -9,7 +9,7 @@ from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 
 def utc_iso(epoch_seconds: float) -> str:

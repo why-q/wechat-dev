@@ -403,6 +403,24 @@ class Step5StoreTests(unittest.TestCase):
             self.assertIsNotNone(result)
             self.assertEqual(result[0].username, "legacy_user")
 
+    def test_v23_to_v24_schema_migration_preserves_text_department(self):
+        with SupportStore(self.db_path) as store:
+            store.create_dashboard_user(username="legacy_user", password="secret123")
+            with store._conn:
+                store._conn.execute(
+                    "UPDATE schema_meta SET value = '23' WHERE key = 'schema_version'"
+                )
+
+        with SupportStore(self.db_path) as store:
+            self.assertEqual(SCHEMA_VERSION, 24)
+            self.assertEqual(store.overview_metrics()["schema_version"], 24)
+            department = next(
+                row for row in store._conn.execute("PRAGMA table_info(dashboard_users)")
+                if row["name"] == "department"
+            )
+            self.assertEqual(department["type"], "TEXT")
+            self.assertIsNotNone(store.get_dashboard_user("legacy_user"))
+
     def test_sso_email_v22_migration_and_nocase_uniqueness(self):
         with SupportStore(self.db_path) as store:
             store.create_dashboard_user(username="legacy_one", password="secret123")
@@ -468,14 +486,65 @@ class Step5StoreTests(unittest.TestCase):
 
             store.update_dashboard_user(username, permissions=[PERM_VIEW_WORKBENCH])
             self.assertEqual(store.get_dashboard_user(username)["permissions"], [PERM_VIEW_WORKBENCH])
+            updated = store.update_dashboard_user(username, department="other")
+            self.assertEqual(updated["department"], "other")
             self.assertEqual(
                 store.import_dashboard_staff([("NEW.USER@stu.edu.cn", "覆盖名", "office")]),
                 (0, 1),
             )
             user = store.get_dashboard_user(username)
             self.assertEqual(user["display_name"], "新馆员")
-            self.assertEqual(user["department"], "technology")
+            self.assertEqual(user["department"], "other")
             self.assertEqual(user["permissions"], [PERM_VIEW_WORKBENCH])
+
+    def test_dashboard_staff_can_set_own_department(self):
+        clock = FakeClock()
+        with SupportStore(self.db_path, clock=clock) as store:
+            store.import_dashboard_staff([("self.user@stu.edu.cn", "本人", "technology")])
+            username = store.list_dashboard_users()[0]["username"]
+            before = store.get_dashboard_user(username)
+            _, old_token = store.create_dashboard_sso_session(
+                "self.user", ttl_seconds=60, email="self.user@stu.edu.cn"
+            )
+            other_token = store.create_dashboard_session(username, "librarian", ttl_seconds=60)
+
+            clock.advance(1)
+            updated = store.set_dashboard_user_department(username, "other")
+            self.assertEqual(updated["department"], "other")
+            self.assertNotIn("password_hash", updated)
+            self.assertGreater(updated["updated_at_utc"], before["updated_at_utc"])
+            self.assertIsNone(store.get_dashboard_session(old_token))
+            self.assertIsNone(store.get_dashboard_session(other_token))
+
+            _, current_token = store.create_dashboard_sso_session(
+                "self.user", ttl_seconds=60, email="self.user@stu.edu.cn"
+            )
+            unchanged = store.set_dashboard_user_department(username, "other")
+            self.assertEqual(unchanged["updated_at_utc"], updated["updated_at_utc"])
+            self.assertIsNotNone(store.get_dashboard_session(current_token))
+
+            for invalid in ("", "unknown", None):
+                with self.subTest(invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        store.set_dashboard_user_department(username, invalid)
+            self.assertEqual(store.get_dashboard_user(username)["department"], "other")
+            self.assertIsNotNone(store.get_dashboard_session(current_token))
+
+            store.create_dashboard_user(username="local_user", password="secret123")
+            store.create_dashboard_user(username="local_admin", password="secret123", role="admin")
+            self.assertIsNone(store.set_dashboard_user_department("local_user", "office"))
+            self.assertIsNone(store.set_dashboard_user_department("local_admin", "office"))
+            store.import_dashboard_staff([("roster.admin@stu.edu.cn", "名单管理员", "office")])
+            roster_admin = store.list_dashboard_users()[-1]
+            with store._conn:
+                store._conn.execute(
+                    "UPDATE dashboard_users SET role = 'admin' WHERE username = ?",
+                    (roster_admin["username"],),
+                )
+            self.assertIsNone(store.set_dashboard_user_department(roster_admin["username"], "other"))
+
+            store.update_dashboard_user(username, is_active=False)
+            self.assertIsNone(store.set_dashboard_user_department(username, "office"))
 
     def test_dashboard_staff_cas_requires_matching_email_and_fixed_username(self):
         with SupportStore(self.db_path) as store:

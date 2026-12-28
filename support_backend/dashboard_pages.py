@@ -18,6 +18,27 @@ from .shared import escape_html, render_notice_html
 
 _VALID_PRESET_TABS = frozenset({"draft", "published", "rejected", "active", "learned"})
 
+
+def render_staff_department_page(*, display_name: str, error: str = "") -> str:
+    """Render the first-login department choice for roster staff."""
+    options = ['<option value="" selected disabled>请选择所属部门</option>']
+    options.extend(
+        f'<option value="{escape_html(key)}">{escape_html(label)}</option>'
+        for key, label in DEPARTMENT_LABELS.items()
+    )
+    notice = render_notice_html(error, "error") if error else ""
+    return (
+        '<div class="login-brand"><h1>选择所属部门</h1></div>'
+        f'<p class="staff-access-note">{escape_html(display_name)}，请先选择你所属的部门，之后管理员才能按职责分配工作台权限。</p>'
+        f'{notice}'
+        '<form class="login-form" method="post" action="/dashboard/account/department">'
+        '<label>所属部门<select class="form-control" name="department" required autofocus>'
+        f'{"".join(options)}</select></label>'
+        '<p class="login-footer">“其他”与普通部门使用相同的权限规则，不会自动获得额外权限。</p>'
+        '<button class="button login-submit" type="submit">保存并继续</button>'
+        '</form>'
+    )
+
 _PRESET_EMPTY_NOTES = {
     "draft": "当前没有待审核的模板草稿。",
     "published": "暂无已发布的模板草稿记录。",
@@ -223,13 +244,13 @@ def render_admin_users_page(
             f'{dialog_head("staff-roster", "导入馆员名单")}'
             '<form class="user-create-form" method="post" action="/dashboard/admin/users/import">'
             f'{render_notice_html(roster_error, "error")}'
-            '<label>从 Excel 复制三列：邮箱、姓名、部门'
+            '<label>从 Excel 复制两列：姓名、邮箱'
             '<textarea class="form-control" name="roster" rows="7" required spellcheck="false" '
             'autocomplete="off" aria-describedby="roster-hint" '
-            'placeholder="邮箱&#9;姓名&#9;部门&#10;sample@stu.edu.cn&#9;示例馆员&#9;流通部">'
+            'placeholder="Name,Email&#10;示例馆员,sample@stu.edu.cn">'
             f'{escape_html(roster_text)}</textarea></label>'
             '<p class="panel-note" id="roster-hint">每行一人，可带表头。仅接受学校统一管理的 @stu.edu.cn 邮箱。'
-            f'部门可留空，或填写：{"、".join(DEPARTMENT_LABELS.values())}。</p>'
+            f'两列名单的部门由员工首次登录时选择；旧三列名单仍可填写部门。可选部门：{"、".join(DEPARTMENT_LABELS.values())}。</p>'
             '<p class="panel-note">新员工只能通过汕大认证登录，默认没有业务权限。'
             '已有邮箱会跳过，未列出的账号不会停用。</p>'
             '<div class="user-form-actions"><button class="button" type="submit">导入名单</button></div>'

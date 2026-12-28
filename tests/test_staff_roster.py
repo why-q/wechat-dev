@@ -49,6 +49,48 @@ class StaffEmailTests(unittest.TestCase):
 
 
 class StaffRosterTests(unittest.TestCase):
+    def test_csv_attachment_layout_keeps_names_separate_from_email_prefixes(self):
+        self.assertEqual(
+            parse_staff_roster("Name,Email\n 示例甲 ,roster-01@stu.edu.cn\n 测试乙 ,roster-02@stu.edu.cn\n"),
+            [
+                ("roster-01@stu.edu.cn", "示例甲", None),
+                ("roster-02@stu.edu.cn", "测试乙", None),
+            ],
+        )
+
+    def test_csv_supports_chinese_header_bom_crlf_blank_lines_and_quotes(self):
+        self.assertEqual(
+            parse_staff_roster(
+                '\ufeff\r\n \t\r\n"姓名","邮箱"\r\n'
+                '"测试,甲", "Roster-01@STU.EDU.CN"\r\n\r\n'
+                '"测试""乙",roster-02@stu.edu.cn'
+            ),
+            [("roster-01@stu.edu.cn", "测试,甲", None), ("roster-02@stu.edu.cn", '测试"乙', None)],
+        )
+
+    def test_csv_without_header_accepts_64_character_name(self):
+        name = "测" * 64
+        self.assertEqual(
+            parse_staff_roster(f"{name},roster-01@stu.edu.cn"),
+            [("roster-01@stu.edu.cn", name, None)],
+        )
+
+    def test_csv_reports_safe_line_errors_and_suggests_a_fix(self):
+        for row, suggestion in (
+            ('"测试甲"', "姓名、邮箱两列"),
+            ("测试甲,roster-01@stu.edu.cn,other", "姓名、邮箱两列"),
+            ("测试甲,roster-01@stu.edu.cn,", "姓名、邮箱两列"),
+            ('"测试甲,roster-01@stu.edu.cn', "检查引号"),
+            ("测试甲,roster-01", "填写完整"),
+            (",roster-01@stu.edu.cn", "填写或缩短"),
+            (f"{'测' * 65},roster-01@stu.edu.cn", "填写或缩短"),
+        ):
+            with self.subTest(suggestion=suggestion):
+                with self.assertRaisesRegex(StaffRosterError, f"第 3 行.*{suggestion}") as caught:
+                    parse_staff_roster(f"Name,Email\r\n\r\n{row}")
+                for private_value in ("测试甲", "roster-01"):
+                    self.assertNotIn(private_value, str(caught.exception))
+
     def test_excel_paste_removes_bom_and_header_and_canonicalizes_departments(self):
         self.assertEqual(
             parse_staff_roster(
@@ -57,13 +99,17 @@ class StaffRosterTests(unittest.TestCase):
                 "\t \r\n"
                 "roster-02@stu.edu.cn\t测试乙\ttechnology\r\n"
                 "roster-03@stu.edu.cn\t测试丙\t未分配\r\n"
-                "roster-04@stu.edu.cn\t测试丁\t"
+                "roster-04@stu.edu.cn\t测试丁\t\r\n"
+                "roster-05@stu.edu.cn\t测试,戊\t其他\r\n"
+                "roster-06@stu.edu.cn\t测试己\tother"
             ),
             [
                 ("roster-01@stu.edu.cn", "测试甲", "circulation"),
                 ("roster-02@stu.edu.cn", "测试乙", "technology"),
                 ("roster-03@stu.edu.cn", "测试丙", None),
                 ("roster-04@stu.edu.cn", "测试丁", None),
+                ("roster-05@stu.edu.cn", "测试,戊", "other"),
+                ("roster-06@stu.edu.cn", "测试己", "other"),
             ],
         )
 
@@ -114,8 +160,16 @@ class StaffRosterTests(unittest.TestCase):
         self.assertNotIn("测试甲", message)
         self.assertNotIn("测试乙", message)
 
+    def test_csv_duplicate_email_reports_original_lines_without_personal_data(self):
+        with self.assertRaisesRegex(StaffRosterError, "第 2 行和第 4 行.*只保留一行") as caught:
+            parse_staff_roster("Name,Email\n测试甲,Roster-01@STU.EDU.CN\n\n测试乙,roster-01@stu.edu.cn")
+        for private_value in ("测试甲", "测试乙", "roster-01"):
+            self.assertNotIn(private_value, str(caught.exception).lower())
+
     def test_empty_rosters_are_rejected(self):
-        for text, data_line in (("", 1), ("\ufeff\r\n \t\r\n", 1), ("\n邮箱\t姓名\t部门\n", 3)):
+        for text, data_line in (
+            ("", 1), ("\ufeff\r\n \t\r\n", 1), ("\n邮箱\t姓名\t部门\n", 3), ("\nName,Email\n", 3),
+        ):
             with self.subTest(text=text):
                 with self.assertRaisesRegex(StaffRosterError, f"第 {data_line} 行.*至少粘贴一行"):
                     parse_staff_roster(text)

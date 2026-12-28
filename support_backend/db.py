@@ -11134,6 +11134,58 @@ class SupportStore:
             ).fetchone()
             return self._row_to_dashboard_user(row) if row is not None else None
 
+    def set_dashboard_user_department(
+        self, username: str, department: str
+    ) -> dict[str, Any] | None:
+        """Set an active roster user's department and invalidate its sessions on change."""
+        clean_user = username.strip() if isinstance(username, str) else ""
+        if not clean_user:
+            return None
+        if not isinstance(department, str) or department not in DEPARTMENT_LABELS:
+            raise ValueError(f"invalid department: {department!r}")
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                """
+                SELECT user_id, username, display_name, role, permissions_json, is_active,
+                       created_at_utc, updated_at_utc, last_login_utc, department,
+                       sso_username, sso_email, deleted_at_utc
+                FROM dashboard_users
+                WHERE username = ? AND deleted_at_utc IS NULL
+                """,
+                (clean_user,),
+            ).fetchone()
+            if (
+                row is None or not row["is_active"] or row["sso_email"] is None
+                or row["role"] == "admin"
+            ):
+                return None
+            if row["department"] == department:
+                return self._row_to_dashboard_user(row)
+
+            now_val = float(self._clock())
+            now_utc = _utc_iso(now_val)
+            self._conn.execute(
+                """
+                UPDATE dashboard_users
+                SET department = ?, updated_at_epoch = ?, updated_at_utc = ?
+                WHERE user_id = ? AND is_active = 1 AND deleted_at_utc IS NULL
+                """,
+                (department, now_val, now_utc, row["user_id"]),
+            )
+            self._delete_user_sessions_locked(clean_user)
+            updated = self._conn.execute(
+                """
+                SELECT user_id, username, display_name, role, permissions_json, is_active,
+                       created_at_utc, updated_at_utc, last_login_utc, department,
+                       sso_username, sso_email
+                FROM dashboard_users
+                WHERE user_id = ?
+                """,
+                (row["user_id"],),
+            ).fetchone()
+            return self._row_to_dashboard_user(updated) if updated is not None else None
+
     def _operator_identity_profiles_locked(
         self, usernames: Iterable[str]
     ) -> dict[str, dict[str, Any]]:
