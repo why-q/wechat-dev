@@ -95,13 +95,14 @@ class DashboardSSOTests(unittest.TestCase):
         self.assertEqual(imported.status_code, 303)
         users = self.client.request("GET", imported.headers["location"], headers={"cookie": admin})
         self.assertIn("新增 2 人", users.text)
-        self.assertIn("待授权", users.text)
+        self.assertNotIn("待授权", users.text)
         self.assertIn("first@stu.edu.cn", users.text)
         first, second = self.store.list_dashboard_users()
         username = first["username"]
         update = f"{_USERS}/{username}/update"
         self.assertNotIn(f'action="{_USERS}/{username}/password"', users.text)
-        self.assertEqual(second["permissions"], [])
+        self.assertEqual(second["permissions"], ["view_workbench", "reply_reader", "close_case", "draft_preset"])
+        self.assertEqual(self._post(update, admin, role="librarian").status_code, 303)
         xml = _response(
             '<cas:authenticationSuccess><cas:user>not-mail-prefix</cas:user>'
             '<cas:attributes><cas:email>first@stu.edu.cn</cas:email><cas:role>admin</cas:role>'
@@ -182,22 +183,13 @@ class DashboardSSOTests(unittest.TestCase):
         self.assertIn("请选择所属部门", invalid.text)
         saved = self._post("/dashboard/account/department", session, department="other")
         self.assertEqual(saved.status_code, 303)
-        self.assertEqual(saved.headers["location"], "/dashboard/account/access")
+        self.assertEqual(saved.headers["location"], "/dashboard/librarian")
         refreshed = _extract_cookie_pairs(saved.set_cookies)
         new_session = f"{_SESSION}={refreshed[_SESSION]}"
         self.assertNotEqual(refreshed[_SESSION], cookies[_SESSION])
-        access = self.client.request("GET", "/dashboard/account/access", headers={"cookie": new_session})
-        self.assertEqual(access.status_code, 200)
-        self.assertIn("已选择部门。请联系管理员分配工作台权限", access.text)
-
-        username = user["username"]
-        updated = self._post(f"{_USERS}/{username}/update", admin, perm="view_workbench")
-        self.assertEqual(updated.status_code, 303)
-        self.assertEqual(
-            self.client.request("GET", "/dashboard/account/access", headers={"cookie": new_session}).headers["location"],
-            "/dashboard/librarian",
-        )
-        self.assertEqual(self.store.get_dashboard_user(username)["department"], "other")
+        workbench = self.client.request("GET", saved.headers["location"], headers={"cookie": new_session})
+        self.assertEqual(workbench.status_code, 200)
+        self.assertEqual(self.store.get_dashboard_user(user["username"])["department"], "other")
 
     def test_disabling_sso_revokes_roster_access_without_blocking_local_admin(self):
         admin = self._admin_cookie()

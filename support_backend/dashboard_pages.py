@@ -29,7 +29,7 @@ def render_staff_department_page(*, display_name: str, error: str = "") -> str:
     notice = render_notice_html(error, "error") if error else ""
     return (
         '<div class="login-brand"><h1>选择所属部门</h1></div>'
-        f'<p class="staff-access-note">{escape_html(display_name)}，请先选择你所属的部门，之后管理员才能按职责分配工作台权限。</p>'
+        f'<p class="staff-access-note">{escape_html(display_name)}，请选择你实际所属的部门。部门决定你能处理哪些工单。</p>'
         f'{notice}'
         '<form class="login-form" method="post" action="/dashboard/account/department">'
         '<label>所属部门<select class="form-control" name="department" required autofocus>'
@@ -251,7 +251,7 @@ def render_admin_users_page(
             f'{escape_html(roster_text)}</textarea></label>'
             '<p class="panel-note" id="roster-hint">每行一人，可带表头。仅接受学校统一管理的 @stu.edu.cn 邮箱。'
             f'两列名单的部门由员工首次登录时选择；旧三列名单仍可填写部门。可选部门：{"、".join(DEPARTMENT_LABELS.values())}。</p>'
-            '<p class="panel-note">新员工只能通过汕大认证登录，默认没有业务权限。'
+            '<p class="panel-note">新员工通过汕大认证登录，默认可查看工作台、回复读者、结案和生成模板草稿。流通部可转派工单。'
             '已有邮箱会跳过，未列出的账号不会停用。</p>'
             '<div class="user-form-actions"><button class="button" type="submit">导入名单</button></div>'
             '</form></dialog>'

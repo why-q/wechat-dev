@@ -11069,6 +11069,7 @@ class SupportStore:
             normalized.append((clean_email, display_name, department))
 
         added = skipped = 0
+        perms_json = json.dumps(DEFAULT_LIBRARIAN_PERMISSIONS, separators=(",", ":"))
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             pending = []
@@ -11096,9 +11097,9 @@ class SupportStore:
                         username, display_name, password_hash, role, permissions_json, is_active,
                         created_at_epoch, created_at_utc, updated_at_epoch, updated_at_utc,
                         department, sso_email
-                    ) VALUES (?, ?, '', 'librarian', '[]', 1, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, '', 'librarian', ?, 1, ?, ?, ?, ?, ?, ?)
                     """,
-                    (username, display_name, now_val, now_utc, now_val, now_utc, department, email),
+                    (username, display_name, perms_json, now_val, now_utc, now_val, now_utc, department, email),
                 )
                 added += 1
         return added, skipped

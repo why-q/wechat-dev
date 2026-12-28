@@ -471,7 +471,7 @@ class Step5StoreTests(unittest.TestCase):
             self.assertEqual(user["display_name"], "新馆员")
             self.assertEqual(user["department"], "technology")
             self.assertEqual(user["role"], "librarian")
-            self.assertEqual(user["permissions"], [])
+            self.assertEqual(tuple(user["permissions"]), DEFAULT_LIBRARIAN_PERMISSIONS)
             self.assertNotIn("password_hash", user)
             self.assertIsNone(store.verify_dashboard_user(username, "LocalPassword#123"))
             self.assertFalse(store.set_dashboard_user_password(username, "LocalPassword#123"))
