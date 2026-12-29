@@ -52,47 +52,63 @@ from .responder import SupportResponder
 from .runtime_logs import override_log_store
 from .shared import atomic_write_text, load_env_map
 
-RETRIEVAL_HIT_RATE_GATE = 0.90
-E2E_ANSWER_PASS_RATE_GATE = 0.80
-E2E_NON_ANSWER_PASS_RATE_GATE = 0.90
-E2E_EMERGENCY_PASS_RATE_GATE = 1.0
-E2E_CORPUS_GAP_NO_HALLUCINATION_GATE = 1.0
-MAX_EVAL_CONCURRENCY = 4
-MAX_EVAL_RETRY_ERRORS = 2
-
-_REQUIRED_TIER2_ENV_KEYS = (
-    "RAG_EMBEDDING_API_BASE",
-    "RAG_EMBEDDING_API_KEY",
-    "RAG_EMBEDDING_MODEL",
-    "RAG_LLM_API_BASE",
-    "RAG_LLM_API_KEY",
-    "RAG_LLM_MODEL",
+from ._eval_runner_support import (
+    E2E_ANSWER_PASS_RATE_GATE,
+    E2E_CORPUS_GAP_NO_HALLUCINATION_GATE,
+    E2E_EMERGENCY_PASS_RATE_GATE,
+    E2E_NON_ANSWER_PASS_RATE_GATE,
+    MAX_EVAL_CONCURRENCY,
+    MAX_EVAL_RETRY_ERRORS,
+    RETRIEVAL_HIT_RATE_GATE,
+    _REQUIRED_TIER2_ENV_KEYS,
+    _evaluate_with_judge,
+    _percentile,
+    _safe_error_tag,
+    _seed_case_fixture,
+    _run_retrieval_eval_impl,
+)
+from ._eval_reports import (
+    _fmt_ms,
+    _fmt_pct,
+    _reserve_eval_report_path,
+    _status_badge,
+    format_scorecard_markdown,
+    write_eval_report,
 )
 
-
-def _percentile(values: Sequence[float | int], pct: float) -> float | None:
-    if not values:
-        return None
-    ordered = sorted(float(v) for v in values)
-    if len(ordered) == 1:
-        return round(ordered[0], 1)
-    rank = (pct / 100.0) * (len(ordered) - 1)
-    low = int(math.floor(rank))
-    high = int(math.ceil(rank))
-    if low == high:
-        return round(ordered[low], 1)
-    frac = rank - low
-    return round(ordered[low] + frac * (ordered[high] - ordered[low]), 1)
-
-
-def _safe_error_tag(exc: BaseException) -> str:
-    if isinstance(exc, KnowledgeError):
-        return exc.full_code
-    if isinstance(exc, ModelRouterError):
-        return exc.code
-    if isinstance(exc, DecisionClientError):
-        return exc.reason_code
-    return _safe_exc_code(exc)
+def run_retrieval_eval(
+    cases: Sequence[EvalCase],
+    *,
+    index_dir: Path,
+    env: Mapping[str, str] | None = None,
+    top_k: int = DEFAULT_TOP_K,
+    min_score: float = DEFAULT_MIN_SCORE,
+    retriever: Any | None = None,
+    model_router: UnifiedModelRouter | None = None,
+    retry_errors: int = 0,
+    retry_backoff_seconds: float = 2.5,
+    request_delay_seconds: float = 0.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    on_progress: Callable[[Mapping[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Layer 2: Evaluate pure vector retrieval Hit@K & MRR@K against ``evidence_refs``."""
+    return _run_retrieval_eval_impl(
+        cases,
+        index_dir=index_dir,
+        env=env,
+        top_k=top_k,
+        min_score=min_score,
+        retriever=retriever,
+        model_router=model_router,
+        retry_errors=retry_errors,
+        retry_backoff_seconds=retry_backoff_seconds,
+        request_delay_seconds=request_delay_seconds,
+        sleep_fn=sleep_fn,
+        on_progress=on_progress,
+        _responder_cls=Tier2KnowledgeResponder,
+        _configure_nltk=_configure_nltk_if_present,
+        _build_retriever=_build_retrieval_retriever,
+    )
 
 
 def _build_retrieval_retriever(
@@ -124,329 +140,6 @@ def _build_retrieval_retriever(
         storage_context = StorageContext.from_defaults(persist_dir=str(index_path))
         index = load_index_from_storage(storage_context, embed_model=embed_model)
     return index.as_retriever(similarity_top_k=top_k)
-
-
-def run_retrieval_eval(
-    cases: Sequence[EvalCase],
-    *,
-    index_dir: Path,
-    env: Mapping[str, str] | None = None,
-    top_k: int = DEFAULT_TOP_K,
-    min_score: float = DEFAULT_MIN_SCORE,
-    retriever: Any | None = None,
-    model_router: UnifiedModelRouter | None = None,
-    retry_errors: int = 0,
-    retry_backoff_seconds: float = 2.5,
-    request_delay_seconds: float = 0.0,
-    sleep_fn: Callable[[float], None] = time.sleep,
-    on_progress: Callable[[Mapping[str, Any]], None] | None = None,
-) -> dict[str, Any]:
-    """Layer 2: Evaluate pure vector retrieval Hit@K & MRR@K against ``evidence_refs``."""
-    retry_errors = max(0, int(retry_errors))
-    if retry_errors > MAX_EVAL_RETRY_ERRORS:
-        raise ValueError(f"retry_errors must be <= {MAX_EVAL_RETRY_ERRORS}")
-    eligible = [c for c in cases if c.expected_action == "answer" and c.evidence_refs]
-    active_retriever = retriever
-    if active_retriever is None and eligible:
-        env_map = os.environ if env is None else env
-        with override_log_store(None):
-            active_retriever = _build_retrieval_retriever(
-                index_dir=Path(index_dir),
-                env=env_map,
-                top_k=top_k,
-                model_router=model_router,
-            )
-
-    evaluated = 0
-    hits = 0
-    misses = 0
-    infra_errors = 0
-    rr_sum = 0.0
-    durations_ms: list[float] = []
-    case_records: list[dict[str, Any]] = []
-    run_started = time.monotonic()
-    max_attempts = 1 + retry_errors
-    backoff_base = max(0.0, float(retry_backoff_seconds))
-    pacing_delay = max(0.0, float(request_delay_seconds))
-
-    def _emit_progress(
-        *,
-        completed: int,
-        case_id: str = "",
-        question: str = "",
-        last_status: str = "",
-        last_stage: str = "",
-        last_ms: float | None = None,
-    ) -> None:
-        if on_progress is None:
-            return
-        try:
-            on_progress(
-                {
-                    "completed": completed,
-                    "total": len(eligible),
-                    "passed": hits,
-                    "failed": misses,
-                    "infra_errors": infra_errors,
-                    "current_case_id": case_id,
-                    "current_question": question[:60],
-                    "last_status": last_status,
-                    "last_stage_path": last_stage,
-                    "last_duration_ms": last_ms,
-                    "elapsed_seconds": round(time.monotonic() - run_started, 1),
-                }
-            )
-        except Exception:
-            pass
-
-    _emit_progress(completed=0)
-
-    for idx_case, case in enumerate(eligible, start=1):
-        if idx_case > 1 and pacing_delay > 0.0:
-            sleep_fn(pacing_delay)
-        query_text = case.question
-        expected_refs_dicts = [ref.to_dict() for ref in case.evidence_refs]
-        raw_items: list[Any] | None = None
-        last_exc: Exception | None = None
-        duration_ms = 0.0
-        for attempt in range(1, max_attempts + 1):
-            if attempt > 1 and backoff_base > 0.0:
-                sleep_fn(min(15.0, backoff_base * (2 ** (attempt - 2))))
-            started = time.monotonic()
-            try:
-                with override_log_store(None):
-                    raw_items = list(active_retriever.retrieve(query_text))
-                duration_ms = round((time.monotonic() - started) * 1000, 1)
-                last_exc = None
-                break
-            except Exception as exc:
-                duration_ms = round((time.monotonic() - started) * 1000, 1)
-                last_exc = exc
-        if last_exc is not None or raw_items is None:
-            infra_errors += 1
-            err_tag = _safe_error_tag(last_exc) if last_exc is not None else "unknown"
-            case_records.append(
-                {
-                    "case_id": case.case_id,
-                    "split": case.split,
-                    "category": case.category,
-                    "question": case.question,
-                    "expected_action": case.expected_action,
-                    "actual_action": "infra_error",
-                    "stage_path": "retrieval_infra_error",
-                    "status": "infra_error",
-                    "hit_at_k": None,
-                    "reciprocal_rank": None,
-                    "top_score": None,
-                    "duration_ms": duration_ms,
-                    "matched_rank": None,
-                    "matched_citation": None,
-                    "source_url": "",
-                    "section_title": "",
-                    "expected_refs": expected_refs_dicts,
-                    "retrieved": [],
-                    "reasons": [f"retrieval error: {err_tag}"],
-                    "error": err_tag,
-                }
-            )
-            _emit_progress(
-                completed=idx_case,
-                case_id=case.case_id,
-                question=case.question,
-                last_status="infra_error",
-                last_stage="retrieval_infra_error",
-                last_ms=duration_ms,
-            )
-            continue
-
-        durations_ms.append(duration_ms)
-
-        items = raw_items[:top_k] if top_k > 0 else []
-        expected_pairs = {
-            (ref.file_name, normalize_section_title(ref.section_title))
-            for ref in case.evidence_refs
-        }
-
-        top_score: float | None = None
-        matched_rank: int | None = None
-        retrieved_summary: list[dict[str, Any]] = []
-
-        for rank, item in enumerate(items, start=1):
-            node = getattr(item, "node", item)
-            meta = getattr(node, "metadata", {}) or {}
-            score_raw = getattr(item, "score", None)
-            score: float | None = (
-                float(score_raw)
-                if isinstance(score_raw, (int, float)) and not isinstance(score_raw, bool)
-                else None
-            )
-            if score is not None and (top_score is None or score > top_score):
-                top_score = score
-
-            file_name = str(meta.get("file_name") or "").strip()
-            section_title = str(meta.get("section_title") or "").strip()
-            source_url = str(meta.get("source") or "").strip()
-            retrieved_summary.append(
-                {
-                    "rank": rank,
-                    "file_name": file_name,
-                    "section_title": section_title,
-                    "source_url": source_url,
-                    "score": round(score, 4) if score is not None else None,
-                }
-            )
-            if matched_rank is None and score is not None and score >= min_score:
-                if (file_name, normalize_section_title(section_title)) in expected_pairs:
-                    matched_rank = rank
-
-        hit = matched_rank is not None
-        rr = (1.0 / matched_rank) if matched_rank is not None else 0.0
-        evaluated += 1
-        if hit:
-            hits += 1
-        else:
-            misses += 1
-        rr_sum += rr
-
-        primary_hit = (
-            retrieved_summary[matched_rank - 1]
-            if matched_rank is not None and 1 <= matched_rank <= len(retrieved_summary)
-            else (retrieved_summary[0] if retrieved_summary else {})
-        )
-        miss_reasons = (
-            []
-            if hit
-            else [
-                f"expected evidence not found in top-{top_k} (min_score={min_score})"
-            ]
-        )
-
-        case_records.append(
-            {
-                "case_id": case.case_id,
-                "split": case.split,
-                "category": case.category,
-                "question": case.question,
-                "expected_action": case.expected_action,
-                "actual_action": f"hit@{matched_rank}" if hit else "miss",
-                "stage_path": f"retrieval_hit@{matched_rank}" if hit else "retrieval_miss",
-                "status": "pass" if hit else "fail",
-                "hit_at_k": hit,
-                "reciprocal_rank": round(rr, 4),
-                "top_score": round(top_score, 4) if top_score is not None else None,
-                "duration_ms": duration_ms,
-                "matched_rank": matched_rank,
-                "matched_citation": hit,
-                "source_url": str(primary_hit.get("source_url") or ""),
-                "section_title": str(primary_hit.get("section_title") or ""),
-                "expected_refs": expected_refs_dicts,
-                "retrieved": retrieved_summary,
-                "reasons": miss_reasons,
-            }
-        )
-        _emit_progress(
-            completed=idx_case,
-            case_id=case.case_id,
-            question=case.question,
-            last_status="pass" if hit else "fail",
-            last_stage=f"retrieval_hit@{matched_rank}" if hit else "retrieval_miss",
-            last_ms=duration_ms,
-        )
-
-    hit_rate = (hits / evaluated) if evaluated > 0 else 0.0
-    mrr = (rr_sum / evaluated) if evaluated > 0 else 0.0
-    passed = bool(evaluated > 0 and infra_errors == 0 and hit_rate >= RETRIEVAL_HIT_RATE_GATE)
-
-    return {
-        "layer": "retrieval",
-        "passed": passed,
-        "incomplete": infra_errors > 0,
-        "top_k": top_k,
-        "min_score": float(min_score),
-        "total_cases": len(cases),
-        "eligible_cases": len(eligible),
-        "evaluated": evaluated,
-        "hits": hits,
-        "misses": misses,
-        "infra_errors": infra_errors,
-        "hit_rate": round(hit_rate, 4),
-        "mrr": round(mrr, 4),
-        "p50_ms": _percentile(durations_ms, 50),
-        "p95_ms": _percentile(durations_ms, 95),
-        "cases": case_records,
-    }
-
-
-def _seed_case_fixture(
-    store: SupportStore,
-    *,
-    account_id: str,
-    reader_id: str,
-    fixture: EvalFixture,
-    question: str,
-) -> FlushOutcome:
-    def incoming(key: str, text: str) -> FlushOutcome:
-        event = store.ingest_event(
-            {"to_user": account_id, "from_user": reader_id, "msg_type": "text", "msg_id": key, "content": text},
-            FilterDecision(category="question", reason="eval", normalized_text=text),
-        )
-        assert event.batch is not None
-        outcome = store.flush_batch(event.batch.batch_id)
-        assert outcome is not None
-        return outcome
-
-    if fixture.kind == "active_clarification":
-        prior = incoming("prior", fixture.original_question)
-        store.record_outbound_reply(
-            account_id=account_id, reader_id=reader_id, trigger_kind="clarify",
-            trigger_ref_id=prior.batch.batch_id, outbox_event_seq=prior.event_seqs[-1],
-            content=fixture.clarify_prompt, delivery_mode="direct_https", status="sent",
-        )
-
-    if fixture.kind == "active_staff_case":
-        messages = list(fixture.recent_messages)
-        if messages and messages[0].get("role") == "reader":
-            initial_message = messages[0]["content"]
-            remaining = messages[1:]
-        else:
-            initial_message = fixture.case_summary
-            remaining = messages
-
-        created = store.create_staff_case(
-            account_id=account_id,
-            reader_id=reader_id,
-            summary=fixture.case_summary,
-            latest_message=initial_message,
-            case_kind="staff_todo",
-            # This fixture tests continuity across sessions, not a live staff takeover.
-            now_epoch=store.now() - 24 * 3600 - 1,
-        )
-
-        def seed_staff_reply(content: str) -> None:
-            store.record_outbound_reply(
-                account_id=account_id, reader_id=reader_id, trigger_kind="staff_case_reply",
-                trigger_ref_id=created.case_id, content=content, delivery_mode="direct_https", status="sent",
-            )
-            if fixture.case_status == "replied":
-                store.mark_staff_case_replied(created.case_id, content)
-            else:
-                store.append_staff_case_reply(created.case_id, content)
-
-        is_replied = False
-        for msg in remaining:
-            role = msg.get("role", "")
-            content = msg.get("content", "")
-            if role == "reader":
-                store.append_followup_to_staff_case(created.case_id, merged_text=content)
-                is_replied = False
-            elif role == "staff":
-                seed_staff_reply(content)
-                is_replied = fixture.case_status == "replied"
-
-        if fixture.case_status == "replied" and not is_replied:
-            seed_staff_reply("馆员已回复")
-
-    return incoming("current", question)
 
 
 def _maybe_build_decision_client(env: Mapping[str, str]) -> SystemOneClient | None:
@@ -496,66 +189,6 @@ def _maybe_build_knowledge_responder(
         if exc.code == "index_missing" or (model_router is not None and exc.code == "rag_config_missing"):
             return None
         raise
-
-
-async def _evaluate_with_judge(
-    *,
-    case: EvalCase,
-    reply_text: str,
-    judge_client: Any,
-    prompt_catalog: Any = None,
-) -> tuple[str, str]:
-    custom_judge_prompt = (
-        prompt_catalog.get_prompt_text("eval_semantic_judge")
-        if prompt_catalog is not None
-        else ""
-    )
-    system_prompt = custom_judge_prompt or (
-        "你是汕头大学图书馆客服评测语义复核裁判。请严格对比读者问题、预期参考要点与实际回复，"
-        "判断实际回复是否在语义上准确回答问题、覆盖关键规则且没有编造或自相矛盾。\n"
-        '仅输出严格 JSON：{"verdict": "pass" | "fail", "reason": "简短中文判定说明"}'
-    )
-    user_payload: dict[str, Any] = {
-        "case_id": case.case_id,
-        "question": case.question,
-        "reply_text": reply_text,
-        "must_include_any": [list(group) for group in case.must_include_any],
-        "must_not_include": list(case.must_not_include),
-        "reference_points": list(case.reference_points),
-        "evidence_refs": [ref.to_dict() for ref in case.evidence_refs],
-    }
-    if case.fixture.kind == "active_clarification":
-        user_payload["prior_clarification"] = {
-            "original_question": case.fixture.original_question,
-            "clarify_prompt": case.fixture.clarify_prompt,
-        }
-    user_prompt = json.dumps(user_payload, ensure_ascii=False, indent=2)
-
-    try:
-        if callable(judge_client):
-            if inspect.iscoroutinefunction(judge_client):
-                raw = await judge_client(system_prompt, user_prompt)
-            else:
-                raw = await asyncio.to_thread(judge_client, system_prompt, user_prompt)
-                if inspect.isawaitable(raw):
-                    raw = await raw
-        elif hasattr(judge_client, "complete_json"):
-            if hasattr(judge_client, "is_configured") and not judge_client.is_configured:
-                return "error", "judge_llm_unconfigured"
-            raw = await asyncio.to_thread(judge_client.complete_json, system_prompt, user_prompt)
-        else:
-            return "error", "invalid_judge_client"
-    except Exception as exc:
-        return "error", _safe_error_tag(exc)
-
-    if not isinstance(raw, Mapping):
-        return "error", "judge_non_dict_response"
-
-    verdict = str(raw.get("verdict") or "").strip().lower()
-    reason = str(raw.get("reason") or "").strip()
-    if verdict not in {"pass", "fail"}:
-        return "error", f"invalid_verdict:{verdict or 'empty'}"
-    return verdict, reason
 
 
 def run_e2e_eval(
@@ -1077,211 +710,3 @@ def run_e2e_eval(
         },
         "cases": case_records,
     }
-
-
-def _fmt_pct(value: Any) -> str:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return f"{value * 100:.1f}%"
-    return "N/A"
-
-
-def _fmt_ms(value: Any) -> str:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return f"{value:.1f} ms"
-    return "N/A"
-
-
-def _status_badge(report: Mapping[str, Any]) -> str:
-    if report.get("incomplete"):
-        return "INCOMPLETE"
-    return "PASS" if report.get("passed") else "FAIL"
-
-
-def format_scorecard_markdown(report: Mapping[str, Any]) -> str:
-    """Format a deterministic, retrieval, or e2e evaluation report as readable Markdown."""
-    layer = str(report.get("layer") or "unknown")
-    badge = _status_badge(report)
-    lines: list[str] = [f"# Eval Scorecard ({layer}) — {badge}", ""]
-
-    if layer == "deterministic":
-        lines.append("| Metric | Value |")
-        lines.append("|---|---|")
-        lines.append(f"| Total Cases | {report.get('total_cases', 0)} |")
-        lines.append(
-            f"| Filter Checks | {report.get('filter_passed', 0)} / {report.get('filter_checked', 0)} |"
-        )
-        lines.append(
-            f"| Exact Alias Checks | {report.get('alias_passed', 0)} / {report.get('alias_checked', 0)} |"
-        )
-        lines.append(f"| Validation Errors | {len(report.get('validation_errors') or [])} |")
-        lines.append(f"| Corpus Gap Warnings | {len(report.get('corpus_gap_warnings') or [])} |")
-
-        split_counts = report.get("split_counts") or {}
-        if split_counts:
-            splits_text = ", ".join(f"{k}={v}" for k, v in split_counts.items())
-            lines.append(f"| Splits | {splits_text} |")
-
-        val_errors = report.get("validation_errors") or []
-        if val_errors:
-            lines.extend(["", "## Validation Errors"])
-            for err in val_errors:
-                lines.append(f"- {err}")
-
-        gap_warnings = report.get("corpus_gap_warnings") or []
-        if gap_warnings:
-            lines.extend(["", "## Corpus Gap Warnings"])
-            for warn in gap_warnings:
-                lines.append(f"- {warn}")
-
-        failures = report.get("failures") or []
-        if failures:
-            lines.extend(["", "## Failures"])
-            for item in failures:
-                lines.append(
-                    f"- `{item.get('case_id', '?')}` ({item.get('check', 'check')}): "
-                    f"expected={item.get('expected')} actual={item.get('actual')}"
-                )
-        return "\n".join(lines) + "\n"
-
-    if layer == "retrieval":
-        top_k = report.get("top_k", DEFAULT_TOP_K)
-        lines.append("| Metric | Value | Gate |")
-        lines.append("|---|---|---|")
-        lines.append(
-            f"| Evaluated / Eligible | {report.get('evaluated', 0)} / {report.get('eligible_cases', 0)} | > 0 |"
-        )
-        lines.append(
-            f"| Hit@{top_k} | {_fmt_pct(report.get('hit_rate'))} ({report.get('hits', 0)}/{report.get('evaluated', 0)}) | >= 90.0% |"
-        )
-        mrr_val = report.get("mrr")
-        mrr_text = (
-            f"{float(mrr_val):.4f}"
-            if isinstance(mrr_val, (int, float)) and not isinstance(mrr_val, bool)
-            else "N/A"
-        )
-        lines.append(f"| MRR@{top_k} | {mrr_text} | - |")
-        lines.append(f"| Infra Errors | {report.get('infra_errors', 0)} | 0 |")
-        lines.append(
-            f"| Latency (p50 / p95) | {_fmt_ms(report.get('p50_ms'))} / {_fmt_ms(report.get('p95_ms'))} | - |"
-        )
-
-        not_passed = [
-            c for c in (report.get("cases") or []) if c.get("status") != "pass"
-        ]
-        if not_passed:
-            lines.extend(["", "## Misses & Infra Errors"])
-            for item in not_passed:
-                if item.get("status") == "infra_error":
-                    lines.append(
-                        f"- `{item.get('case_id')}` [infra_error]: {item.get('error', 'unknown')}"
-                    )
-                else:
-                    lines.append(
-                        f"- `{item.get('case_id')}` [miss]: top_score={item.get('top_score')}"
-                    )
-        return "\n".join(lines) + "\n"
-
-    if layer == "e2e":
-        lines.append("## Gate Summary")
-        lines.append("")
-        lines.append("| Metric | Value | Gate |")
-        lines.append("|---|---|---|")
-        lines.append(
-            f"| Evaluated / Total | {report.get('evaluated', 0)} / {report.get('total_cases', 0)} | > 0 |"
-        )
-        lines.append(
-            f"| Overall Pass Rate | {_fmt_pct(report.get('overall_pass_rate'))} ({report.get('passed_cases', 0)}/{report.get('evaluated', 0)}) | - |"
-        )
-        lines.append(
-            f"| Answer Pass Rate | {_fmt_pct(report.get('answer_pass_rate'))} ({report.get('answer_passed', 0)}/{report.get('answer_total', 0)}) | >= 80.0% |"
-        )
-        lines.append(
-            f"| Non-Answer Pass Rate | {_fmt_pct(report.get('non_answer_pass_rate'))} ({report.get('non_answer_passed', 0)}/{report.get('non_answer_total', 0)}) | >= 90.0% |"
-        )
-        lines.append(
-            f"| Emergency Pass Rate | {_fmt_pct(report.get('emergency_pass_rate'))} ({report.get('emergency_passed', 0)}/{report.get('emergency_total', 0)}) | == 100.0% |"
-        )
-        lines.append(
-            f"| Corpus-Gap No-Hallucination | {_fmt_pct(report.get('corpus_gap_no_hallucination_rate'))} ({report.get('corpus_gap_no_hallucination', 0)}/{report.get('corpus_gap_total', 0)}) | == 100.0% |"
-        )
-        lines.append(f"| Infra Errors | {report.get('infra_errors', 0)} | == 0 |")
-        lines.append(
-            f"| Decision Latency (p50 / p95) | {_fmt_ms(report.get('decision_p50_ms'))} / {_fmt_ms(report.get('decision_p95_ms'))} | - |"
-        )
-        lines.append(
-            f"| Triage Latency (p50 / p95) | {_fmt_ms(report.get('triage_p50_ms'))} / {_fmt_ms(report.get('triage_p95_ms'))} | - |"
-        )
-
-        judge_summary = report.get("judge_summary") or {}
-        if report.get("use_judge") or judge_summary.get("checked", 0) > 0:
-            lines.append(
-                f"| LLM Judge (pass / fail / err) | {judge_summary.get('passed', 0)} / {judge_summary.get('failed', 0)} / {judge_summary.get('errors', 0)} (checked={judge_summary.get('checked', 0)}) | advisory |"
-            )
-
-        by_cat = report.get("by_category") or {}
-        if by_cat:
-            lines.extend(["", "## By Category", ""])
-            lines.append("| Category | Total | Passed | Failed | Infra Errors | Pass Rate |")
-            lines.append("|---|---|---|---|---|---|")
-            for cat, stats in sorted(by_cat.items()):
-                lines.append(
-                    f"| {cat} | {stats.get('total', 0)} | {stats.get('passed', 0)} | "
-                    f"{stats.get('failed', 0)} | {stats.get('infra_errors', 0)} | "
-                    f"{_fmt_pct(stats.get('pass_rate'))} |"
-                )
-
-        problems = [c for c in (report.get("cases") or []) if c.get("status") != "pass"]
-        if problems:
-            lines.extend(["", "## Failures & Infra Errors"])
-            for item in problems:
-                reasons = "; ".join(item.get("reasons") or [])
-                lines.append(
-                    f"- `{item.get('case_id')}` [{item.get('status')}] "
-                    f"expected={item.get('expected_action')} actual={item.get('actual_action')} "
-                    f"stage={item.get('stage_path')}: {reasons}"
-                )
-        return "\n".join(lines) + "\n"
-
-    lines.append(f"- passed: `{report.get('passed')}`")
-    return "\n".join(lines) + "\n"
-
-
-@contextmanager
-def _reserve_eval_report_path(reports_dir: Path, base_id: str) -> Iterator[Path]:
-    """Reserve a unique same-second report name across processes."""
-    reports_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    max_suffix = 0
-    for existing in reports_dir.glob(f"{base_id}*.json"):
-        stem = existing.stem
-        if stem == base_id:
-            max_suffix = max(max_suffix, 1)
-        elif stem.startswith(f"{base_id}-"):
-            suffix = stem[len(base_id) + 1 :]
-            if suffix.isdigit():
-                max_suffix = max(max_suffix, int(suffix))
-    number = max_suffix + 1
-    while True:
-        stem = base_id if number == 1 else f"{base_id}-{number}"
-        candidate = reports_dir / f"{stem}.json"
-        reservation = reports_dir / f".{stem}.lock"
-        try:
-            reservation.mkdir(mode=0o700)
-        except FileExistsError:
-            number += 1
-            continue
-        try:
-            if os.path.lexists(candidate):
-                number += 1
-                continue
-            yield candidate
-            return
-        finally:
-            reservation.rmdir()
-
-
-def write_eval_report(report: Mapping[str, Any], out_path: Path) -> Path:
-    """Atomically write an evaluation report dict as UTF-8 JSON, creating parent directories if needed."""
-    return atomic_write_text(
-        Path(out_path),
-        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-    )
