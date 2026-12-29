@@ -2,32 +2,29 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import html
-import json
 from typing import Final
 
 from .filters import is_wechat_unsupported_placeholder
 
-from ._notification_toast_script import (
-    NOTICE_TOAST_SCRIPT,
-    NOTICE_TOAST_SCRIPT_SHA256,
-)
 from ._notification_levels import (
     DEFAULT_NOTIFICATION_LEVEL,
     NOTIFICATION_LEVELS,
-    NOTIFICATION_LEVEL_ALL,
-    NOTIFICATION_LEVEL_EMERGENCY,
-    NOTIFICATION_LEVEL_MANUAL,
-    _NOTIFICATION_LEVELS_BY_KIND,
-    _NOTIFICATION_LEVEL_META,
-    normalize_notification_level,
-    should_notify_for_level,
+)
+from ._notification_toast_script import (
+    NOTICE_TOAST_SCRIPT as NOTICE_TOAST_SCRIPT,
+    NOTICE_TOAST_SCRIPT_SHA256 as NOTICE_TOAST_SCRIPT_SHA256,
+)
+from ._notification_levels import (
+    NOTIFICATION_LEVEL_ALL as NOTIFICATION_LEVEL_ALL,
+    NOTIFICATION_LEVEL_EMERGENCY as NOTIFICATION_LEVEL_EMERGENCY,
+    NOTIFICATION_LEVEL_MANUAL as NOTIFICATION_LEVEL_MANUAL,
+    normalize_notification_level as normalize_notification_level,
+    should_notify_for_level as should_notify_for_level,
 )
 from ._notification_client_script import (
-    NOTIFICATION_SCRIPT,
-    NOTIFICATION_SCRIPT_SHA256,
+    NOTIFICATION_SCRIPT as NOTIFICATION_SCRIPT,
+    NOTIFICATION_SCRIPT_SHA256 as NOTIFICATION_SCRIPT_SHA256,
 )
 
 FALLBACK_STAGE_PATHS: Final[frozenset[str]] = frozenset(

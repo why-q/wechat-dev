@@ -4,12 +4,11 @@ from __future__ import annotations
 
 from _thread import RLock
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 import fcntl
 import json
 import os
 from pathlib import Path
-import re
 import tempfile
 import threading
 import time
@@ -29,7 +28,6 @@ from .eval_runner import (
     MAX_EVAL_RETRY_ERRORS,
     _maybe_build_decision_client,
     _maybe_build_knowledge_responder,
-    _safe_error_tag,
     _seed_case_fixture,
     load_env_map,
     run_e2e_eval,
@@ -41,7 +39,6 @@ from .eval_schema import (
     DEFAULT_EVAL_CASES_PATH,
     EvalCase,
     EvalFixture,
-    eval_case_to_dict,
     load_eval_cases,
     run_deterministic_eval,
     serialize_eval_cases_jsonl,
@@ -61,13 +58,12 @@ from .shared import atomic_write_text
 from ._eval_workspace_helpers import (
     DEFAULT_MAX_REPORTS,
     _JOB_CHECKPOINT_FIELDS,
-    _REPORT_SUFFIX_RE,
     _SAFE_ID_RE,
     _UTC8,
     _report_sort_key,
     _safe_eval_error,
-    eval_seed_cases_path,
 )
+from ._eval_workspace_helpers import eval_seed_cases_path as eval_seed_cases_path
 
 _CASE_BANK_LOCKS: WeakValueDictionary[Path, RLock] = WeakValueDictionary()
 _CASE_BANK_LOCKS_GUARD = threading.Lock()

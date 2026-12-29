@@ -3,32 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
-import inspect
-import json
-import math
 import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .assets_migration import resolve_active_presets_dirs
-from .db import FlushOutcome, SupportStore
+from .db import SupportStore
 from .decision_client import (
     DEFAULT_DECISION_MODEL,
     DEFAULT_DECISION_TIMEOUT_SECONDS,
-    DecisionClientError,
     SystemOneClient,
 )
 from .eval_schema import (
     EvalCase,
-    EvalFixture,
     grade_case_outcome,
-    normalize_section_title,
 )
 from .filter_rules import FilterRuleCatalog
-from .filters import FilterDecision, classify_message
+from .filters import classify_message
 from .knowledge import (
     DEFAULT_MIN_SCORE,
     DEFAULT_RAG_TIMEOUT_SECONDS,
@@ -42,7 +35,7 @@ from .knowledge import (
     _read_tier2_index,
     _resolve_knowledge_config,
 )
-from .llm_client import ModelRouterError, UnifiedModelRouter, _safe_exc_code
+from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_EVAL_JUDGE, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .policies import PolicyCatalog
 from .preset_workflow import OpenAICompatiblePresetLLM
@@ -50,7 +43,6 @@ from .presets import PresetCatalog
 from .prompts import PromptCatalog
 from .responder import SupportResponder
 from .runtime_logs import override_log_store
-from .shared import atomic_write_text, load_env_map
 
 from ._eval_runner_support import (
     E2E_ANSWER_PASS_RATE_GATE,
@@ -59,7 +51,6 @@ from ._eval_runner_support import (
     E2E_NON_ANSWER_PASS_RATE_GATE,
     MAX_EVAL_CONCURRENCY,
     MAX_EVAL_RETRY_ERRORS,
-    RETRIEVAL_HIT_RATE_GATE,
     _REQUIRED_TIER2_ENV_KEYS,
     _evaluate_with_judge,
     _percentile,
@@ -67,13 +58,12 @@ from ._eval_runner_support import (
     _seed_case_fixture,
     _run_retrieval_eval_impl,
 )
+from .shared import load_env_map as load_env_map
+from ._eval_runner_support import RETRIEVAL_HIT_RATE_GATE as RETRIEVAL_HIT_RATE_GATE
 from ._eval_reports import (
-    _fmt_ms,
-    _fmt_pct,
-    _reserve_eval_report_path,
-    _status_badge,
-    format_scorecard_markdown,
-    write_eval_report,
+    _reserve_eval_report_path as _reserve_eval_report_path,
+    format_scorecard_markdown as format_scorecard_markdown,
+    write_eval_report as write_eval_report,
 )
 
 def run_retrieval_eval(

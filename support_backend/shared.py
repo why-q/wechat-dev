@@ -30,16 +30,8 @@ from urllib.request import (
     OpenerDirector,
     UnknownHandler,
 )
+from ._shared_json import extract_json_object as extract_json_object
 
-from ._shared_json import (
-    _FENCED_BLOCK_RE,
-    _INNER_THINK_BLOCK_RE,
-    _TRAILING_COMMA_RE,
-    _UNCLOSED_THINK_RE,
-    _scan_json_dicts_with_spans,
-    _strip_think_blocks,
-    extract_json_object,
-)
 
 # Try an empty header first so a later Markdown rule cannot consume the body.
 FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)??---[ \t]*(?:\r?\n|\Z)", re.DOTALL)

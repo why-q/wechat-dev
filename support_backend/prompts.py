@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import copy
-from dataclasses import dataclass, field
-import json
 import os
 from pathlib import Path
-import re
 from typing import Any
 
 from .shared import FRONTMATTER_RE, atomic_write_text
@@ -16,7 +13,6 @@ from .shared import FRONTMATTER_RE, atomic_write_text
 from ._prompt_specs import (
     BASE_CONTEXT_FILENAME,
     MAX_PROMPT_BODY_CHARS,
-    MAX_PROMPT_FILE_BYTES,
     PromptDocument,
     PromptLoadError,
     PromptMarkdownValidation,
@@ -25,26 +21,19 @@ from ._prompt_specs import (
     SYSTEM_PROMPT_SPECS,
     SystemPromptSpec,
     TIER1_CASE_RELATION_KEYS,
-    TIER1_ROUTE_CRITERIA_KEYS,
-    _CORE_FRONTMATTER_KEYS,
-    _DANGEROUS_HTML_TAG_RE,
-    _PLACEHOLDER_RE,
     _PROMPT_ID_RE,
     _TIER1_EMIT_ROUTE_KEYS,
     render_prompt_placeholders,
 )
 from ._prompt_markdown import (
-    _contains_dangerous_html,
-    _extract_extra_meta,
-    _fallback_parse_scalar,
-    _fallback_parse_yaml_mapping,
     _normalize_newlines,
     _parse_frontmatter_yaml,
-    _parse_yaml_bool,
-    _render_yaml_value,
-    _validate_system_prompt_constraints,
     render_prompt_markdown,
     validate_prompt_markdown,
+)
+from ._prompt_specs import (
+    MAX_PROMPT_FILE_BYTES as MAX_PROMPT_FILE_BYTES,
+    TIER1_ROUTE_CRITERIA_KEYS as TIER1_ROUTE_CRITERIA_KEYS,
 )
 
 try:

@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
-import json
+from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
-import re
 from typing import Any
-from urllib.parse import urlparse
 
-from .filter_rules import validate_filter_regex
 from .shared import FRONTMATTER_RE, atomic_write_text
 
 from ._policy_specs import (
@@ -27,35 +22,16 @@ from ._policy_specs import (
     SYSTEM_POLICY_SPECS,
     SiteBrandingConfig,
     SystemPolicySpec,
-    _CITATION_PLACEHOLDER_RE,
-    _CORE_METADATA_KEYS,
-    _DANGEROUS_HTML_TAG_RE,
-    _EMAIL_MATCH_RE,
     _POLICY_ID_RE,
-    _PUBLIC_URL_RE,
 )
 from ._policy_config import (
     _compile_article_cleaning,
     _compile_learned_guardrails,
     _compile_preset_redaction,
     _compile_site_branding,
-    _dedupe_preserve_order,
-    _emit_yaml_field,
-    _fallback_parse_scalar,
-    _fallback_parse_yaml_mapping,
     _normalize_config_for_compare,
     _normalize_newlines,
     _parse_frontmatter_yaml,
-    _parse_regex_list,
-    _parse_required_single_line_str,
-    _parse_str_list,
-    _parse_yaml_bool,
-    _parse_yaml_int,
-    _validate_article_cleaning_config,
-    _validate_custom_policy_config,
-    _validate_learned_guardrails_config,
-    _validate_preset_redaction_config,
-    _validate_site_branding_config,
 )
 from ._policy_markdown import (
     render_policy_markdown,

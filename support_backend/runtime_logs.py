@@ -31,9 +31,6 @@ from urllib.parse import urlsplit, urlunsplit
 from .schema import SystemLogSnapshot, utc_iso
 
 from ._runtime_log_metadata import (
-    LOG_COMPONENT_LABELS,
-    LOG_LEVEL_LABELS,
-    VALID_LOG_LEVELS,
     _BEARER_RE,
     _CONTROL_CHARS_RE,
     _KV_INT_PATTERNS,
@@ -51,6 +48,11 @@ from ._runtime_log_metadata import (
     _STDLIB_LEVEL_MAP,
     _URL_RE,
     _VALID_LOG_LEVEL_SET,
+)
+from ._runtime_log_metadata import (
+    LOG_COMPONENT_LABELS as LOG_COMPONENT_LABELS,
+    LOG_LEVEL_LABELS as LOG_LEVEL_LABELS,
+    VALID_LOG_LEVELS as VALID_LOG_LEVELS,
 )
 
 

@@ -2,90 +2,61 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Mapping
-from contextlib import suppress
-from dataclasses import dataclass
+from collections.abc import Iterable
 import hashlib
-import json
 import os
 from pathlib import Path
-import re
 import stat
-from threading import Lock
-from typing import Any
-from urllib.parse import urlsplit
 import uuid
-import xml.etree.ElementTree as ET
 
-from defusedxml import ElementTree as SafeET
-from defusedxml.common import DefusedXmlException
 
 from ._media_metadata import (
-    ALLOWED_INBOUND_IMAGE_MIMES,
-    ALLOWED_OUTBOUND_WECHAT_IMAGE_MIMES,
-    DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
-    ImagePayloadMetadata,
-    LinkMetadata,
-    MAX_IMAGE_BYTES,
-    MAX_LINK_DESCRIPTION_CHARS,
-    MAX_LINK_TITLE_CHARS,
-    MAX_LINK_URL_CHARS,
     MediaValidationError,
-    STAFF_FEEDBACK_MAX_ATTACHMENTS,
-    STAFF_FEEDBACK_MAX_FILENAME_CHARS,
     STAFF_FEEDBACK_MAX_FILE_BYTES,
     STAFF_FEEDBACK_MAX_IMAGE_BYTES,
-    STAFF_FEEDBACK_MAX_TOTAL_BYTES,
-    STAFF_FEEDBACK_MAX_VIDEOS,
     STAFF_FEEDBACK_MAX_VIDEO_BYTES,
-    StoredMediaFile,
     StoredStaffFeedbackFile,
-    _ALLOWED_MP4_BRANDS,
-    _EXT_TO_MIME,
-    _MIME_TO_EXT,
-    _REJECTED_ISO_BRANDS,
-    _SAFE_STAFF_FEEDBACK_STORAGE_NAME_RE,
-    _SAFE_STORAGE_NAME_RE,
     _STAFF_FEEDBACK_DELETE_PREFIX,
     _STAFF_FEEDBACK_DELETE_RE,
-    _STAFF_FEEDBACK_HTML_SIGNATURES,
-    _STAFF_FEEDBACK_TEXT_EXT_TO_MIME,
-    _TEMP_STORAGE_NAME_RE,
-    _WECHAT_PIC_HOST_SUFFIXES,
-    _clean_text_field,
-    _parse_raw_wechat_fields,
-    detect_image_mime,
-    detect_staff_feedback_attachment,
-    detect_video_mime,
-    extract_image_metadata,
-    extract_link_metadata,
-    format_link_context_text,
-    format_link_display_summary,
-    is_allowed_wechat_pic_url,
     is_safe_staff_feedback_storage_name,
-    is_safe_storage_name,
-    parse_link_metadata_json,
     sanitize_attachment_display_name,
-    sanitize_http_url,
-    serialize_link_metadata,
-    validate_image_bytes,
     validate_staff_feedback_attachment,
-)
-from ._media_pending import (
-    _PENDING_UPLOAD_DIR,
-    _PENDING_UPLOAD_INIT_LOCK,
-    _PENDING_UPLOAD_OWNER,
-    _RESTORE_STAGE_MARKER,
-    _RESTORE_STAGE_MARKER_BYTES,
-    _RESTORE_STAGE_NAME_RE,
-    _ensure_pending_upload_dir,
-    _owned_pending_upload_dir,
 )
 from ._media_store import (
     MediaStore,
-    _finish_pending_upload,
-    finish_pending_uploads,
-    recover_pending_uploads,
+)
+from ._media_metadata import (
+    ALLOWED_INBOUND_IMAGE_MIMES as ALLOWED_INBOUND_IMAGE_MIMES,
+    ALLOWED_OUTBOUND_WECHAT_IMAGE_MIMES as ALLOWED_OUTBOUND_WECHAT_IMAGE_MIMES,
+    DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS as DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
+    ImagePayloadMetadata as ImagePayloadMetadata,
+    LinkMetadata as LinkMetadata,
+    MAX_IMAGE_BYTES as MAX_IMAGE_BYTES,
+    MAX_LINK_DESCRIPTION_CHARS as MAX_LINK_DESCRIPTION_CHARS,
+    MAX_LINK_TITLE_CHARS as MAX_LINK_TITLE_CHARS,
+    MAX_LINK_URL_CHARS as MAX_LINK_URL_CHARS,
+    STAFF_FEEDBACK_MAX_ATTACHMENTS as STAFF_FEEDBACK_MAX_ATTACHMENTS,
+    STAFF_FEEDBACK_MAX_FILENAME_CHARS as STAFF_FEEDBACK_MAX_FILENAME_CHARS,
+    STAFF_FEEDBACK_MAX_TOTAL_BYTES as STAFF_FEEDBACK_MAX_TOTAL_BYTES,
+    STAFF_FEEDBACK_MAX_VIDEOS as STAFF_FEEDBACK_MAX_VIDEOS,
+    StoredMediaFile as StoredMediaFile,
+    detect_image_mime as detect_image_mime,
+    detect_staff_feedback_attachment as detect_staff_feedback_attachment,
+    detect_video_mime as detect_video_mime,
+    extract_image_metadata as extract_image_metadata,
+    extract_link_metadata as extract_link_metadata,
+    format_link_context_text as format_link_context_text,
+    format_link_display_summary as format_link_display_summary,
+    is_allowed_wechat_pic_url as is_allowed_wechat_pic_url,
+    is_safe_storage_name as is_safe_storage_name,
+    parse_link_metadata_json as parse_link_metadata_json,
+    sanitize_http_url as sanitize_http_url,
+    serialize_link_metadata as serialize_link_metadata,
+    validate_image_bytes as validate_image_bytes,
+)
+from ._media_store import (
+    finish_pending_uploads as finish_pending_uploads,
+    recover_pending_uploads as recover_pending_uploads,
 )
 
 

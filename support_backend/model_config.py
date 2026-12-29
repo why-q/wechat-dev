@@ -2,52 +2,33 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
 import logging
 import math
 import os
 from pathlib import Path
-import re
 import threading
-from typing import Any, Collection, Mapping, Sequence
-from urllib.parse import urlparse
+from typing import Any, Mapping
 
-from .decision_client import DEFAULT_DECISION_MODEL, DEFAULT_DECISION_TIMEOUT_SECONDS, build_systemone_url
+from .decision_client import DEFAULT_DECISION_MODEL, DEFAULT_DECISION_TIMEOUT_SECONDS
 from .shared import (
     atomic_write_text,
     normalized_url_origin,
-    validate_http_base_url as _shared_validate_http_base_url,
 )
 
 from ._model_config_data import (
     CANONICAL_SLOTS,
-    CHAT_COMPATIBLE_PROTOCOLS,
     DEFAULT_PROVIDER_MAX_CONCURRENCY,
-    MAX_PROVIDER_MAX_CONCURRENCY,
     MODELS_CONFIG_SCHEMA_VERSION,
-    PROTOCOL_OPENAI_CHAT,
-    PROTOCOL_OPENAI_RESPONSES,
-    PROTOCOL_SYSTEMONE,
-    SLOT_ALLOWED_CAPABILITIES,
     SLOT_EVAL_JUDGE,
-    SLOT_LABELS,
     SLOT_PRESET_WORKFLOW,
     SLOT_RAG_EMBEDDING,
     SLOT_TIER1_DECISION,
     SLOT_TIER2_RAG_CHAT,
-    VALID_CAPABILITIES,
     VALID_PROTOCOLS,
-    VALID_REASONING_EFFORTS,
-    VALID_REASONING_STYLES,
-    _NON_SLUG_RE,
-    _SAFE_ID_RE,
-    _parse_enabled,
     _parse_max_concurrency,
     _resolve_allow_private_from_env,
     generate_safe_id,
-    mask_api_key,
-    normalize_openai_base_url,
     validate_http_base_url,
 )
 from ._model_config_types import (
@@ -56,6 +37,21 @@ from ._model_config_types import (
     ProviderConfig,
     ResolvedModel,
     SlotConfig,
+)
+from ._model_config_data import (
+    CHAT_COMPATIBLE_PROTOCOLS as CHAT_COMPATIBLE_PROTOCOLS,
+    MAX_PROVIDER_MAX_CONCURRENCY as MAX_PROVIDER_MAX_CONCURRENCY,
+    PROTOCOL_OPENAI_CHAT as PROTOCOL_OPENAI_CHAT,
+    PROTOCOL_OPENAI_RESPONSES as PROTOCOL_OPENAI_RESPONSES,
+    PROTOCOL_SYSTEMONE as PROTOCOL_SYSTEMONE,
+    SLOT_ALLOWED_CAPABILITIES as SLOT_ALLOWED_CAPABILITIES,
+    SLOT_LABELS as SLOT_LABELS,
+    VALID_CAPABILITIES as VALID_CAPABILITIES,
+    VALID_REASONING_EFFORTS as VALID_REASONING_EFFORTS,
+    VALID_REASONING_STYLES as VALID_REASONING_STYLES,
+    mask_api_key as mask_api_key,
+    normalize_openai_base_url as normalize_openai_base_url,
+    validate_http_base_url as validate_http_base_url,
 )
 
 _LOGGER = logging.getLogger("uvicorn.error")

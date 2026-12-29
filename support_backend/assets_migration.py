@@ -7,16 +7,11 @@ Migrates static/seed Markdown assets into a single writable runtime directory
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
-from datetime import datetime, timedelta, timezone
-import fcntl
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from datetime import datetime
 import json
-import os
 from pathlib import Path
-import sqlite3
-import tempfile
-import threading
 from typing import Any
 
 from .presets import (
@@ -26,21 +21,15 @@ from .presets import (
     safe_preset_filename,
     split_frontmatter,
 )
-from .shared import FRONTMATTER_RE, atomic_write_text
+from .shared import atomic_write_text
 
 from ._assets_state import (
-    ASSET_CATEGORIES,
     EVAL_CASES_FILENAME,
     SEED_STATE_FILENAME,
     _SEED_STATE_LOCK,
     _UTC_PLUS_8,
-    _asset_seeded,
     _create_asset_file,
     _ensure_dir,
-    _is_corpus_markdown,
-    _is_eval_cases_file,
-    _is_plain_markdown,
-    _is_preset_markdown,
     _list_matching_files,
     _lock_seed_migration,
     _normalize_categories,
@@ -48,16 +37,16 @@ from ._assets_state import (
     _replace_markdown_body_preserving_frontmatter,
     is_category_seeded,
     read_seed_state,
-    resolve_active_corpus_dirs,
-    resolve_active_eval_cases_path,
-    resolve_active_presets_dirs,
-    resolve_runtime_root,
     uses_external_seed_state,
 )
-from ._assets_export import (
-    _empty_export_directory,
-    export_runtime_assets,
+from ._assets_state import (
+    ASSET_CATEGORIES as ASSET_CATEGORIES,
+    resolve_active_corpus_dirs as resolve_active_corpus_dirs,
+    resolve_active_eval_cases_path as resolve_active_eval_cases_path,
+    resolve_active_presets_dirs as resolve_active_presets_dirs,
+    resolve_runtime_root as resolve_runtime_root,
 )
+from ._assets_export import export_runtime_assets as export_runtime_assets
 
 
 def _now_iso() -> str:

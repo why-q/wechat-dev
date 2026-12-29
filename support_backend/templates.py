@@ -2,19 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
-import json
+from collections.abc import Mapping, Sequence
 import os
 from pathlib import Path
-import re
 
 from .shared import FRONTMATTER_RE, atomic_write_text
 
 from ._template_specs import (
-    MAX_AI_DISCLOSURE_BODY_BYTES,
-    MAX_TEMPLATE_BODY_BYTES,
-    MAX_TEMPLATE_FILE_BYTES,
     REQUIRED_SYSTEM_TEMPLATE_IDS,
     SYSTEM_TEMPLATE_MAP,
     SYSTEM_TEMPLATE_SPECS,
@@ -22,18 +16,19 @@ from ._template_specs import (
     TemplateDocument,
     TemplateLoadError,
     TemplateMarkdownValidation,
-    _DANGEROUS_HTML_TAG_RE,
     _TEMPLATE_ID_RE,
     template_body_byte_limit,
 )
 from ._template_markdown import (
-    _fallback_parse_scalar,
-    _fallback_parse_yaml_mapping,
     _normalize_newlines,
     _parse_frontmatter_yaml,
-    _parse_yaml_bool,
     render_template_markdown,
     validate_template_markdown,
+)
+from ._template_specs import (
+    MAX_AI_DISCLOSURE_BODY_BYTES as MAX_AI_DISCLOSURE_BODY_BYTES,
+    MAX_TEMPLATE_BODY_BYTES as MAX_TEMPLATE_BODY_BYTES,
+    MAX_TEMPLATE_FILE_BYTES as MAX_TEMPLATE_FILE_BYTES,
 )
 
 try:

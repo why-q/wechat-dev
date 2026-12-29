@@ -10,25 +10,18 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
-import hashlib
 import json
 import logging
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import threading
 from typing import Any
 from uuid import uuid4
 
-from bs4 import BeautifulSoup, Comment, NavigableString, Tag
-from html_to_markdown import ConversionOptions, InlineDataMedia, convert as html_to_md_convert
-import yaml
 
 from .knowledge import _open_corpus_directory
 from .shared import _append_rotating_jsonl, atomic_write_text
@@ -36,49 +29,32 @@ from .shared import _append_rotating_jsonl, atomic_write_text
 from ._article_content import (
     ArticleArchiveError,
     ArticleIngestSummary,
-    CleanedArticle,
     RawWeChatArticle,
-    UTC_PLUS_8,
-    _ADJACENT_BOLD_RE,
-    _COLLAPSE_DASH_RE,
-    _CONVERSION_OPTIONS,
-    _CSS_IMPORTANT_RE,
-    _DEFAULT_EXCLUDED_PSEUDO_HEADINGS,
-    _EMPTY_EMPHASIS_LINE_RE,
-    _EMPTY_MD_LINK_RE,
-    _ESCAPED_ORDERED_LIST_RE,
-    _FONT_SIZE_NUM_RE,
-    _HIDDEN_STYLE_RE,
-    _INHERIT_FONT_KEYWORDS,
-    _MD_IMAGE_RE,
-    _MULTI_BLANK_LINES_RE,
-    _NOISE_TAGS,
-    _NUMBERED_SECTION_RE,
-    _RELATIVE_FONT_UNITS,
-    _SAFE_SLUG_STRIP_RE,
-    _SPLIT_BOLD_SPACE_RE,
-    _WECHAT_CHROME_LINES,
-    _WECHAT_CHROME_PATTERNS,
-    _ZERO_WIDTH_RE,
-    _clean_inline_text,
-    _coerce_int,
-    _date_prefix_from_timestamp,
-    _extract_whole_line_bold,
-    _format_utc8_iso,
-    _inline_font_size_state,
-    _is_hidden_tag,
-    _is_promotable_pseudo_heading,
-    _is_wechat_chrome_text,
-    _merge_adjacent_bold_tags,
-    _normalize_article_url,
-    _normalize_title_compare,
     _now_utc8_iso,
-    _preprocess_wechat_html,
-    _strip_zero_font_size_content,
-    clean_wechat_html_to_markdown,
-    normalize_wechat_article_items,
     render_article_markdown,
     safe_article_filename,
+)
+from ._article_content import (
+    CleanedArticle as CleanedArticle,
+    UTC_PLUS_8 as UTC_PLUS_8,
+    _ADJACENT_BOLD_RE as _ADJACENT_BOLD_RE,
+    _COLLAPSE_DASH_RE as _COLLAPSE_DASH_RE,
+    _EMPTY_EMPHASIS_LINE_RE as _EMPTY_EMPHASIS_LINE_RE,
+    _EMPTY_MD_LINK_RE as _EMPTY_MD_LINK_RE,
+    _ESCAPED_ORDERED_LIST_RE as _ESCAPED_ORDERED_LIST_RE,
+    _MD_IMAGE_RE as _MD_IMAGE_RE,
+    _MULTI_BLANK_LINES_RE as _MULTI_BLANK_LINES_RE,
+    _SAFE_SLUG_STRIP_RE as _SAFE_SLUG_STRIP_RE,
+    _SPLIT_BOLD_SPACE_RE as _SPLIT_BOLD_SPACE_RE,
+    _ZERO_WIDTH_RE as _ZERO_WIDTH_RE,
+    _coerce_int as _coerce_int,
+    _extract_whole_line_bold as _extract_whole_line_bold,
+    _is_promotable_pseudo_heading as _is_promotable_pseudo_heading,
+    _is_wechat_chrome_text as _is_wechat_chrome_text,
+    _normalize_article_url as _normalize_article_url,
+    _normalize_title_compare as _normalize_title_compare,
+    clean_wechat_html_to_markdown as clean_wechat_html_to_markdown,
+    normalize_wechat_article_items as normalize_wechat_article_items,
 )
 
 _LOGGER = logging.getLogger(__name__)

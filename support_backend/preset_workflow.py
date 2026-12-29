@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-import difflib
 import hashlib
 from http.client import HTTPException
 import json
@@ -12,7 +11,6 @@ import os
 import re
 import threading
 from typing import Any
-import unicodedata
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
@@ -22,30 +20,17 @@ from .presets import PresetCatalog, normalize_alias_text
 from .shared import build_ssrf_safe_opener, extract_json_object, validate_http_base_url
 
 from ._preset_workflow_guardrails import (
-    _EMAIL_RE,
-    _LIB_PHONE_AREA_RE,
-    _LIB_PHONE_LOCAL_RE,
-    _LONG_DIGITS_RE,
-    _MOBILE_PHONE_RE,
-    _OFFICIAL_LIBRARY_EMAILS,
-    _ONE_OFF_PHRASES,
     _PRESET_ID_RE,
-    _URL_RE,
     _clean_aliases,
-    _is_official_library_email,
-    _strip_allowed_public_tokens,
     deterministic_preset_guardrails,
-    preset_pii_and_oneoff_guardrails,
 )
-from ._preset_workflow_diff import (
-    _DIFF_DP_CELL_LIMIT,
-    _DIFF_INVISIBLE_CHARS_RE,
-    _DIFF_MULTI_SPACE_RE,
-    _DIFF_UNICODE_HSPACE_RE,
-    _diff_line_key,
-    _match_diff_lines,
-    compute_preset_diff,
+from ._preset_workflow_guardrails import (
+    _ONE_OFF_PHRASES as _ONE_OFF_PHRASES,
+    _is_official_library_email as _is_official_library_email,
+    _strip_allowed_public_tokens as _strip_allowed_public_tokens,
+    preset_pii_and_oneoff_guardrails as preset_pii_and_oneoff_guardrails,
 )
+from ._preset_workflow_diff import compute_preset_diff as compute_preset_diff
 
 LlmJsonFn = Callable[[str, str], dict[str, Any]]
 

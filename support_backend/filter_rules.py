@@ -3,63 +3,41 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import re
-from re import _parser as _regex_parser
 from typing import Any
 
 from .filters import (
-    _BIGRAM_DOMAIN_STOPWORDS,
-    _GENERIC_FOLLOW_UP_OPENERS,
-    _GREETING_EXACT_TOKENS,
-    _INVALID_EXACT_TOKENS,
-    _READER_ACK_CLOSE_RE,
-    _STRONG_FOLLOW_UP_MARKERS,
     _normalize_for_match,
     classify_message,
     is_reader_closing_ack,
 )
-from .shared import FRONTMATTER_RE, atomic_write_text
+from .shared import atomic_write_text
 
 from ._filter_rule_data import (
     FilterLoadError,
     FilterRuleDocument,
     FilterRuleValidation,
     MAX_FILTER_FILE_BYTES,
-    MAX_FILTER_PATTERN_LEN,
     SameCaseRuleConfig,
     VALID_FILTER_CATEGORIES,
     _CompiledFilterRule,
-    _DEFAULT_REASON_BY_CATEGORY,
-    _GroupScanFrame,
-    _KNOWN_FRONTMATTER_KEYS,
-    _NESTED_OUTER_BOUNDED_LIMIT,
-    _QUANTIFIER_BRACE_RE,
     _RULE_ID_RE,
 )
 from ._filter_rule_regex import (
-    _has_excessive_alternation,
-    _scan_regex_safety,
-    _validate_repeated_alternation,
     validate_filter_regex,
 )
 from ._filter_rule_markdown import (
     REQUIRED_SYSTEM_FILTER_RULE_IDS,
     _BUILTIN_FILTER_DOCUMENTS,
-    _canonical_default_documents,
-    _coerce_bool,
-    _coerce_int,
-    _coerce_str_list,
-    _fallback_parse_yaml_mapping,
     _normalize_exact_token,
     _parse_filter_frontmatter,
-    _strip_yaml_scalar,
     render_filter_rule_markdown,
     validate_filter_rule_markdown,
 )
+from ._filter_rule_data import MAX_FILTER_PATTERN_LEN as MAX_FILTER_PATTERN_LEN
+from ._filter_rule_regex import _validate_repeated_alternation as _validate_repeated_alternation
 
 try:
     import yaml as _yaml

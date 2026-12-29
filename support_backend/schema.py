@@ -8,10 +8,8 @@ import json
 from typing import Any
 
 from .filters import FilterDecision, default_same_case_matcher
+from ._schema_sql import SCHEMA_SQL as SCHEMA_SQL
 
-from ._schema_sql import (
-    SCHEMA_SQL,
-)
 
 SCHEMA_VERSION = 24
 
