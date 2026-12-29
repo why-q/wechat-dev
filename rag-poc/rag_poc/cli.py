@@ -1,6 +1,5 @@
 import argparse
 import fcntl
-import ipaddress
 import logging
 import os
 import re
@@ -13,10 +12,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
-from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
+from . import _cli_helpers
+
+qualifying_sources = _cli_helpers.qualifying_sources
+source_reference = _cli_helpers.source_reference
+_safe_summary_token = _cli_helpers.safe_summary_token
+_positive_int = _cli_helpers.positive_int
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_CORPUS_DIR = ROOT_DIR / "corpus"
@@ -183,49 +187,13 @@ class ApiConfig:
 
 
 def _check_model_transport(name: str, scheme: str, host: str) -> None:
-    if scheme == "https":
-        return
-    if scheme != "http":
-        raise PoCError(f"{name} 仅支持 HTTPS 或环回 HTTP。")
-    if host.rstrip(".") == "localhost":
-        return
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
-        if isinstance(addr, ipaddress.IPv6Address):
-            addr = addr.ipv4_mapped or addr
-        if addr.is_loopback:
-            return
-    raise PoCError(f"{name} 必须使用 HTTPS。只有环回地址可以使用 HTTP。")
+    _cli_helpers.check_model_transport(name, scheme, host, error_type=PoCError)
 
 
 def _validate_api_base(name: str, value: str) -> None:
-    if any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in value):
-        raise PoCError(f"{name} 必须是有效的 http(s) OpenAI-compatible API base URL。")
-    try:
-        parts = urlsplit(value)
-        # Accessing port forces urlsplit to reject malformed numeric ports.
-        _ = parts.port
-    except ValueError:
-        raise PoCError(
-            f"{name} 必须是有效的 http(s) OpenAI-compatible API base URL。"
-        ) from None
-    host = parts.hostname
-    if parts.scheme not in {"http", "https"} or not host:
-        raise PoCError(f"{name} 必须是有效的 http(s) OpenAI-compatible API base URL。")
-    if (
-        parts.username
-        or parts.password
-        or "@" in parts.netloc
-        or "?" in value
-        or "#" in value
-    ):
-        raise PoCError(
-            f"{name} 不可包含用户名、密码、query 或 fragment；凭据应放在对应 API_KEY 变量。"
-        )
-    _check_model_transport(name, parts.scheme, host)
+    _cli_helpers.validate_api_base(
+        name, value, error_type=PoCError, check_model_transport=_check_model_transport
+    )
 
 
 def load_api_config(env: Mapping[str, str], *, require_llm: bool) -> ApiConfig:
@@ -260,50 +228,16 @@ def load_api_config(env: Mapping[str, str], *, require_llm: bool) -> ApiConfig:
 
 
 def supported_corpus_files(corpus_dir: Path) -> list[Path]:
-    absolute = corpus_dir.absolute()
-    if any(parent.is_symlink() for parent in reversed(absolute.parents)) or absolute.is_symlink():
-        raise PoCError(f"语料目录不能经过符号链接：{corpus_dir}")
-    if not corpus_dir.is_dir():
-        raise PoCError(f"语料目录不存在或不是目录：{corpus_dir}")
-    tier2_only = Path(os.path.abspath(corpus_dir)) == DEFAULT_CORPUS_DIR
-    files: list[Path] = []
-    has_regular_file = False
-    for directory, _, names in os.walk(corpus_dir, followlinks=False):
-        for name in names:
-            path = Path(directory) / name
-            if path.is_symlink() or not path.is_file():
-                continue
-            has_regular_file = True
-            if path.suffix.lower() in SUPPORTED_SUFFIXES and (not tier2_only or name.startswith("0.")):
-                files.append(path)
-    if files:
-        return sorted(files)
-    if tier2_only:
-        raise PoCError(f"项目语料目录中没有受支持的 `0.` 开头文件：{corpus_dir}")
-    if has_regular_file:
-        raise PoCError(
-            f"语料目录没有受支持的文件；仅支持可抽取文本的 PDF、TXT、Markdown：{corpus_dir}"
-        )
-    raise PoCError(
-        f"语料目录为空：{corpus_dir}。请先添加公开 PDF、TXT 或 Markdown 文档。"
+    return _cli_helpers.supported_corpus_files(
+        corpus_dir,
+        default_corpus_dir=DEFAULT_CORPUS_DIR,
+        supported_suffixes=SUPPORTED_SUFFIXES,
+        error_type=PoCError,
     )
 
 
 def validate_chunk_settings(chunk_size: int, chunk_overlap: int) -> None:
-    if chunk_size <= 0:
-        raise PoCError("--chunk-size 必须是正整数。")
-    if chunk_overlap < 0 or chunk_overlap >= chunk_size:
-        raise PoCError("--chunk-overlap 必须大于等于 0 且小于 --chunk-size。")
-
-
-def qualifying_sources(source_nodes: Sequence[object], min_score: float) -> list[object]:
-    return [
-        source
-        for source in source_nodes
-        if getattr(source, "score", None) is not None
-        and float(source.score) >= min_score
-    ]
-
+    _cli_helpers.validate_chunk_settings(chunk_size, chunk_overlap, error_type=PoCError)
 
 def synthesize_if_supported(query_engine, query_bundle, min_score: float):
     try:
@@ -333,73 +267,13 @@ def synthesize_if_supported(query_engine, query_bundle, min_score: float):
             cause=exc,
         ) from None
 
-
-def source_reference(number: int, metadata: Mapping[str, object], corpus_dir: Path) -> str:
-    file_path = metadata.get("file_path")
-    file_name = metadata.get("file_name")
-    if file_path:
-        source_path = Path(str(file_path))
-        try:
-            display_path = source_path.resolve().relative_to(corpus_dir.resolve())
-        except (OSError, ValueError):
-            display_path = Path(str(file_name)) if file_name else Path(source_path.name)
-    elif file_name:
-        display_path = Path(str(file_name))
-    else:
-        display_path = Path("unknown source")
-
-    label = display_path.as_posix()
-    page = None
-    for key in ("page_label", "page_number", "page"):
-        candidate = metadata.get(key)
-        if candidate is not None and not isinstance(candidate, bool) and str(candidate).strip():
-            page = candidate
-            break
-    if page is not None:
-        label += f" — 第 {page} 页"
-    section = metadata.get("section") or metadata.get("heading") or metadata.get("header_path")
-    if section is not None and str(section).strip():
-        label += f" — {section}"
-    return f"[{number}] {label}"
-
-
 def citation_source_references(
     source_nodes: Sequence[object] | None,
     corpus_dir: Path,
 ) -> list[str]:
-    if not source_nodes:
-        raise PoCError(
-            "CitationQueryEngine 未返回引用 source_nodes；拒绝输出无法核对的来源。"
-        )
-
-    from llama_index.core.schema import MetadataMode
-
-    references = []
-    for number, source_node in enumerate(source_nodes, start=1):
-        node = getattr(source_node, "node", None)
-        if node is None:
-            raise PoCError(
-                "CitationQueryEngine 返回的 source_nodes 编号与提示来源不一致；"
-                "拒绝输出未核对引用。"
-            )
-        content = node.get_content(metadata_mode=MetadataMode.NONE)
-        prefix = f"Source {number}:\n"
-        if not content.startswith(prefix):
-            raise PoCError(
-                "CitationQueryEngine 返回的 source_nodes 编号与提示来源不一致；"
-                "拒绝输出未核对引用。"
-            )
-        metadata = getattr(node, "metadata", None)
-        if not isinstance(metadata, Mapping):
-            raise PoCError("CitationQueryEngine 返回的来源缺少可核对 metadata。")
-        excerpt = re.sub(r"\s+", " ", content[len(prefix):]).strip()
-        if not excerpt:
-            raise PoCError("CitationQueryEngine 返回的来源缺少可核对文本摘录。")
-        if len(excerpt) > 40:
-            excerpt = excerpt[:39].rstrip() + "…"
-        references.append(f'{source_reference(number, metadata, corpus_dir)} — “{excerpt}”')
-    return references
-
+    return _cli_helpers.citation_source_references(
+        source_nodes, corpus_dir, error_type=PoCError, source_reference=source_reference
+    )
 
 _BARE_URL_RE = re.compile(
     r"(?:https?://|www\.)[A-Za-z0-9\-._~:/?#@!$&'()*+,;=%]+",
@@ -409,25 +283,13 @@ _URL_TRAILING_PUNCT = frozenset(".,;:!?'")
 
 
 def _replace_bare_url(match: re.Match[str]) -> str:
-    url = match.group(0)
-    trailing: list[str] = []
-    while url:
-        last = url[-1]
-        if last in _URL_TRAILING_PUNCT:
-            trailing.append(last)
-            url = url[:-1]
-        elif last == ")" and url.count(")") > url.count("("):
-            trailing.append(last)
-            url = url[:-1]
-        else:
-            break
-    suffix = "".join(reversed(trailing))
-    return f"[外部链接已省略]{suffix}"
+    return _cli_helpers.replace_bare_url(match, _URL_TRAILING_PUNCT)
 
 
 def strip_model_links(answer: str) -> str:
-    answer = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", answer)
-    return _BARE_URL_RE.sub(_replace_bare_url, answer)
+    return _cli_helpers.strip_model_links(
+        answer, bare_url_re=_BARE_URL_RE, replace_bare_url=_replace_bare_url
+    )
 
 
 def _model_http_client():
@@ -503,99 +365,44 @@ def _llm_model(
         **kwargs,
     )
 
-
-def _safe_summary_token(value: str | None, fallback: str) -> str:
-    if not value:
-        return fallback
-    token = re.sub(r"[^A-Za-z0-9._:/@+-]", "_", value).strip("_")
-    return token[:80] or fallback
-
-
 def _safe_provider_name(api_base: str | None) -> str:
-    if not api_base:
-        return "未配置"
-    try:
-        hostname = urlsplit(api_base).hostname
-    except ValueError:
-        return "未知 provider"
-    if not hostname:
-        return "未知 provider"
-    try:
-        hostname = hostname.encode("idna").decode("ascii")
-    except UnicodeError:
-        return "未知 provider"
-    return _safe_summary_token(hostname, "未知 provider")
+    return _cli_helpers.safe_provider_name(api_base, safe_summary_token=_safe_summary_token)
 
 
 def _print_config_summary(config: ApiConfig) -> None:
-    print("通过：六项环境变量齐全，API base URL 格式有效。")
-    print(
-        "配置摘要："
-        f" chat provider={_safe_provider_name(config.llm_api_base)}"
-        f" model={_safe_summary_token(config.llm_model, '未命名模型')}；"
-        f" embedding provider={_safe_provider_name(config.embedding_api_base)}"
-        f" model={_safe_summary_token(config.embedding_model, '未命名模型')}"
+    _cli_helpers.print_config_summary(
+        config, safe_provider_name=_safe_provider_name, safe_summary_token=_safe_summary_token
     )
 
 
 def _probe_chat_endpoint(config: ApiConfig) -> None:
-    from llama_index.core.base.llms.types import ChatMessage, MessageRole
-
-    llm = _llm_model(
+    _cli_helpers.probe_chat_endpoint(
         config,
+        llm_model=_llm_model,
         timeout=CONFIG_CHECK_TIMEOUT_SECONDS,
-        max_retries=0,
+        chat_probe_text=CHAT_PROBE_TEXT,
     )
-    # This fixed synthetic message contains no reader content or identifiers.
-    llm.chat([ChatMessage(role=MessageRole.USER, content=CHAT_PROBE_TEXT)])
 
 
 def _probe_embedding_endpoint(config: ApiConfig) -> None:
-    embedding = _embedding_model(
+    _cli_helpers.probe_embedding_endpoint(
         config,
+        embedding_model=_embedding_model,
         timeout=CONFIG_CHECK_TIMEOUT_SECONDS,
-        max_retries=0,
+        embedding_probe_text=EMBEDDING_PROBE_TEXT,
     )
-    vector = embedding.get_text_embedding(EMBEDDING_PROBE_TEXT)
-    if vector is None or len(vector) == 0:
-        raise ValueError("empty embedding")
 
 
 def check_config(*, live: bool = False) -> None:
-    """Check all six settings, optionally sending fixed probes to both APIs."""
-    config = load_api_config(os.environ, require_llm=True)
-    _print_config_summary(config)
-    if not live:
-        print("通过：仅完成本地配置格式检查，未发送网络请求。")
-        return
-
-    print(
-        "远程探针：将向上述配置的 API 发送固定合成文本；会产生网络流量，可能产生费用。"
+    _cli_helpers.check_config(
+        live=live,
+        load_api_config=load_api_config,
+        print_config_summary=_print_config_summary,
+        probe_chat_endpoint=_probe_chat_endpoint,
+        probe_embedding_endpoint=_probe_embedding_endpoint,
+        error_type=PoCError,
+        environ=os.environ,
     )
-    failures: list[str] = []
-    try:
-        _probe_chat_endpoint(config)
-    except Exception:
-        failures.append(
-            "chat endpoint 未通过；请检查 API base、model、key、网络和 provider 兼容性。"
-        )
-    else:
-        print("通过：LLM chat endpoint 最小请求。")
-
-    try:
-        _probe_embedding_endpoint(config)
-    except Exception:
-        failures.append(
-            "embedding endpoint 未通过；请检查 API base、model、key、网络和 provider 兼容性。"
-        )
-    else:
-        print("通过：embedding endpoint 最小请求。")
-
-    if failures:
-        raise PoCError(
-            "远程 API 探针未全部通过（未显示 SDK 异常、响应正文或请求凭据）：\n"
-            + "\n".join(f"- {failure}" for failure in failures)
-        )
 
 @contextmanager
 def _index_parent_lock(index_dir: Path):
@@ -948,66 +755,25 @@ def query_index(
     top_k: int = DEFAULT_TOP_K,
     min_score: float = DEFAULT_MIN_SCORE,
 ) -> None:
-    responder = RagResponder(
+    _cli_helpers.query_index(
+        question,
         index_dir,
         corpus_dir,
         top_k=top_k,
         min_score=min_score,
+        responder_factory=RagResponder,
     )
-    print(responder.answer(question))
-
-
-
-def _positive_int(value: str) -> int:
-    try:
-        parsed = int(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("请输入正整数。") from None
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("请输入正整数。")
-    return parsed
-
 
 def create_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="rag-poc",
-        description="使用本地馆藏文档与 OpenAI-compatible 远程 API 的离线 RAG PoC。",
+    return _cli_helpers.create_parser(
+        default_corpus_dir=DEFAULT_CORPUS_DIR,
+        default_index_dir=DEFAULT_INDEX_DIR,
+        default_chunk_size=DEFAULT_CHUNK_SIZE,
+        default_chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+        default_top_k=DEFAULT_TOP_K,
+        default_min_score=DEFAULT_MIN_SCORE,
+        positive_int=_positive_int,
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    config_parser = subparsers.add_parser(
-        "check-config", help="检查六项配置格式；使用 --live 才请求远程 API"
-    )
-    config_mode = config_parser.add_mutually_exclusive_group()
-    config_mode.add_argument(
-        "--live",
-        action="store_true",
-        help="发送固定合成 chat/embedding 探针到配置的远程 API",
-    )
-    config_mode.add_argument(
-        "--only-config",
-        action="store_true",
-        help="仅做本地配置格式检查（默认行为）",
-    )
-
-    index_parser = subparsers.add_parser("index", help="读取 PDF/TXT/Markdown 并离线持久化向量索引")
-    index_parser.add_argument(
-        "--corpus", type=Path, default=DEFAULT_CORPUS_DIR,
-        help="语料目录。项目 corpus/ 只收录 0.*，独立目录无需该前缀。",
-    )
-    index_parser.add_argument("--index-dir", type=Path, default=DEFAULT_INDEX_DIR)
-    index_parser.add_argument("--chunk-size", type=_positive_int, default=DEFAULT_CHUNK_SIZE)
-    index_parser.add_argument("--chunk-overlap", type=int, default=DEFAULT_CHUNK_OVERLAP)
-
-    query_parser = subparsers.add_parser("query", help="检索本地索引并回答问题")
-    query_parser.add_argument("question", help="合成问题；不要提供真实读者消息、OpenID 或个人信息")
-    query_parser.add_argument("--index-dir", type=Path, default=DEFAULT_INDEX_DIR)
-    query_parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS_DIR)
-    query_parser.add_argument("--top-k", type=_positive_int, default=DEFAULT_TOP_K)
-    query_parser.add_argument("--min-score", type=float, default=DEFAULT_MIN_SCORE)
-
-    return parser
-
 
 def main(argv: Sequence[str] | None = None) -> int:
     prev_level = logging.root.manager.disable
