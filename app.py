@@ -21,8 +21,13 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
 import cloud_forward as _cloud_forward
-import cloud_queue as _cloud_queue
 import cloud_support as _cloud_support
+from cloud_queue import (
+    _LocalReplyQueue,
+    _enqueue_local_reply,
+    _initialize_local_reply_db,
+    resume_local_replies as _resume_local_reply_worker,
+)
 
 _env_flag = _cloud_support._env_flag
 _env_float = _cloud_support._env_float
@@ -340,21 +345,8 @@ def _parse_cloud_callback_fields(body: bytes) -> _ParsedCallback | None:
         body, parse_xml=_parse_xml_callback_fields
     )
 
-_LOCAL_REPLY_RECEIPT_TTL_SECONDS = _cloud_queue._LOCAL_REPLY_RECEIPT_TTL_SECONDS
-_LOCAL_REPLY_MAX_RECEIPTS = _cloud_queue._LOCAL_REPLY_MAX_RECEIPTS
-_LOCAL_REPLY_RETRY_BASE_SECONDS = _cloud_queue._LOCAL_REPLY_RETRY_BASE_SECONDS
-_LOCAL_REPLY_RETRY_MAX_SECONDS = _cloud_queue._LOCAL_REPLY_RETRY_MAX_SECONDS
-_LocalReplyQueue = _cloud_queue._LocalReplyQueue
-_open_local_reply_db = _cloud_queue._open_local_reply_db
-_expire_local_reply_receipts = _cloud_queue._expire_local_reply_receipts
-_initialize_local_reply_db = _cloud_queue._initialize_local_reply_db
-_enqueue_local_reply = _cloud_queue._enqueue_local_reply
-_next_local_reply = _cloud_queue._next_local_reply
-_local_reply_by_id = _cloud_queue._local_reply_by_id
-_claim_local_reply_send = _cloud_queue._claim_local_reply_send
-
 async def _resume_local_replies(queue: _LocalReplyQueue, responder) -> None:
-    await _cloud_queue.resume_local_replies(
+    await _resume_local_reply_worker(
         queue,
         responder,
         store_message=_store_message,
