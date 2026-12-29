@@ -119,7 +119,7 @@ def render_login_page(
     footer = "请使用馆员或管理员账号登录"
     if sso_enabled:
         sso_link = (
-            '        <a class="button login-submit login-mystu" '
+            '          <a class="button login-submit login-mystu" '
             f'href="/dashboard/login/sso?next={quote(safe_next, safe="/")}">MySTU 登录</a>\n'
         )
         footer = "已列入馆员名单的员工请使用单点登录。"
@@ -185,8 +185,10 @@ def render_login_page(
         f'        <label>{"工作台密码" if sso_enabled else "密码"}'
         '<input class="form-control" type="password" name="password" required autocomplete="current-password" placeholder="请输入密码">'
         "</label>\n"
+        '        <div class="login-actions">\n'
         f"{sso_link}"
-        '        <button class="button login-submit" type="submit">登录工作台</button>\n'
+        '          <button class="button login-submit" type="submit">登录工作台</button>\n'
+        '        </div>\n'
         "      </form>\n"
         f"{switcher_block}"
         f'      <p class="login-footer">{footer}</p>\n'

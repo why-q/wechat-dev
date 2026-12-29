@@ -4789,6 +4789,19 @@ button.inbox-session-case-label {
   font-size: 14px;
 }
 
+.login-actions {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 12px;
+}
+
+.login-actions button.login-submit {
+  background: #fff;
+  border-color: #205d46;
+  color: #205d46;
+}
+
 .login-form .button.login-mystu {
   background: #90654f;
   border-color: #90654f;
