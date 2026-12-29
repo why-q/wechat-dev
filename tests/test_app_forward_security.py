@@ -11,7 +11,6 @@ import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from urllib.error import URLError
-import app as wechat_app
 
 from tests._app_fixtures import (
     _ASGIClient,
@@ -20,6 +19,7 @@ from tests._app_fixtures import (
     _message_xml,
     _signed_query,
     )
+import app as wechat_app
 
 class CallbackDashboardTestsForwardSecurity(_CallbackDashboardTestsSupport):
     def test_cloud_expected_headers_reject_mismatches_but_allow_container_check(self):

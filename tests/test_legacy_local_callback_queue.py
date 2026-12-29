@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from contextlib import closing
+import cloud_queue
 from pathlib import Path
 import sqlite3
 import sys
@@ -152,8 +153,8 @@ class LegacyLocalReplyQueueTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(wechat_app, "_get_access_token", side_effect=fail_once),
-            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_BASE_SECONDS", 0.5, create=True),
-            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_MAX_SECONDS", 0.5, create=True),
+            patch.object(cloud_queue, "_LOCAL_REPLY_RETRY_BASE_SECONDS", 0.5, create=True),
+            patch.object(cloud_queue, "_LOCAL_REPLY_RETRY_MAX_SECONDS", 0.5, create=True),
         ):
             async with wechat_app._lifespan(wechat_app.app):
                 await self._post_ok(_message_xml("text", reader="retry-reader", message_id="retry-id"))
@@ -181,8 +182,8 @@ class LegacyLocalReplyQueueTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch.object(wechat_app, "_get_access_token", side_effect=get_token),
-            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_BASE_SECONDS", 0.01, create=True),
-            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_MAX_SECONDS", 0.02, create=True),
+            patch.object(cloud_queue, "_LOCAL_REPLY_RETRY_BASE_SECONDS", 0.01, create=True),
+            patch.object(cloud_queue, "_LOCAL_REPLY_RETRY_MAX_SECONDS", 0.02, create=True),
         ):
             async with wechat_app._lifespan(wechat_app.app):
                 await self._post_ok(_message_xml("text", reader="pending-reader", message_id="pending-id"))
@@ -202,8 +203,8 @@ class LegacyLocalReplyQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_send_is_not_retried_in_process(self):
         self.send_error = TimeoutError("synthetic send with unknown outcome")
         with (
-            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_BASE_SECONDS", 0.01, create=True),
-            patch.object(wechat_app, "_LOCAL_REPLY_RETRY_MAX_SECONDS", 0.01, create=True),
+            patch.object(cloud_queue, "_LOCAL_REPLY_RETRY_BASE_SECONDS", 0.01, create=True),
+            patch.object(cloud_queue, "_LOCAL_REPLY_RETRY_MAX_SECONDS", 0.01, create=True),
         ):
             async with wechat_app._lifespan(wechat_app.app):
                 await self._post_ok(_message_xml("text", reader="unknown-reader", message_id="unknown-id"))
@@ -247,7 +248,7 @@ class LegacyLocalReplyQueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_message_id_dedup_and_receipt_retention_keep_pending(self):
         async with wechat_app._lifespan(wechat_app.app):
-            with patch.object(wechat_app, "_LOCAL_REPLY_MAX_RECEIPTS", 2):
+            with patch.object(cloud_queue, "_LOCAL_REPLY_MAX_RECEIPTS", 2):
                 failed, token_failure = self._pre_send_failure()
                 with token_failure:
                     await self._post_ok(_message_xml("text", reader="pending-reader", message_id="pending-id"))

@@ -5,9 +5,9 @@ import time
 import unittest
 import xml.etree.ElementTree as ET
 from urllib.parse import urlencode
-import app as wechat_app
 
 os.environ["WECHAT_TOKEN"] = "test-only-token"
+import app as wechat_app
 
 _TOKEN = "test-only-token"
 

@@ -9,7 +9,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPSHandler
 from urllib.response import addinfourl
-import app as wechat_app
 
 from tests._app_fixtures import (
     _CallbackDashboardTestsSupport,
@@ -17,6 +16,7 @@ from tests._app_fixtures import (
     _message_xml,
     _signed_query,
     )
+import app as wechat_app
 
 class CallbackDashboardTestsCloudForwarding(_CallbackDashboardTestsSupport):
     def test_cloud_callback_forwards_text_and_skips_rag_when_auto_reply_disabled(self):

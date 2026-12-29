@@ -7,7 +7,6 @@ import unittest
 from types import ModuleType
 from unittest.mock import AsyncMock, patch
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-import app as wechat_app
 
 from tests._app_fixtures import (
     _ASGIClient,
@@ -15,6 +14,7 @@ from tests._app_fixtures import (
     _message_xml,
     _signed_query,
     )
+import app as wechat_app
 
 class CallbackDashboardTests(_CallbackDashboardTestsSupport):
     def test_dashboard_has_valid_message_section(self):

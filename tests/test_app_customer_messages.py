@@ -2,13 +2,13 @@ import json
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
-import app as wechat_app
 
 from tests._app_fixtures import (
     _CallbackDashboardTestsSupport,
     _message_xml,
     _signed_query,
     )
+import app as wechat_app
 
 class CallbackDashboardTestsCustomerMessages(_CallbackDashboardTestsSupport):
     def test_customer_message_is_bounded_in_utf8_and_keeps_citations(self):

@@ -2,13 +2,13 @@ import json
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
-import app as wechat_app
 
 from tests._app_fixtures import (
     _CallbackDashboardTestsSupport,
     _message_xml,
     _signed_query,
     )
+import app as wechat_app
 
 class CallbackDashboardTestsCallbackValidation(_CallbackDashboardTestsSupport):
     def test_non_text_event_returns_success_without_sending(self):
