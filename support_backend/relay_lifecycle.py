@@ -20,7 +20,7 @@ from support_backend import (
     SupportStore,
 )
 from support_backend.asset_restore import recover_asset_restore
-from support_backend.assets_migration import migrate_runtime_assets, resolve_active_presets_dirs
+from support_backend.assets_migration import resolve_active_presets_dirs
 from support_backend.filter_rules import FilterRuleCatalog
 from support_backend.knowledge import Tier2KnowledgeResponder, recover_tier2_index
 from support_backend.llm_client import UnifiedModelRouter
@@ -107,6 +107,8 @@ class RelayLifecycleSettings:
 @dataclass(frozen=True)
 class RelayLifecycleHooks:
     relay_event_store_cls: type[RelayEventStoreCore]
+    support_store_cls: Callable[..., SupportStore]
+    migrate_runtime_assets: Callable[..., dict[str, Any]]
     direct_client: WeChatDirectClient = field(repr=False)
     build_support_pipeline_kwargs: Callable[..., dict[str, Any]]
     build_support_store_kwargs: Callable[..., dict[str, Any]]
@@ -160,7 +162,7 @@ async def lifespan(
         )
         application.state.staff_feedback_media_store = staff_feedback_media_store
         max_wait_seconds = max(settings.support.max_wait_seconds, settings.support.quiet_seconds)
-        support_store = SupportStore(
+        support_store = hooks.support_store_cls(
             db_path,
             **hooks.build_support_store_kwargs(
                 max_wait_seconds=max_wait_seconds,
@@ -264,7 +266,7 @@ async def lifespan(
         )
 
         try:
-            migration_report = migrate_runtime_assets(
+            migration_report = hooks.migrate_runtime_assets(
                 runtime_root=db_path.parent,
                 static_corpus_dir=corpus_dir,
                 dynamic_corpus_dir=dynamic_corpus_dir,

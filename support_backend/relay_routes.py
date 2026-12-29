@@ -15,8 +15,8 @@ from support_backend import ArticleArchiveStore, SupportPipeline
 from support_backend.articles import ArticleArchiveError
 from support_backend.relay_client import WeChatCredentialsMissingError, WeChatTransportError
 from support_backend.relay_event_store import RelayEventStoreCore
-from support_backend.runtime_logs import log_debug, log_error, log_info, log_warning
-from support_backend.shared import mask_reader_id, safe_token as _safe_token, wechat_delivery_reason
+from support_backend.runtime_logs import log_debug, log_error, log_info, log_warning, mask_reader_id
+from support_backend.shared import safe_token as _safe_token, wechat_delivery_reason
 
 MAX_WECHAT_ENVELOPE_BYTES = 2 * 1024 * 1024
 MAX_TEST_REPLY_CHARS = 2000
@@ -41,20 +41,6 @@ class RelayRouteHooks:
     _run_direct_echo: Callable[[int, str, str], Awaitable[None]]
     _verify_bearer_token: Callable[..., None]
     _verify_cloud_headers: Callable[[dict[str, Any]], None]
-
-
-_route_hooks: RelayRouteHooks | None = None
-
-
-def configure_hooks(hooks: RelayRouteHooks) -> None:
-    global _route_hooks
-    _route_hooks = hooks
-
-
-def get_hooks() -> RelayRouteHooks:
-    if _route_hooks is None:
-        raise RuntimeError("relay route hooks were not configured")
-    return _route_hooks
 
 
 async def run_direct_echo(

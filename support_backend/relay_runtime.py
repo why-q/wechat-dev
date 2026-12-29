@@ -16,19 +16,8 @@ def effective_admin_token(admin_token: str, auth_token: str) -> str:
     return admin_token.strip() or auth_token
 
 
-def verify_bearer_token(
-    request: Request,
-    *,
-    scope: str,
-    auth_token: str,
-    ingest_token: str,
-    admin_token: str,
-) -> None:
-    expected = (
-        effective_ingest_token(ingest_token, auth_token)
-        if scope == "ingest"
-        else effective_admin_token(admin_token, auth_token)
-    )
+def verify_bearer_token(request: Request, *, expected_token: str) -> None:
+    expected = expected_token
     if not expected:
         raise HTTPException(503, "relay authentication is not configured")
     scheme, separator, supplied = request.headers.get("authorization", "").partition(" ")
@@ -193,19 +182,3 @@ def require_support_pipeline(application: FastAPI, *, pipeline_cls: type[Any]) -
     return pipeline
 
 
-def require_authed_pipeline(
-    request: Request,
-    *,
-    pipeline_cls: type[Any],
-    auth_token: str,
-    ingest_token: str,
-    admin_token: str,
-) -> Any:
-    verify_bearer_token(
-        request,
-        scope="admin",
-        auth_token=auth_token,
-        ingest_token=ingest_token,
-        admin_token=admin_token,
-    )
-    return require_support_pipeline(request.app, pipeline_cls=pipeline_cls)

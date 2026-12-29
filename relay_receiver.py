@@ -37,11 +37,14 @@ from support_backend import (
     DEFAULT_ROUTE_FEEDBACK_MIN_CONFIDENCE,
     DEFAULT_ROUTE_PRESET_MIN_CONFIDENCE,
     DEFAULT_TOP_K,
+    ServiceMonitor as ServiceMonitor,
     SupportPipeline,
+    SupportResponder as SupportResponder,
     SupportStore,
 )
 
 from support_backend.dashboard import router as _dashboard_router
+from support_backend.assets_migration import migrate_runtime_assets
 from support_backend.learned_rules import DEFAULT_LEARN_AUTO_MIN_READERS
 from support_backend.media import (
     DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
@@ -72,7 +75,9 @@ import support_backend.relay_client as _relay_client
 from support_backend.relay_client import (
     RelayClientDependencies as _RelayClientDependencies,
     RelayClientSettings as _RelayClientSettings,
+    WeChatCredentialsMissingError as WeChatCredentialsMissingError,
     WeChatDirectClient as _WeChatDirectClientCore,
+    WeChatTransportError as WeChatTransportError,
 )
 
 
@@ -352,13 +357,8 @@ def _effective_admin_token() -> str:
 
 
 def _verify_bearer_token(request: Request, *, scope: str = "admin") -> None:
-    _relay_runtime.verify_bearer_token(
-        request,
-        scope=scope,
-        auth_token=_AUTH_TOKEN,
-        ingest_token=_INGEST_TOKEN,
-        admin_token=_ADMIN_TOKEN,
-    )
+    expected = _effective_ingest_token() if scope == "ingest" else _effective_admin_token()
+    _relay_runtime.verify_bearer_token(request, expected_token=expected)
 
 
 def _get_store(application: FastAPI) -> RelayEventStore:
@@ -459,13 +459,8 @@ def _require_support_pipeline(application: FastAPI) -> SupportPipeline:
 
 
 def _require_authed_pipeline(request: Request) -> SupportPipeline:
-    return _relay_runtime.require_authed_pipeline(
-        request,
-        pipeline_cls=SupportPipeline,
-        auth_token=_AUTH_TOKEN,
-        ingest_token=_INGEST_TOKEN,
-        admin_token=_ADMIN_TOKEN,
-    )
+    _verify_bearer_token(request, scope="admin")
+    return _relay_runtime.require_support_pipeline(request.app, pipeline_cls=SupportPipeline)
 
 
 async def _run_direct_echo(seq: int, to_user: str, text: str) -> None:
@@ -546,6 +541,8 @@ def _relay_lifecycle_settings() -> _RelayLifecycleSettings:
 def _relay_lifecycle_hooks() -> _RelayLifecycleHooks:
     return _RelayLifecycleHooks(
         relay_event_store_cls=RelayEventStore,
+        support_store_cls=SupportStore,
+        migrate_runtime_assets=migrate_runtime_assets,
         direct_client=_DIRECT_CLIENT,
         build_support_pipeline_kwargs=_build_support_pipeline_kwargs,
         build_support_store_kwargs=_build_support_store_kwargs,
@@ -619,27 +616,29 @@ def _verify_cloud_headers(payload: dict[str, Any]) -> None:
     )
 
 
-_relay_routes.configure_hooks(
-    _RelayRouteHooks(
-        cloud_echo_text=lambda: _CLOUD_ECHO_TEXT,
-        direct_echo_text=lambda: _DIRECT_ECHO_TEXT,
-        send_text=lambda to_user, text: _DIRECT_CLIENT.send_text(to_user, text),
-        _get_article_store=lambda application: _get_article_store(application),
-        _get_store=lambda application: _get_store(application),
-        _get_support_pipeline=lambda application: _get_support_pipeline(application),
-        _read_json_object=lambda request, **kwargs: _read_json_object(request, **kwargs),
-        _require_authed_pipeline=lambda request: _require_authed_pipeline(request),
-        _require_support_pipeline=lambda application: _require_support_pipeline(application),
-        _run_direct_echo=lambda seq, to_user, text: _run_direct_echo(seq, to_user, text),
-        _verify_bearer_token=lambda request, **kwargs: _verify_bearer_token(request, **kwargs),
-        _verify_cloud_headers=lambda payload: _verify_cloud_headers(payload),
-    )
+async def _run_direct_echo_hook(seq: int, to_user: str, text: str) -> None:
+    await _run_direct_echo(seq, to_user, text)
+
+
+_ROUTE_HOOKS = _RelayRouteHooks(
+    cloud_echo_text=lambda: _CLOUD_ECHO_TEXT,
+    direct_echo_text=lambda: _DIRECT_ECHO_TEXT,
+    send_text=lambda to_user, text: _DIRECT_CLIENT.send_text(to_user, text),
+    _get_article_store=lambda application: _get_article_store(application),
+    _get_store=lambda application: _get_store(application),
+    _get_support_pipeline=lambda application: _get_support_pipeline(application),
+    _read_json_object=lambda request, **kwargs: _read_json_object(request, **kwargs),
+    _require_authed_pipeline=lambda request: _require_authed_pipeline(request),
+    _require_support_pipeline=lambda application: _require_support_pipeline(application),
+    _run_direct_echo=_run_direct_echo_hook,
+    _verify_bearer_token=lambda request, **kwargs: _verify_bearer_token(request, **kwargs),
+    _verify_cloud_headers=lambda payload: _verify_cloud_headers(payload),
 )
 
 
 @app.post("/relay/heartbeat", status_code=204, response_class=Response)
 async def receive_cloud_heartbeat(request: Request) -> Response:
-    return await _relay_routes.receive_cloud_heartbeat(_relay_routes.get_hooks(), request)
+    return await _relay_routes.receive_cloud_heartbeat(_ROUTE_HOOKS, request)
 
 
 @app.post("/relay/wechat", response_class=JSONResponse)
@@ -647,7 +646,7 @@ async def receive_forwarded_wechat(
     request: Request, background_tasks: BackgroundTasks
 ) -> JSONResponse:
     return await _relay_routes.receive_forwarded_wechat(
-        _relay_routes.get_hooks(), request, background_tasks
+        _ROUTE_HOOKS, request, background_tasks
     )
 
 
@@ -656,17 +655,17 @@ async def list_forwarded_events(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
 ) -> JSONResponse:
-    return await _relay_routes.list_forwarded_events(_relay_routes.get_hooks(), request, limit)
+    return await _relay_routes.list_forwarded_events(_ROUTE_HOOKS, request, limit)
 
 
 @app.post("/relay/send-test", response_class=JSONResponse)
 async def send_test_reply(request: Request) -> JSONResponse:
-    return await _relay_routes.send_test_reply(_relay_routes.get_hooks(), request)
+    return await _relay_routes.send_test_reply(_ROUTE_HOOKS, request)
 
 
 @app.get("/relay/support/overview", response_class=JSONResponse)
 async def support_overview(request: Request) -> JSONResponse:
-    return await _relay_routes.support_overview(_relay_routes.get_hooks(), request)
+    return await _relay_routes.support_overview(_ROUTE_HOOKS, request)
 
 
 @app.get("/relay/support/allowlist", response_class=JSONResponse)
@@ -674,17 +673,17 @@ async def list_support_allowlist(
     request: Request,
     limit: int = Query(default=200, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_allowlist(_relay_routes.get_hooks(), request, limit)
+    return await _relay_routes.list_support_allowlist(_ROUTE_HOOKS, request, limit)
 
 
 @app.post("/relay/support/allowlist/remove", response_class=JSONResponse)
 async def remove_support_allowlist(request: Request) -> JSONResponse:
-    return await _relay_routes.remove_support_allowlist(_relay_routes.get_hooks(), request)
+    return await _relay_routes.remove_support_allowlist(_ROUTE_HOOKS, request)
 
 
 @app.post("/relay/support/allowlist/clear", response_class=JSONResponse)
 async def clear_support_allowlist(request: Request) -> JSONResponse:
-    return await _relay_routes.clear_support_allowlist(_relay_routes.get_hooks(), request)
+    return await _relay_routes.clear_support_allowlist(_ROUTE_HOOKS, request)
 
 
 @app.get("/relay/support/events", response_class=JSONResponse)
@@ -694,7 +693,7 @@ async def list_support_events(
     category: str | None = Query(default=None),
 ) -> JSONResponse:
     return await _relay_routes.list_support_events(
-        _relay_routes.get_hooks(), request, limit, category
+        _ROUTE_HOOKS, request, limit, category
     )
 
 
@@ -705,7 +704,7 @@ async def list_support_batches(
     status: str | None = Query(default=None),
 ) -> JSONResponse:
     return await _relay_routes.list_support_batches(
-        _relay_routes.get_hooks(), request, limit, status
+        _ROUTE_HOOKS, request, limit, status
     )
 
 
@@ -714,7 +713,7 @@ async def list_support_feedbacks(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_feedbacks(_relay_routes.get_hooks(), request, limit)
+    return await _relay_routes.list_support_feedbacks(_ROUTE_HOOKS, request, limit)
 
 
 @app.get("/relay/support/cases", response_class=JSONResponse)
@@ -725,18 +724,18 @@ async def list_support_cases(
     cursor: str | None = Query(default=None, max_length=80),
 ) -> JSONResponse:
     return await _relay_routes.list_support_cases(
-        _relay_routes.get_hooks(), request, limit, status, cursor
+        _ROUTE_HOOKS, request, limit, status, cursor
     )
 
 
 @app.post("/relay/support/cases", response_class=JSONResponse)
 async def create_support_case(request: Request) -> JSONResponse:
-    return await _relay_routes.create_support_case(_relay_routes.get_hooks(), request)
+    return await _relay_routes.create_support_case(_ROUTE_HOOKS, request)
 
 
 @app.post("/relay/support/cases/{case_id}/close", response_class=JSONResponse)
 async def close_support_case(request: Request, case_id: int) -> JSONResponse:
-    return await _relay_routes.close_support_case(_relay_routes.get_hooks(), request, case_id)
+    return await _relay_routes.close_support_case(_ROUTE_HOOKS, request, case_id)
 
 
 @app.get("/relay/support/replies", response_class=JSONResponse)
@@ -744,17 +743,17 @@ async def list_support_replies(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_replies(_relay_routes.get_hooks(), request, limit)
+    return await _relay_routes.list_support_replies(_ROUTE_HOOKS, request, limit)
 
 
 @app.post("/relay/support/flush-due", response_class=JSONResponse)
 async def flush_due_support_batches(request: Request) -> JSONResponse:
-    return await _relay_routes.flush_due_support_batches(_relay_routes.get_hooks(), request)
+    return await _relay_routes.flush_due_support_batches(_ROUTE_HOOKS, request)
 
 
 @app.post("/relay/support/purge-expired", response_class=JSONResponse)
 async def purge_expired_support_events(request: Request) -> JSONResponse:
-    return await _relay_routes.purge_expired_support_events(_relay_routes.get_hooks(), request)
+    return await _relay_routes.purge_expired_support_events(_ROUTE_HOOKS, request)
 
 
 @app.get("/relay/support/triage-runs", response_class=JSONResponse)
@@ -762,7 +761,7 @@ async def list_support_triage_runs(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_triage_runs(_relay_routes.get_hooks(), request, limit)
+    return await _relay_routes.list_support_triage_runs(_ROUTE_HOOKS, request, limit)
 
 
 @app.get("/relay/articles", response_class=JSONResponse)
@@ -772,10 +771,10 @@ async def list_archived_articles(
     include_empty: bool = Query(default=True),
 ) -> JSONResponse:
     return await _relay_routes.list_archived_articles(
-        _relay_routes.get_hooks(), request, limit, include_empty
+        _ROUTE_HOOKS, request, limit, include_empty
     )
 
 
 @app.get("/relay/support/presets", response_class=JSONResponse)
 async def list_support_presets(request: Request) -> JSONResponse:
-    return await _relay_routes.list_support_presets(_relay_routes.get_hooks(), request)
+    return await _relay_routes.list_support_presets(_ROUTE_HOOKS, request)
