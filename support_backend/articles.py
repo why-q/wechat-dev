@@ -23,7 +23,7 @@ from typing import Any
 from uuid import uuid4
 
 
-from .knowledge import _open_corpus_directory
+from .knowledge_corpus import _open_corpus_directory
 from .shared import _append_rotating_jsonl, atomic_write_text
 
 from ._article_content import (

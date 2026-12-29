@@ -240,7 +240,7 @@ class TestTier2ModelRouterIntegration(unittest.TestCase):
             fake_index = MagicMock()
             fake_index.as_retriever.return_value = _FakeRetriever([])
             with (
-                patch("support_backend.knowledge._configure_nltk_if_present"),
+                patch("support_backend.knowledge_config._configure_nltk_if_present"),
                 patch(
                     "llama_index.embeddings.openai_like.OpenAILikeEmbedding",
                     side_effect=AssertionError("ModelRouter path must use router BaseEmbedding adapter"),

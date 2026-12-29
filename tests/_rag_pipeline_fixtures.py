@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from fastapi import FastAPI
-from support_backend import rag_pipeline
+from support_backend import knowledge_config, knowledge_index, rag_pipeline
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
 from support_backend.knowledge import list_tier2_source_files
@@ -30,20 +30,20 @@ def _tier2_index_process(mode, corpus_dir, index_dir, lock_attempted, ready, res
             **kwargs,
         )
 
-    original_flock = knowledge.fcntl.flock
+    original_flock = knowledge_index.fcntl.flock
 
     def signal_flock(fd, operation):
-        if lock_attempted is not None and operation == knowledge.fcntl.LOCK_EX:
+        if lock_attempted is not None and operation == knowledge_index.fcntl.LOCK_EX:
             lock_attempted.set()
         return original_flock(fd, operation)
 
     try:
         with (
-            patch.object(knowledge, "_configure_nltk_if_present"),
-            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
-            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(knowledge_config, "_configure_nltk_if_present"),
+            patch.object(knowledge_config, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge_config, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
             patch.object(Settings, "_embed_model", None),
-            patch.object(knowledge.fcntl, "flock", signal_flock),
+            patch.object(knowledge_index.fcntl, "flock", signal_flock),
         ):
             if mode == "rollback":
                 def reject_reload(_index_dir):
@@ -116,9 +116,9 @@ class _RagPromotionPipelineTestsSupport(unittest.TestCase):
         from support_backend import knowledge
 
         with (
-            patch.object(knowledge, "_configure_nltk_if_present"),
-            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
-            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(knowledge_config, "_configure_nltk_if_present"),
+            patch.object(knowledge_config, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge_config, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
             patch.object(Settings, "_embed_model", None),
         ):
             knowledge.build_tier2_index(corpus_dir=corpus_dir, index_dir=index_dir)

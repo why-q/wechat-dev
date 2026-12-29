@@ -15,7 +15,7 @@ from tests._step3_responder_fixtures import (
 class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeBootstrap(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_knowledge_build_and_reload_use_model_router_embedding_and_url_validation(self):
         from unittest.mock import MagicMock
-        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder, build_tier2_index, load_knowledge_api_config
+        from support_backend.knowledge import build_tier2_index, load_knowledge_api_config
         from support_backend.llm_client import UnifiedModelRouter
         from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING
 
@@ -83,7 +83,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeBootstrap(_PipelineFilt
             return idx
 
         with (
-            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("support_backend.knowledge_config._configure_nltk_if_present"),
             patch("llama_index.core.VectorStoreIndex", side_effect=fake_vector_index),
         ):
             docs_n, chunks_n = build_tier2_index(
@@ -107,7 +107,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeBootstrap(_PipelineFilt
             return idx
 
         with (
-            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("support_backend.knowledge_config._configure_nltk_if_present"),
             patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
             patch("llama_index.core.load_index_from_storage", side_effect=fake_load_index),
         ):

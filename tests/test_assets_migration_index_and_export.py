@@ -8,7 +8,7 @@ from pathlib import Path
 import stat
 import unittest
 from unittest.mock import patch
-from support_backend import knowledge
+from support_backend import knowledge, knowledge_config
 from support_backend.assets_migration import export_runtime_assets, migrate_runtime_assets
 from support_backend.knowledge import list_tier2_source_files
 from support_backend.rag_pipeline import RagPromotionManager
@@ -44,9 +44,9 @@ class AssetsMigrationTestsIndexAndExport(_AssetsMigrationTestsSupport):
         with (
             patch.dict(os.environ, {"RAG_NLTK_DATA_DIR": str(self.root / "nltk_data")}, clear=True),
             patch.object(nltk_data, "path", nltk_data.path.copy()),
-            patch.object(knowledge, "_configure_nltk_if_present"),
-            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
-            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(knowledge_config, "_configure_nltk_if_present"),
+            patch.object(knowledge_config, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge_config, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
             redirect_stdout(StringIO()),
         ):
             self.assertEqual(indexed_files("--corpus", str(self.static_corpus)), {deleted, other_seed})

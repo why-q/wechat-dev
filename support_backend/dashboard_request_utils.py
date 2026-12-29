@@ -55,7 +55,7 @@ from .dashboard_page_support import (
     _parse_positive_page,
 )
 from .dashboard_csp import _SECURITY_HEADERS
-from .knowledge import _is_explicit_file_config_active
+from .knowledge_config import _is_explicit_file_config_active
 from .dashboard_security import (
     _normalize_https_origin,
     _responder_from_request,

@@ -20,7 +20,7 @@ from llama_index.core import Settings
 from llama_index.core.embeddings import MockEmbedding
 
 import relay_receiver
-from support_backend import knowledge, rag_pipeline
+from support_backend import knowledge, knowledge_config, rag_pipeline
 from support_backend.asset_restore import stage_asset_restore
 from support_backend.dashboard import create_dashboard_router
 from support_backend.dashboard_backup import build_history_backup_zip
@@ -75,11 +75,11 @@ class CorpusRestoreIndexResumeTests(unittest.IsolatedAsyncioTestCase):
             _APP_SECRET="",
         ))
         self.enterContext(patch.dict(os.environ, {"SUPPORT_SEED_ASSETS_DIR": str(self.root / "empty-seed")}, clear=True))
-        self.enterContext(patch.object(knowledge, "_configure_nltk_if_present"))
+        self.enterContext(patch.object(knowledge_config, "_configure_nltk_if_present"))
         self.enterContext(patch.object(
-            knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", ""),
+            knowledge_config, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", ""),
         ))
-        self.enterContext(patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)))
+        self.enterContext(patch.object(knowledge_config, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)))
         self.enterContext(patch.object(Settings, "_embed_model", None))
         with SupportStore(self.root / "archive-source.sqlite") as source:
             source.export_sqlite_backup(self.archive_db)

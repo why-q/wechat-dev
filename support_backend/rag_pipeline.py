@@ -56,14 +56,8 @@ from .dashboard_rag import (
     read_corpus_markdown_file,
 )
 from .db import SupportStore
-from .knowledge import (
-    KnowledgeError,
-    _INDEX_RESTORE_GENERATION_FILE,
-    _open_corpus_directory,
-    _open_corpus_file,
-    build_tier2_index,
-    tier2_index_restore_generation,
-)
+from .knowledge_corpus import KnowledgeError, _open_corpus_directory, _open_corpus_file
+from .knowledge_index import _INDEX_RESTORE_GENERATION_FILE, build_tier2_index, tier2_index_restore_generation
 from .preset_workflow import generate_preset_proposal
 from .presets import PresetCatalog, split_frontmatter
 from .runtime_logs import format_exception_detail, log_error, log_info

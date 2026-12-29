@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from support_backend.knowledge import _open_corpus_directory
+from support_backend.knowledge_corpus import _open_corpus_directory
 from support_backend.shared import (
     SSRFBlockedError,
     _append_rotating_jsonl,

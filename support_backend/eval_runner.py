@@ -28,13 +28,15 @@ from .knowledge import (
     DEFAULT_TOP_K,
     KnowledgeError,
     Tier2KnowledgeResponder,
+)
+from .knowledge_config import (
     _allow_private_from_env,
     _build_embed_model,
     _configure_nltk_if_present,
     _is_explicit_file_config_active,
-    _read_tier2_index,
     _resolve_knowledge_config,
 )
+from .knowledge_index import _read_tier2_index
 from .llm_client import UnifiedModelRouter
 from .model_config import SLOT_EVAL_JUDGE, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 from .policies import PolicyCatalog

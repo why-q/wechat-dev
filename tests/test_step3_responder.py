@@ -82,7 +82,7 @@ class PresetsAndKnowledgeTests(unittest.TestCase):
                 swapped.symlink_to(outside)
                 return files
 
-            with patch("support_backend.knowledge.list_tier2_source_files", side_effect=swap_after_discovery):
+            with patch("support_backend.knowledge_corpus.list_tier2_source_files", side_effect=swap_after_discovery):
                 chunks = build_chunks_from_corpus(corpus, dynamic_corpus_dir=dynamic)
             self.assertEqual({chunk.file_name for chunk in chunks}, {public.name})
             self.assertIn("public opening hours", chunks[0].text)

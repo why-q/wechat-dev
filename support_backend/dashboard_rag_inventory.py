@@ -24,7 +24,7 @@ from .filter_rules import (
     FilterRuleCatalog,
     REQUIRED_SYSTEM_FILTER_RULE_IDS,
 )
-from .knowledge import _chunk_sections_pure_python
+from .knowledge_corpus import _chunk_sections_pure_python
 from .policies import PolicyCatalog
 from .presets import (
     PresetCatalog,

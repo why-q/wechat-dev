@@ -129,7 +129,7 @@ class RelayReceiverTestsLifespanRecovery(_RelayReceiverTestsSupport):
         from llama_index.core import Settings
         from llama_index.core.embeddings import MockEmbedding
 
-        from support_backend import knowledge, rag_pipeline
+        from support_backend import knowledge, knowledge_config, rag_pipeline
 
         root = Path(self.tmpdir.name) / "recovery"
         corpus_dir = root / "sources"
@@ -142,9 +142,9 @@ class RelayReceiverTestsLifespanRecovery(_RelayReceiverTestsSupport):
         (baseline_dir / "docstore.json").write_text("{}", encoding="utf-8")
 
         with (
-            patch.object(knowledge, "_configure_nltk_if_present"),
-            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
-            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(knowledge_config, "_configure_nltk_if_present"),
+            patch.object(knowledge_config, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge_config, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
             patch.object(Settings, "_embed_model", None),
         ):
             knowledge.build_tier2_index(corpus_dir=corpus_dir, index_dir=runtime_dir)
@@ -156,7 +156,7 @@ class RelayReceiverTestsLifespanRecovery(_RelayReceiverTestsSupport):
                     from pathlib import Path
                     from unittest.mock import patch
                     from llama_index.core.embeddings import MockEmbedding
-                    from support_backend import knowledge
+                    from support_backend import knowledge, knowledge_config
 
                     corpus, target = map(Path, sys.argv[1:])
                     rename = Path.rename
@@ -167,9 +167,9 @@ class RelayReceiverTestsLifespanRecovery(_RelayReceiverTestsSupport):
                         return rename(src, dest)
 
                     with (
-                        patch.object(knowledge, '_configure_nltk_if_present'),
-                        patch.object(knowledge, '_resolve_knowledge_config', return_value=knowledge.KnowledgeApiConfig('', '', '')),
-                        patch.object(knowledge, '_build_embed_model', return_value=MockEmbedding(embed_dim=3)),
+                        patch.object(knowledge_config, '_configure_nltk_if_present'),
+                        patch.object(knowledge_config, '_resolve_knowledge_config', return_value=knowledge.KnowledgeApiConfig('', '', '')),
+                        patch.object(knowledge_config, '_build_embed_model', return_value=MockEmbedding(embed_dim=3)),
                         patch.object(Path, 'rename', interrupt_publish),
                     ):
                         knowledge.build_tier2_index(corpus_dir=corpus, index_dir=target)

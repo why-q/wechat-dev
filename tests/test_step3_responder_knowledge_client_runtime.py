@@ -16,7 +16,7 @@ from tests._step3_responder_fixtures import (
 
 class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_rag_embedding_mirror_failover_across_index_build_live_query_and_ssrf_guard(self):
-        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder, build_tier2_index
+        from support_backend.knowledge import build_tier2_index
         from support_backend.llm_client import UnifiedModelRouter
         from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 
@@ -158,7 +158,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_Pipeline
     def test_tier2_query_concurrent_embeddings_nonblocking_reload_and_safe_swap(self):
         from concurrent.futures import ThreadPoolExecutor
         from types import SimpleNamespace
-        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder, build_tier2_index
+        from support_backend.knowledge import build_tier2_index
         from support_backend.llm_client import ModelRouterError, UnifiedModelRouter
         from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 
@@ -357,7 +357,6 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_Pipeline
 
     def test_tier2_query_drops_empty_markdown_link_and_non_finite_scores(self):
         from types import SimpleNamespace
-        from support_backend.knowledge import Tier2KnowledgeResponder
 
         class _StubNode:
             def __init__(self, title: str, body: str) -> None:
@@ -419,7 +418,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_Pipeline
                 SimpleNamespace(node=_StubNode("NegInf文档", "负无穷"), score=float("-inf")),
             ]
         )
-        with patch("support_backend.knowledge.log_debug", side_effect=_capture_debug):
+        with patch("support_backend.knowledge_responder.log_debug", side_effect=_capture_debug):
             res_all_bad = t2.query("测试非有限分数")
         self.assertEqual(res_all_bad.outcome, "unsupported")
         self.assertEqual(len(logged_details), 1)
@@ -458,7 +457,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_Pipeline
             ]
         )
         logged_details.clear()
-        with patch("support_backend.knowledge.log_debug", side_effect=_capture_debug):
+        with patch("support_backend.knowledge_responder.log_debug", side_effect=_capture_debug):
             res_mixed = t2.query("测试混合分数")
         self.assertEqual(res_mixed.outcome, "answered")
         self.assertEqual(logged_details[0]["passed_count"], 1)
@@ -472,7 +471,8 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_Pipeline
     def test_legacy_knowledge_clients_use_ssrf_safe_no_redirect_httpx_and_close(self):
         from unittest.mock import MagicMock
         import httpx
-        from support_backend.knowledge import KnowledgeApiConfig, Tier2KnowledgeResponder, _build_embed_model
+        from support_backend.knowledge import KnowledgeApiConfig
+        from support_backend.knowledge_config import _build_embed_model
         from support_backend.shared import SSRFBlockedError
 
         redirect_hits: list[str] = []
@@ -548,7 +548,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_Pipeline
         fake_index = MagicMock()
         fake_index.as_retriever.return_value = MagicMock()
         with (
-            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("support_backend.knowledge_config._configure_nltk_if_present"),
             patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
             patch("llama_index.core.load_index_from_storage", return_value=fake_index),
         ):
@@ -567,7 +567,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_Pipeline
 
     def test_prepare_nltk_data_cache_populates_empty_or_partial_dir_and_rejects_symlink_or_unowned(self):
         import stat
-        from support_backend.knowledge import KnowledgeError, _prepare_nltk_data_cache
+        from support_backend.knowledge_config import _prepare_nltk_data_cache
 
         root = Path(self.tmpdir.name) / "nltk_cases"
         root.mkdir()
@@ -609,7 +609,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_Pipeline
         # 4) Existing directory whose st_uid != os.geteuid() MUST be rejected with nltk_cache_unowned.
         unowned_dir = root / "unowned_empty"
         unowned_dir.mkdir(mode=0o700)
-        with patch("support_backend.knowledge.os.geteuid", return_value=os.geteuid() + 1):
+        with patch("support_backend.knowledge_config.os.geteuid", return_value=os.geteuid() + 1):
             with self.assertRaises(KnowledgeError) as ctx_uid:
                 _prepare_nltk_data_cache(unowned_dir)
         self.assertEqual(ctx_uid.exception.code, "nltk_cache_unowned")

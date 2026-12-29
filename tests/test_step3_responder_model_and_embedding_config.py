@@ -21,7 +21,6 @@ class PipelineFiltersAndKnowledgeRegressionTestsModelAndEmbeddingConfig(_Pipelin
     def test_knowledge_query_rotates_embedding_key_reload_propagates_invalid_url_and_cold_reload_thresholds(self):
         from unittest.mock import MagicMock
         from llama_index.core.embeddings import MockEmbedding
-        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder
         from support_backend.llm_client import UnifiedModelRouter
         from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 
@@ -84,7 +83,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsModelAndEmbeddingConfig(_Pipelin
             return idx
 
         with (
-            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("support_backend.knowledge_config._configure_nltk_if_present"),
             patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
             patch("llama_index.core.load_index_from_storage", side_effect=fake_load_index),
         ):
@@ -164,7 +163,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsModelAndEmbeddingConfig(_Pipelin
     def test_disabled_models_json_embedding_blocks_env_fallback_and_clears_stale_client(self):
         from unittest.mock import MagicMock
         from llama_index.core.embeddings import MockEmbedding
-        from support_backend.knowledge import KnowledgeError, Tier2KnowledgeResponder, build_tier2_index
+        from support_backend.knowledge import build_tier2_index
         from support_backend.llm_client import UnifiedModelRouter
         from support_backend.model_config import ModelRegistry, SLOT_RAG_EMBEDDING, SLOT_TIER2_RAG_CHAT
 
@@ -238,7 +237,7 @@ class PipelineFiltersAndKnowledgeRegressionTestsModelAndEmbeddingConfig(_Pipelin
             return idx
 
         with (
-            patch("support_backend.knowledge._configure_nltk_if_present"),
+            patch("support_backend.knowledge_config._configure_nltk_if_present"),
             patch("llama_index.core.StorageContext.from_defaults", return_value=MagicMock()),
             patch("llama_index.core.load_index_from_storage", side_effect=fake_load_index),
         ):

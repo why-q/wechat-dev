@@ -4,6 +4,7 @@ import multiprocessing
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from support_backend import knowledge_config
 from support_backend.rag_pipeline import RagPromotionManager
 
 from tests._rag_pipeline_fixtures import (
@@ -52,8 +53,8 @@ class RagPromotionPipelineTestsIndexRecovery(_RagPromotionPipelineTestsSupport):
             staged_dir=self.staged_dir,
         )
         with (
-            patch("support_backend.knowledge._resolve_knowledge_config", return_value=KnowledgeApiConfig("", "", "")),
-            patch("support_backend.knowledge._build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch("support_backend.knowledge_config._resolve_knowledge_config", return_value=KnowledgeApiConfig("", "", "")),
+            patch("support_backend.knowledge_config._build_embed_model", return_value=MockEmbedding(embed_dim=3)),
             patch.object(Settings, "_embed_model", None),
         ):
             self.assertEqual(manager.trigger_index_rebuild(synchronous=True).state, "succeeded")
@@ -85,16 +86,16 @@ class RagPromotionPipelineTestsIndexRecovery(_RagPromotionPipelineTestsSupport):
         backup = target.with_name(f".{target.name}.index-prev")
         build_kwargs = {"corpus_dir": self.corpus_dir, "index_dir": target}
         with (
-            patch.object(knowledge, "_configure_nltk_if_present"),
-            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
-            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(knowledge_config, "_configure_nltk_if_present"),
+            patch.object(knowledge_config, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge_config, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
             patch.object(Settings, "_embed_model", None),
         ):
             knowledge.build_tier2_index(**build_kwargs)
             target.rename(backup)
             config_error = knowledge.KnowledgeError("rag_config_missing", "缺少 Embedding 配置")
             with (
-                patch.object(knowledge, "_resolve_knowledge_config", side_effect=config_error),
+                patch.object(knowledge_config, "_resolve_knowledge_config", side_effect=config_error),
                 self.assertRaisesRegex(knowledge.KnowledgeError, "rag_config_missing"),
             ):
                 knowledge.build_tier2_index(**build_kwargs)
@@ -199,9 +200,9 @@ class RagPromotionPipelineTestsIndexRecovery(_RagPromotionPipelineTestsSupport):
             target.chmod(0o555)
             root.chmod(0o555)
             with (
-                patch.object(knowledge, "_configure_nltk_if_present"),
-                patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
-                patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+                patch.object(knowledge_config, "_configure_nltk_if_present"),
+                patch.object(knowledge_config, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+                patch.object(knowledge_config, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
                 patch.object(Settings, "_embed_model", None),
             ):
                 responder = knowledge.Tier2KnowledgeResponder(index_dir=target, model_router=object())
@@ -224,9 +225,9 @@ class RagPromotionPipelineTestsIndexRecovery(_RagPromotionPipelineTestsSupport):
         source = self.corpus_dir / "0. 常见问题.md"
         build_kwargs = {"corpus_dir": self.corpus_dir, "index_dir": index_dir}
         with (
-            patch.object(knowledge, "_configure_nltk_if_present"),
-            patch.object(knowledge, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
-            patch.object(knowledge, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
+            patch.object(knowledge_config, "_configure_nltk_if_present"),
+            patch.object(knowledge_config, "_resolve_knowledge_config", return_value=knowledge.KnowledgeApiConfig("", "", "")),
+            patch.object(knowledge_config, "_build_embed_model", return_value=MockEmbedding(embed_dim=3)),
             patch.object(Settings, "_embed_model", None),
         ):
             knowledge.build_tier2_index(**build_kwargs)

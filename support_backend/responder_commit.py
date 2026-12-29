@@ -7,7 +7,7 @@ import threading
 from typing import Any, Callable
 
 from .db import FlushOutcome
-from .knowledge import _is_explicit_file_config_active
+from .knowledge_config import _is_explicit_file_config_active
 from .llm_client import UnifiedModelRouter
 from .model_config import PROTOCOL_SYSTEMONE, SLOT_PRESET_WORKFLOW
 from .preset_workflow import make_preset_llm_fn, maybe_scan_preset_draft

@@ -358,7 +358,7 @@ class TestUnifiedModelRouterOpenaiProtocolAndSsrf(_TestUnifiedModelRouterSupport
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            from support_backend.knowledge import _resolve_knowledge_config
+            from support_backend.knowledge_config import _resolve_knowledge_config
 
             host, port = server.server_address
             with tempfile.TemporaryDirectory() as tmp:
