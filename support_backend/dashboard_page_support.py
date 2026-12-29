@@ -189,10 +189,10 @@ _DASHBOARD_STYLE_PARTS = (
 def _load_stylesheet_cached(files: tuple[tuple[Path, int, int], ...]) -> bytes:
     return b"".join(path.read_bytes() for path, _, _ in files)
 
-def _load_stylesheet(path: Path) -> bytes:
+def _load_stylesheet(path: Path | tuple[Path, ...]) -> bytes:
     root = Path(__file__).resolve().parents[1]
-    files = (path,)
-    if path in (root / "dashboard.css", root / "docs" / "dashboard-demo" / "dashboard.css"):
+    files = path if isinstance(path, tuple) else (path,)
+    if isinstance(path, Path) and path in (root / "dashboard.css", root / "docs" / "dashboard-demo" / "dashboard.css"):
         styles = Path(__file__).with_name("assets") / "dashboard_styles"
         files += tuple(styles / name for name in _DASHBOARD_STYLE_PARTS)
     return _load_stylesheet_cached(tuple((file, stat.st_mtime_ns, stat.st_size) for file in files if (stat := file.stat())))
