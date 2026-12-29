@@ -6,12 +6,13 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
 from fastapi import FastAPI
 
-from support_backend import SupportPipeline, SupportStore
+from support_backend import PresetCatalog, SupportPipeline, SupportStore
 from support_backend.auth import ALL_LIBRARIAN_PERMISSIONS, DEPARTMENT_LABELS
 from support_backend.dashboard import create_dashboard_router
 from support_backend.filters import FilterDecision
@@ -31,11 +32,11 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 role="librarian", permissions=ALL_LIBRARIAN_PERMISSIONS,
                 department=department, is_active=True,
             )
-        app = FastAPI()
-        app.include_router(create_dashboard_router(admin_password="admin-password", public_origin="https://dashboard.example"))
-        app.state.support_pipeline = self.pipeline
+        self.app = FastAPI()
+        self.app.include_router(create_dashboard_router(admin_password="admin-password", public_origin="https://dashboard.example"))
+        self.app.state.support_pipeline = self.pipeline
         self.client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="https://dashboard.example",
+            transport=httpx.ASGITransport(app=self.app), base_url="https://dashboard.example",
             headers={"origin": "https://dashboard.example"},
         )
         self.event = self.store.ingest_event(
@@ -88,22 +89,31 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shared_inbox_status_keeps_closure_details_private(self):
         await self.transfer("circulation_user", self.department, "private-transfer")
+        await self.transfer("department_user", "circulation", "private-return")
+        await self.transfer("circulation_user", self.department, "private-reassign")
+        self.store.append_staff_case_reply(self.case.case_id, "private-processing-record", operator_username="department_user")
         self.store.close_staff_case(self.case.case_id, resolution_note="private-note", closed_by="private-closer")
         label = f"{DEPARTMENT_LABELS[self.department]} · 已结案"
-        for username in ("admin", "department_user", "circulation_user", "unassigned_user"):
-            page = await self.request(username, "GET", "/dashboard/librarian?view=inbox")
-            self.assertIn(label, page.text)
+        private = ("private-closer", "private-note", "private-transfer", "private-return", "private-reassign", "private-processing-record")
+        for username in ("admin", "department_user", "circulation_user", "other_user", "unassigned_user"):
+            inbox = await self.request(username, "GET", "/dashboard/librarian?view=inbox")
             response = await self.request(username, "GET", f"/dashboard/librarian/inbox/{self.event.seq}/history")
             history = response.json()
+            self.assertEqual(inbox.status_code, 200)
+            self.assertIn(label, inbox.text)
+            self.assertIn("private-reader-one", inbox.text)
             self.assertEqual(history["case_badge"], {"status_label": label, "status_tone": "muted"})
-            if username in ("admin", "department_user"):
+            is_owner = username in ("admin", "department_user")
+            self.assertEqual(history["case"] is not None, is_owner)
+            case_page = await self.request(username, "GET", f"/dashboard/librarian?view=cases&show=all&focus_case={self.case.case_id}")
+            if is_owner:
                 self.assertEqual(history["case"]["resolution_note"], "private-note")
+                self.assertIn("private-processing-record", response.text)
+                self.assertTrue(all(value in case_page.text for value in private[:-1]))
             else:
-                self.assertIsNone(history["case"])
                 self.assertNotIn("工单 #", history["topic_label"])
-                for private in ("private-closer", "private-note", "private-transfer"):
-                    self.assertNotIn(private, response.text)
-                    self.assertNotIn(private, page.text)
+                text = response.text + inbox.text + case_page.text
+                self.assertFalse(any(value in text for value in private))
 
     async def test_handoff_requires_owner_and_return_reason(self):
         initial = self.store.get_staff_case_target(self.case.case_id)["status"]
@@ -152,16 +162,6 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(feedback.status_code, 200)
             self.assertNotIn("private-reader-one", feedback.text)
         self.assertEqual(self.store.get_staff_case_with_messages(self.case.case_id), case_before)
-
-    async def test_case_notes_follow_owner_in_shared_history(self):
-        await self.transfer("circulation_user", self.department)
-        self.store.close_staff_case(self.case.case_id, resolution_note="internal resolution", closed_by="department_user")
-        path = f"/dashboard/librarian/inbox/{self.event.seq}/history"
-        for username in ("other_user", "unassigned_user", "circulation_user", "department_user", "admin"):
-            response = await self.request(username, "GET", path)
-            self.assertEqual(response.status_code, 200)
-            self.assertIn("private-reader-one", response.text)
-            self.assertEqual("internal resolution" in response.text, username in ("department_user", "admin"))
 
     def record_inbox_reply_matrix(self):
         image = bytes.fromhex("47494638396101000100800000ffffff00000021f90401000000002c00000000010001000002024401003b")
@@ -422,29 +422,51 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
             generate.assert_not_called()
 
     async def test_case_owner_can_create_preset_draft_but_global_history_is_private(self):
-        self.store.mark_staff_case_replied(self.case.case_id, "synthetic staff reply", operator_username="circulation_user")
-        await self.transfer("circulation_user", self.department)
-        self.store.record_outbound_reply(
-            account_id="library", reader_id="reader-1", trigger_kind="staff_case_reply",
-            trigger_ref_id=self.case.case_id, content="synthetic staff reply", status="sent", delivery_mode="live",
+        active_dir = Path(self.tmp.name) / "presets"
+        active_dir.mkdir()
+        (active_dir / "1. 开馆时间.md").write_text(
+            '---\nid: "preset_opening_hours"\ntitle: "开馆时间"\naliases:\n  - "开馆时间"\napplicability: "常规开馆时间查询。"\n---\n每日 08:00-22:30 开放。\n',
+            encoding="utf-8",
         )
-        self.store.close_staff_case(self.case.case_id, resolution_note="private note", closed_by="department_user")
-        path = f"/dashboard/librarian/cases/{self.case.case_id}/draft-preset"
-        with patch("support_backend.dashboard_routes_librarian.generate_preset_proposal") as generate:
-            generate.return_value.mode = "create"
-            generate.return_value.target_preset_id = ""
-            generate.return_value.preset_id = "synthetic_draft"
-            generate.return_value.title = "Synthetic"
-            generate.return_value.aliases = ()
-            generate.return_value.applicability = "Synthetic"
-            generate.return_value.body = "Synthetic"
-            generate.return_value.note = ""
+        catalog = PresetCatalog.from_dir(active_dir)
+        self.app.state.support_responder = SimpleNamespace(preset_catalog=catalog, dynamic_presets_dir=active_dir)
+        fixed_match = catalog.match_exact("开馆时间")
+        files_before = {p.name: p.read_bytes() for p in active_dir.glob("1.*.md")}
+        case = self.store.create_staff_case(
+            account_id="library", reader_id="draft-reader", summary="静音舱怎么预约？", latest_message="静音舱怎么预约？",
+        )
+        self.store.transfer_staff_case(
+            case.case_id, expected_department="circulation", target_department=self.department, actor="circulation_user")
+        reply = "读者可通过图书馆空间预约系统预约静音舱。"
+        self.store.mark_staff_case_replied(case.case_id, reply, operator_username="department_user")
+        self.store.record_outbound_reply(
+            account_id="library", reader_id="draft-reader", trigger_kind="staff_case_reply",
+            trigger_ref_id=case.case_id, content=reply, status="sent", delivery_mode="live")
+        path = f"/dashboard/librarian/cases/{case.case_id}/draft-preset"
+
+        def fake_llm(_system, _user):
+            return {
+                "mode": "create", "target_preset_id": "", "preset_id": "preset_silent_room",
+                "title": "静音舱预约", "aliases": ["静音舱怎么预约"],
+                "applicability": "适用于咨询图书馆静音舱的常规预约流程。",
+                "body": "读者可通过图书馆空间预约系统预约静音舱。", "note": "已整理为通用规则。",
+            }
+
+        with patch("support_backend.dashboard_routes_librarian._resolve_preset_llm_fn", return_value=fake_llm):
             denied = await self.request("other_user", "POST", path, data={"view": "cases"})
             self.assertIn("not-found", denied.headers["location"])
-            allowed = await self.request("department_user", "POST", path, data={"view": "cases"})
-            self.assertIn("draft-created", allowed.headers["location"])
-            self.assertEqual(generate.call_args.kwargs["staff_reply"], "synthetic staff reply")
-        self.assertEqual(len(self.store.list_preset_drafts(status="draft")), 1)
+            for expected_status, count in (("replied", 1), ("closed", 2)):
+                self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], expected_status)
+                allowed = await self.request("department_user", "POST", path, data={"view": "cases"})
+                self.assertIn("draft-created", allowed.headers["location"])
+                self.assertEqual(len(self.store.list_preset_drafts(status="draft")), count)
+                self.assertEqual(self.store.list_preset_drafts(status="published"), [])
+                if expected_status == "replied":
+                    self.store.close_staff_case(case.case_id, resolution_note="private note", closed_by="department_user",
+                                                expected_department=self.department)
+        self.assertEqual(files_before, {p.name: p.read_bytes() for p in active_dir.glob("1.*.md")})
+        self.assertEqual(PresetCatalog.from_dir(active_dir).match_exact("开馆时间"), fixed_match)
+        self.assertEqual({draft["staff_reply"] for draft in self.store.list_preset_drafts(status="draft")}, {reply})
         self.assertEqual((await self.request("department_user", "GET", "/dashboard/presets?tab=draft")).status_code, 403)
         self.assertEqual((await self.request("department_user", "GET", "/dashboard/presets?tab=active")).status_code, 200)
 
