@@ -11,14 +11,13 @@ import logging
 import math
 import os
 import re
-import threading
 import time
 import traceback
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request as URLRequest, urlopen
@@ -67,7 +66,6 @@ from support_backend.media import (
     DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
     MAX_IMAGE_BYTES,
     MediaStore,
-    MediaValidationError,
     StaffFeedbackMediaStore,
     is_allowed_wechat_pic_url,
     recover_pending_uploads,
@@ -104,6 +102,15 @@ from support_backend.shared import (
     safe_token as _safe_token,
     truncate_utf8 as _truncate_utf8,
     wechat_delivery_reason,
+)
+
+
+from support_backend.relay_client import (
+    RelayClientDependencies as _RelayClientDependencies,
+    RelayClientSettings as _RelayClientSettings,
+    WeChatCredentialsMissingError,
+    WeChatDirectClient as _WeChatDirectClientCore,
+    WeChatTransportError,
 )
 
 
@@ -260,12 +267,10 @@ def _build_multipart_image_body(
     return header + payload + trailer, f"multipart/form-data; boundary={boundary}"
 
 
-class WeChatCredentialsMissingError(RuntimeError):
-    """Raised when direct WeChat API credentials are unavailable."""
 
 
-class WeChatTransportError(RuntimeError):
-    """Raised when a direct WeChat API request fails without a valid errcode."""
+
+
 
 
 def _request_json(
@@ -293,73 +298,35 @@ def _request_json(
 _RETRYABLE_TOKEN_ERRCODES = frozenset({40001, 40014, 42001})
 
 
-class _WeChatDirectClient:
+class _WeChatDirectClient(_WeChatDirectClientCore):
     def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._access_token: str | None = None
-        self._expires_at = 0.0
-
-    def reset_cache(self) -> None:
-        with self._lock:
-            self._access_token = None
-            self._expires_at = 0.0
-
-    def invalidate_if_matches(self, failed_token: str) -> None:
-        with self._lock:
-            if self._access_token == failed_token:
-                self._access_token = None
-                self._expires_at = 0.0
-
-    def _get_access_token(self, *, force_refresh: bool = False) -> str:
-        with self._lock:
-            if not force_refresh and self._access_token and time.monotonic() < self._expires_at:
-                return self._access_token
-            if not _APP_ID or not _APP_SECRET:
-                raise WeChatCredentialsMissingError("WeChat API credentials are unavailable")
-            query = urlencode({
-                "grant_type": "client_credential",
-                "appid": _APP_ID,
-                "secret": _APP_SECRET,
-            })
-            try:
-                result = _request_json(f"https://api.weixin.qq.com/cgi-bin/token?{query}")
-            except Exception as exc:
-                raise WeChatTransportError(type(exc).__name__) from None
-            errcode = result.get("errcode", 0)
-            if isinstance(errcode, bool) or errcode != 0:
-                raise WeChatTransportError(
-                    f"token_errcode_{errcode}" if type(errcode) is int else "token_rejected"
-                )
-            token = result.get("access_token")
-            expires_in = result.get("expires_in")
-            if not isinstance(token, str) or not token or type(expires_in) is not int or expires_in <= 0:
-                raise WeChatTransportError("token_incomplete")
-            self._access_token = token
-            self._expires_at = time.monotonic() + max(
-                expires_in - _ACCESS_TOKEN_REFRESH_MARGIN_SECONDS, 1
+        super().__init__(
+            _RelayClientDependencies(
+                app_id=lambda: _APP_ID,
+                app_secret=lambda: _APP_SECRET,
+                request_json=lambda *args, **kwargs: _request_json(*args, **kwargs),
+                urlopen=lambda *args, **kwargs: urlopen(*args, **kwargs),
+                url_request=lambda *args, **kwargs: URLRequest(*args, **kwargs),
+                urlencode=lambda *args, **kwargs: urlencode(*args, **kwargs),
+                http=http,
+                url_error=URLError,
+                time=time,
+                settings=lambda: _RelayClientSettings(
+                    access_token_refresh_margin_seconds=_ACCESS_TOKEN_REFRESH_MARGIN_SECONDS,
+                    pic_url_http_timeout_seconds=_PIC_URL_HTTP_TIMEOUT_SECONDS,
+                    media_http_timeout_seconds=_MEDIA_HTTP_TIMEOUT_SECONDS,
+                    retryable_token_errcodes=_RETRYABLE_TOKEN_ERRCODES,
+                    max_image_bytes=MAX_IMAGE_BYTES,
+                    max_upstream_response_bytes=MAX_UPSTREAM_RESPONSE_BYTES,
+                    max_customer_message_bytes=MAX_CUSTOMER_MESSAGE_BYTES,
+                ),
+                build_ssrf_safe_opener=lambda *args, **kwargs: build_ssrf_safe_opener(*args, **kwargs),
+                is_allowed_wechat_pic_url=lambda *args, **kwargs: is_allowed_wechat_pic_url(*args, **kwargs),
+                validate_image_bytes=lambda *args, **kwargs: validate_image_bytes(*args, **kwargs),
+                wechat_delivery_reason=lambda *args, **kwargs: wechat_delivery_reason(*args, **kwargs),
+                build_multipart_image_body=lambda *args, **kwargs: _build_multipart_image_body(*args, **kwargs),
+                truncate_utf8=lambda *args, **kwargs: _truncate_utf8(*args, **kwargs),
             )
-            return token
-
-    _TRANSIENT_SEND_RETRY_DELAY_SECONDS = 0.5
-
-    def _download_wechat_pic_url(
-        self,
-        pic_url: str,
-        *,
-        max_bytes: int = MAX_IMAGE_BYTES,
-        retry_transient: bool = True,
-    ) -> bytes:
-        clean_url = pic_url.strip() if isinstance(pic_url, str) else ""
-        if (
-            not clean_url
-            or not clean_url.lower().startswith(("http://", "https://"))
-            or not is_allowed_wechat_pic_url(clean_url)
-        ):
-            raise WeChatTransportError("disallowed_pic_url")
-        req = URLRequest(
-            clean_url,
-            headers={"User-Agent": "WeChatRelay/1.0"},
-            method="GET",
         )
         opener = build_ssrf_safe_opener(allow_private=False)
         while True:
