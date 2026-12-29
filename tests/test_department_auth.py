@@ -416,7 +416,7 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         page = await self.request("admin", "GET", "/dashboard/librarian?view=cases&show=all")
         self.assertIn("private note", page.text)
         self.assertNotIn(path, page.text)
-        with patch("support_backend.dashboard.generate_preset_proposal") as generate:
+        with patch("support_backend.dashboard_routes_librarian.generate_preset_proposal") as generate:
             response = await self.request("admin", "POST", path, data={"view": "cases"})
             self.assertIn("result=invalid", response.headers["location"])
             generate.assert_not_called()
@@ -430,7 +430,7 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.store.close_staff_case(self.case.case_id, resolution_note="private note", closed_by="department_user")
         path = f"/dashboard/librarian/cases/{self.case.case_id}/draft-preset"
-        with patch("support_backend.dashboard.generate_preset_proposal") as generate:
+        with patch("support_backend.dashboard_routes_librarian.generate_preset_proposal") as generate:
             generate.return_value.mode = "create"
             generate.return_value.target_preset_id = ""
             generate.return_value.preset_id = "synthetic_draft"
@@ -673,14 +673,14 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         )
         backup = Path(self.tmp.name) / "triage.sqlite"
         self.store.export_sqlite_backup(backup)
-        from support_backend.dashboard import generate_preset_proposal
+        from support_backend.preset_workflow import generate_preset_proposal
 
         def restore_during_generation(**kwargs):
             self.store.restore_from_sqlite(backup)
             return generate_preset_proposal(**kwargs)
 
         path = f"/dashboard/admin/triage/{run_id}/draft-preset"
-        with patch("support_backend.dashboard.generate_preset_proposal", restore_during_generation):
+        with patch("support_backend.dashboard_routes_triage.generate_preset_proposal", restore_during_generation):
             stale = await self.request("admin", "POST", path)
         self.assertIn("result=not-found", stale.headers["location"])
         self.assertEqual(self.store.list_preset_drafts(status="draft"), [])

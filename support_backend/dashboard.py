@@ -54,7 +54,6 @@ from .asset_restore import (
 )
 from . import dashboard_backup
 from .shared import env_bool
-from .preset_workflow import generate_preset_proposal
 import os
 import time
 from .dashboard_rag import save_edited_preset_markdown
@@ -90,7 +89,6 @@ __all__ = (
     "MAX_IMAGE_BYTES",
     "create_dashboard_router",
     "dashboard_backup",
-    "generate_preset_proposal",
     "router",
     "save_edited_preset_markdown",
     "stage_asset_restore",
