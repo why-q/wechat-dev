@@ -184,18 +184,36 @@ _DASHBOARD_STYLE_PARTS = (
     "feedback-dialog.css",
     "staff-feedback.css",
 )
+_DASHBOARD_STYLE_DIR = Path(__file__).with_name("assets") / "dashboard_styles"
+_DASHBOARD_STYLE_PATHS = tuple(_DASHBOARD_STYLE_DIR / name for name in _DASHBOARD_STYLE_PARTS)
+_DASHBOARD_ROOT = Path(__file__).resolve().parents[1]
+_DASHBOARD_BASE_STYLE_PATHS = frozenset((
+    _DASHBOARD_ROOT / "dashboard.css",
+    _DASHBOARD_ROOT / "docs" / "dashboard-demo" / "dashboard.css",
+))
+
+# Bundled CSS is immutable at runtime; only external dashboard.css needs mtime invalidation.
+@lru_cache(maxsize=8)
+def _load_packaged_stylesheet_cached(files: tuple[Path, ...]) -> bytes:
+    return b"".join(path.read_bytes() for path in files)
+
+@lru_cache(maxsize=4)
+def _load_external_dashboard_stylesheet_cached(path: Path, mtime_ns: int, size: int) -> bytes:
+    del mtime_ns, size
+    return path.read_bytes() + _load_packaged_stylesheet_cached(_DASHBOARD_STYLE_PATHS)
 
 @lru_cache(maxsize=4)
 def _load_stylesheet_cached(files: tuple[tuple[Path, int, int], ...]) -> bytes:
     return b"".join(path.read_bytes() for path, _, _ in files)
 
 def _load_stylesheet(path: Path | tuple[Path, ...]) -> bytes:
-    root = Path(__file__).resolve().parents[1]
-    files = path if isinstance(path, tuple) else (path,)
-    if isinstance(path, Path) and path in (root / "dashboard.css", root / "docs" / "dashboard-demo" / "dashboard.css"):
-        styles = Path(__file__).with_name("assets") / "dashboard_styles"
-        files += tuple(styles / name for name in _DASHBOARD_STYLE_PARTS)
-    return _load_stylesheet_cached(tuple((file, stat.st_mtime_ns, stat.st_size) for file in files if (stat := file.stat())))
+    if isinstance(path, tuple):
+        return _load_packaged_stylesheet_cached(path)
+    if path in _DASHBOARD_BASE_STYLE_PATHS:
+        stat = path.stat()
+        return _load_external_dashboard_stylesheet_cached(path, stat.st_mtime_ns, stat.st_size)
+    stat = path.stat()
+    return _load_stylesheet_cached(((path, stat.st_mtime_ns, stat.st_size),))
 
 def _inline_css_tag(*, extra_css: str = "") -> str:
     extra_min = _minify_css(extra_css) if extra_css else ""
