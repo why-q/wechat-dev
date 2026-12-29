@@ -2480,11 +2480,35 @@ def _minify_css(css_text: str) -> str:
     return stripped.strip()
 
 
+_DASHBOARD_STYLE_PARTS = (
+    "shell.css",
+    "metrics-and-panels.css",
+    "librarian-queue.css",
+    "inbox-list.css",
+    "inbox-history.css",
+    "admin-overview.css",
+    "accounts-and-presets.css",
+    "login-and-responsive.css",
+    "notifications-and-maintenance.css",
+    "announcements.css",
+    "message-media.css",
+    "feedback-dialog.css",
+    "staff-feedback.css",
+)
+
+
 @lru_cache(maxsize=4)
-def _load_inline_css_cached(path_str: str, mtime_ns: int, size: int) -> str:
-    del mtime_ns, size
-    raw = Path(path_str).read_text(encoding="utf-8")
-    return _minify_css(raw)
+def _load_stylesheet_cached(files: tuple[tuple[Path, int, int], ...]) -> bytes:
+    return b"".join(path.read_bytes() for path, _, _ in files)
+
+
+def _load_stylesheet(path: Path) -> bytes:
+    root = Path(__file__).resolve().parents[1]
+    files = (path,)
+    if path in (root / "dashboard.css", root / "docs" / "dashboard-demo" / "dashboard.css"):
+        styles = Path(__file__).with_name("assets") / "dashboard_styles"
+        files += tuple(styles / name for name in _DASHBOARD_STYLE_PARTS)
+    return _load_stylesheet_cached(tuple((file, stat.st_mtime_ns, stat.st_size) for file in files if (stat := file.stat())))
 
 
 def _inline_css_tag(*, extra_css: str = "") -> str:
@@ -2494,8 +2518,7 @@ def _inline_css_tag(*, extra_css: str = "") -> str:
         link = '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
         return f"{link}<style>{extra_min}</style>" if extra_min else link
     try:
-        stat = stylesheet.stat()
-        minified = _load_inline_css_cached(str(stylesheet), stat.st_mtime_ns, stat.st_size)
+        minified = _minify_css(_load_stylesheet(stylesheet).decode("utf-8"))
     except OSError:
         link = '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
         return f"{link}<style>{extra_min}</style>" if extra_min else link
@@ -2654,8 +2677,7 @@ def _font_preload_tag() -> str:
     stylesheet = _find_stylesheet_path()
     if stylesheet is not None:
         try:
-            stat = stylesheet.stat()
-            css = _load_inline_css_cached(str(stylesheet), stat.st_mtime_ns, stat.st_size)
+            css = _minify_css(_load_stylesheet(stylesheet).decode("utf-8"))
         except OSError:
             return ""
         match = _DASHBOARD_FONT_URL.search(css)
@@ -5893,7 +5915,7 @@ def create_dashboard_router(
         if stylesheet is None:
             return _plain_error(404, "not found")
         try:
-            content = stylesheet.read_bytes()
+            content = _load_stylesheet(stylesheet)
         except OSError:
             return _plain_error(404, "not found")
         return Response(content=content, media_type="text/css; charset=utf-8", headers=_SECURITY_HEADERS)
