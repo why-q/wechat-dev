@@ -8,7 +8,6 @@ from .dashboard_page_support import (
     _MAX_STAFF_FEEDBACK_MULTIPART_BYTES,
     _find_stylesheet_path,
     _font_candidates,
-    _load_stylesheet,
 )
 from .db import DEFAULT_FEEDBACK_EXPORT_LIMIT
 from .media import MAX_IMAGE_BYTES

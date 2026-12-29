@@ -14,23 +14,8 @@ from .dashboard_staff_feedback_common import (
     STAFF_FEEDBACK_CATEGORY_META,
     STAFF_FEEDBACK_STATUS_META,
     STAFF_FEEDBACK_RESULT_NOTICES,
-    _ICON_START,
-    _REPLY_ICON,
-    _DELETE_ICON,
-    _ATTACHMENT_PICK_ICON_SVG,
-    _SCREEN_RECORD_ICON_SVG,
-    _FILE_PILL_ICON_SVG,
-    _int,
-    _format_byte_size,
-    _safe_feedback_id,
-    _build_filter_href,
-    _render_status_tabs,
 )
 from .dashboard_staff_feedback_views import (
-    _render_category_filters,
-    _render_composer_form,
-    _render_attachment_gallery,
-    _render_feedback_card,
     render_staff_feedback_page,
 )
 from .dashboard_staff_feedback_script import (

@@ -10,12 +10,9 @@ progressive enhancement script using safe DOM APIs only (never innerHTML).
 from __future__ import annotations
 
 from .dashboard_flow_common import (
-    _escape,
     FLOW_PAGE_PATH,
     FLOW_FEED_PATH,
     SPEED_OPTIONS,
-    _SVG_W,
-    _SVG_H,
     FLOW_SECTORS,
     FLOW_HUBS,
     FLOW_GATES,
@@ -25,15 +22,6 @@ from .dashboard_flow_common import (
     FLOW_EDGES,
     FLOW_EDGE_BY_ID,
     _STAGE_SPECS,
-    _GRAY_ENROLL_REDACTED_TEXT,
-    _UNSUPPORTED_PLACEHOLDER_FRIENDLY_TEXT,
-    _NON_TEXT_MSG_TYPE_LABELS,
-    _FILTER_LABELS,
-    _FILTER_REASON_ZH,
-    _DECISION_ROUTE_ZH,
-    _OUTBOUND_STATUS_ZH,
-    _CASE_KIND_ZH,
-    _CASE_STATUS_ZH,
 )
 from .dashboard_flow_data import (
     resolve_flight_plan,
@@ -41,10 +29,6 @@ from .dashboard_flow_data import (
     build_flow_feed_payload,
 )
 from .dashboard_flow_views import (
-    _edge_stroke_width,
-    _render_airspace_svg,
-    _render_detail_inspector_html,
-    _render_flight_strip_rows,
     render_flow_radar_panel,
 )
 from .dashboard_flow_styles import (

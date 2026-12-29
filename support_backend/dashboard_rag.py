@@ -40,40 +40,18 @@ from .shared import (
     render_notice_html,
 )
 from .dashboard_rag_constants import (
-    _LOGGER,
-    _yaml,
-    _YAML_ERRORS,
     _FILE_PARSE_ERRORS,
-    _FENCE_LINE_RE,
-    _HEADING_NO_SPACE_RE,
-    _HEADING_TOO_DEEP_RE,
-    _THEMATIC_BREAK_ASTERISK_RE,
-    _INLINE_MD_IMAGE_RE,
-    _MD_LINK_RE,
-    _UNSAFE_AUTOLINK_RE,
-    _DANGEROUS_HTML_RE,
-    _PRESET_ID_RE,
-    _TABLE_SEP_CELL_RE,
-    _FM_EMPTY_CONTENT_TRUE_RE,
     MAX_PRESET_FILE_BYTES,
-    _MAX_PRESET_WECHAT_BYTES,
     UTC_PLUS_8,
     VALID_RAG_TABS,
     VALID_UPLOAD_LAYERS,
     VALID_EXPORT_SCOPES,
-    _PROMPT_CLASSIFY_KEYS,
-    _POLICY_CLASSIFY_KEYS,
     HIGH_RISK_FILTER_CATEGORIES,
     MAX_UPLOAD_FILE_BYTES,
     MAX_UPLOAD_BATCH_FILES,
     _STAGED_ARCHIVE_FULL,
     MAX_ZIP_IMPORT_FILES,
     MAX_ZIP_IMPORT_TOTAL_BYTES,
-    _MAX_ZIP_IMPORT_DIRECTORY_BYTES,
-    _MAX_ZIP_IMPORT_ENTRIES,
-    _ZIP_DIRECTORY_HEADER,
-    _FILTER_CATEGORY_META,
-    _ORIGIN_LABELS,
 )
 from .dashboard_rag_scripts import (
     RAG_DRAWER_SCRIPT,
@@ -91,21 +69,13 @@ from .dashboard_rag_types import (
 )
 from .dashboard_rag_inventory import (
     _esc,
-    _filter_supported_kwargs,
-    _safe_http_url,
-    _format_mtime_utc8,
-    _read_live_index_chunks,
     _preview_chunks_for_markdown,
     _describe_file_parse_error,
-    _safe_mtime,
     _has_real_staged_body,
     _clear_empty_content_frontmatter,
-    _preset_doc_to_card,
-    _load_presets_safely,
     load_rag_document_inventory,
 )
 from .dashboard_rag_uploads import (
-    _safe_raw_upload_filename,
     save_uploaded_markdown_files,
     delete_staged_markdown_files,
     mark_staged_files_promoted,
@@ -118,19 +88,14 @@ from .dashboard_rag_staged_validation import (
     markdown_edit_revision,
     _read_editor_markdown,
     read_staged_markdown_file,
-    _stringify_meta_scalar,
     validate_staged_markdown,
 )
 from .dashboard_rag_preset_validation import (
     PresetMarkdownValidation,
-    _strip_inline_code_and_check_backticks,
-    _split_markdown_table_cells,
-    _is_table_separator_row,
     read_preset_markdown_by_id,
     validate_preset_markdown,
 )
 from .dashboard_rag_corpus import (
-    _is_safe_corpus_filename,
     read_corpus_markdown_file,
     validate_corpus_markdown,
     default_corpus_starter_markdown,
@@ -149,27 +114,13 @@ from .dashboard_rag_filter_eval import (
 from .dashboard_rag_archive import (
     _ZipDirectoryTooLarge,
     _preflight_zip_directory,
-    _read_bounded_zip_entry,
     unpack_asset_upload_entries,
     classify_markdown_asset_layer,
     build_assets_export_zip,
 )
 from .dashboard_rag_view_helpers import (
-    _LINK_ICON_SVG,
-    _render_source_link_icon,
-    _render_notice,
-    _rag_icon,
-    _ICONS,
-    _menu_trigger,
-    _render_rag_row,
-    _render_create_action,
     _render_rag_editor_page,
-    _render_previews,
     _render_chunk_cards,
-    _matches_query,
-    _render_filter_test_result_inner,
-    _render_filter_tester_panel,
-    _summarize_policy_doc,
 )
 from .dashboard_rag_admin_page import (
     render_admin_rag_page,
@@ -180,7 +131,6 @@ from .dashboard_rag_content_editors import (
 )
 from .dashboard_rag_policy_editors import (
     render_filter_rule_editor_page,
-    _render_asset_validation_box,
     render_prompt_markdown_editor_page,
     render_policy_markdown_editor_page,
 )
