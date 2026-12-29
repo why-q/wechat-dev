@@ -24,10 +24,6 @@ from support_backend.filters import GRAY_ENROLL_ADDED_REPLY
 from tests._dashboard_flow_fixtures import (
     _DashboardFlowUnitTestsSupport,
     )
-else:
-    from _dashboard_flow_fixtures import (
-        _DashboardFlowUnitTestsSupport,
-    )
 
 class DashboardFlowUnitTests(_DashboardFlowUnitTestsSupport):
     def test_every_filter_category_and_stage_path_resolves_to_valid_contiguous_corridor(self) -> None:

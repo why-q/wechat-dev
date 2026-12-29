@@ -8,11 +8,6 @@ from tests._notifications_fixtures import (
     _NotificationRouteAndCSPTestsSupport,
     _basic_auth,
     )
-else:
-    from _notifications_fixtures import (
-        _NotificationRouteAndCSPTestsSupport,
-        _basic_auth,
-    )
 
 class NotificationRouteAndCSPTestsFeedbackModal(_NotificationRouteAndCSPTestsSupport):
     def test_feedback_modal_loading_progress_and_form_interception_in_node(self):

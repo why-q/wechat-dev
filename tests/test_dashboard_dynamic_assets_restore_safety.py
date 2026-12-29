@@ -20,13 +20,6 @@ from tests._dashboard_dynamic_assets_fixtures import (
     _PUBLIC_ORIGIN,
     _multipart_body,
     )
-else:
-    from _dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _HttpsASGIClient,
-        _PUBLIC_ORIGIN,
-        _multipart_body,
-    )
 
 class DashboardDynamicAssetsTestsRestoreSafety(_DashboardDynamicAssetsTestsSupport):
     def test_editor_csp_pending_dialogs_json_filter_test_and_scoped_export(self) -> None:

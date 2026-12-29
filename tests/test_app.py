@@ -15,13 +15,6 @@ from tests._app_fixtures import (
     _message_xml,
     _signed_query,
     )
-else:
-    from _app_fixtures import (
-        _ASGIClient,
-        _CallbackDashboardTestsSupport,
-        _message_xml,
-        _signed_query,
-    )
 
 class CallbackDashboardTests(_CallbackDashboardTestsSupport):
     def test_dashboard_has_valid_message_section(self):

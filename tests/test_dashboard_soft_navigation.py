@@ -7,10 +7,6 @@ from support_backend import dashboard as dashboard_module
 from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
     )
-else:
-    from _dashboard_fixtures import (
-        _DashboardRouteTestsSupport,
-    )
 
 class DashboardRouteTestsSoftNavigation(_DashboardRouteTestsSupport):
     def test_unified_soft_nav_csp_rag_tabs_and_swap_behavior(self) -> None:

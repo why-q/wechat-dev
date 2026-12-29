@@ -11,12 +11,6 @@ from tests._step5_routes_fixtures import (
     _Step5EndToEndRouteTestsSupport,
     _extract_cookie,
     )
-else:
-    from _step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-        _extract_cookie,
-    )
 
 class Step5EndToEndRouteTestsDirectReplyAndQuota(_Step5EndToEndRouteTestsSupport):
     def test_direct_reply_open_closed_inbox_and_dual_review_preset_hot_reload(self):

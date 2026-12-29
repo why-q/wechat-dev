@@ -13,11 +13,6 @@ from tests._step5_store_fixtures import (
     FakeClock,
     _Step5StoreTestsSupport,
     )
-else:
-    from _step5_store_fixtures import (
-        FakeClock,
-        _Step5StoreTestsSupport,
-    )
 
 class Step5StoreTestsReplyQuotaAndCases(_Step5StoreTestsSupport):
     def test_reader_reply_quota_window_exhaustion_and_menu_events(self):

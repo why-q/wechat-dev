@@ -14,12 +14,6 @@ from tests._step5_routes_fixtures import (
     _Step5EndToEndRouteTestsSupport,
     _extract_cookie,
     )
-else:
-    from _step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-        _extract_cookie,
-    )
 
 class Step5EndToEndRouteTestsStaffReplyAndShadowSend(_Step5EndToEndRouteTestsSupport):
     def test_concurrent_staff_replies_serialized_per_reader_against_quota(self):

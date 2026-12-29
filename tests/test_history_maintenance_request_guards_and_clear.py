@@ -19,10 +19,6 @@ from tests.test_dashboard import _ASGIClient
 from tests._history_maintenance_fixtures import (
     _HistoryMaintenanceRouteTestsSupport,
     )
-else:
-    from _history_maintenance_fixtures import (
-        _HistoryMaintenanceRouteTestsSupport,
-    )
 
 class HistoryMaintenanceRouteTests(_HistoryMaintenanceRouteTestsSupport):
     def test_staff_send_history_rejects_request_started_before_maintenance_finishes(self) -> None:

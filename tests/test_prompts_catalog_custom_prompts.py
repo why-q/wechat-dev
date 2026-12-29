@@ -19,12 +19,6 @@ from tests._prompts_catalog_fixtures import (
     _PromptCatalogTestsSupport,
     _copy_seed_dir,
     )
-else:
-    from _prompts_catalog_fixtures import (
-        CANONICAL_SYSTEM_IDS,
-        _PromptCatalogTestsSupport,
-        _copy_seed_dir,
-    )
 
 class PromptCatalogTestsCustomPrompts(_PromptCatalogTestsSupport):
     def test_custom_prompt_create_edit_toggle_ordering_and_delete(self) -> None:

@@ -16,12 +16,6 @@ from tests._announcements_ui_fixtures import (
     _assert_csp_safe,
     _visible_text,
     )
-else:
-    from _announcements_ui_fixtures import (
-        _FORBIDDEN_JARGON,
-        _assert_csp_safe,
-        _visible_text,
-    )
 
 class LibrarianAnnouncementTriggerTests(unittest.TestCase):
     def test_trigger_hides_dot_when_read_and_shows_when_unread(self) -> None:

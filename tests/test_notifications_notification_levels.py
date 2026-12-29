@@ -7,10 +7,6 @@ from support_backend.notifications import NOTIFICATION_SCRIPT, should_notify_for
 from tests._notifications_fixtures import (
     _NotificationRouteAndCSPTestsSupport,
     )
-else:
-    from _notifications_fixtures import (
-        _NotificationRouteAndCSPTestsSupport,
-    )
 
 class NotificationRouteAndCSPTestsNotificationLevels(_NotificationRouteAndCSPTestsSupport):
     def test_l3_silences_announcements_and_staff_feedback_without_hiding_unread(self):

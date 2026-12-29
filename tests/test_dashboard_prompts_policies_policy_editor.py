@@ -11,10 +11,6 @@ from support_backend.policies import (
 from tests._dashboard_prompts_policies_fixtures import (
     _DashboardPromptsPoliciesTestsSupport,
     )
-else:
-    from _dashboard_prompts_policies_fixtures import (
-        _DashboardPromptsPoliciesTestsSupport,
-    )
 
 class DashboardPromptsPoliciesTestsPolicyEditor(_DashboardPromptsPoliciesTestsSupport):
     def test_policy_crud_redos_bounds_citation_protection_reset_delete_and_reload(self) -> None:

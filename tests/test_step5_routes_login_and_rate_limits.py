@@ -15,11 +15,6 @@ from tests._step5_routes_fixtures import (
     _CookieASGIClient,
     _Step5EndToEndRouteTestsSupport,
     )
-else:
-    from _step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-    )
 
 class Step5EndToEndRouteTestsLoginAndRateLimits(_Step5EndToEndRouteTestsSupport):
     def test_login_rejects_stale_verified_credential(self):

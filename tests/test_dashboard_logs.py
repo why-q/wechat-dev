@@ -23,11 +23,6 @@ from tests._dashboard_logs_fixtures import (
     _DashboardLogsRenderTestsSupport,
     _sample_rich_query_result,
     )
-else:
-    from _dashboard_logs_fixtures import (
-        _DashboardLogsRenderTestsSupport,
-        _sample_rich_query_result,
-    )
 
 class DashboardLogsRenderTests(_DashboardLogsRenderTestsSupport):
     def test_empty_state_unfiltered_and_filtered(self) -> None:

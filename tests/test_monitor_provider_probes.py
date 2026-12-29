@@ -13,10 +13,6 @@ from support_backend.monitor import HttpProbeResponse, ServiceMonitor
 from tests._monitor_fixtures import (
     _ServiceMonitorProbesTestSupport,
     )
-else:
-    from _monitor_fixtures import (
-        _ServiceMonitorProbesTestSupport,
-    )
 
 class ServiceMonitorProbesTest(_ServiceMonitorProbesTestSupport):
     async def test_wechat_api_probes_light_retry_40001_deep_and_errors(self) -> None:

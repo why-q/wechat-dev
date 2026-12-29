@@ -13,12 +13,6 @@ from tests._dashboard_eval_routes_fixtures import (
     PUBLIC_ORIGIN,
     _TestDashboardEvalRoutesSupport,
     )
-else:
-    from _dashboard_eval_routes_fixtures import (
-        CORPUS_DIR,
-        PUBLIC_ORIGIN,
-        _TestDashboardEvalRoutesSupport,
-    )
 
 class TestDashboardEvalRoutesSandboxAndRunStatus(_TestDashboardEvalRoutesSupport):
     def test_sandbox_probe_renders_exact_alias_trace(self) -> None:

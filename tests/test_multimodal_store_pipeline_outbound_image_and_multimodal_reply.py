@@ -19,16 +19,6 @@ from tests._multimodal_store_pipeline_fixtures import (
     _image_payload,
     _text_payload,
     )
-else:
-    from _multimodal_store_pipeline_fixtures import (
-        _FakeClock,
-        _GIF_BYTES,
-        _JPEG_BYTES,
-        _PNG_BYTES,
-        _WEBP_BYTES,
-        _image_payload,
-        _text_payload,
-    )
 
 class OutboundImageAndMultimodalReplyTests(unittest.TestCase):
     def setUp(self) -> None:

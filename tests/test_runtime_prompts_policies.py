@@ -29,14 +29,6 @@ from tests._runtime_prompts_policies_fixtures import (
     _make_models_config,
     _make_stub_knowledge_responder,
     )
-else:
-    from _runtime_prompts_policies_fixtures import (
-        _FakeRetrievedItem,
-        _SEED_ASSETS_DIR,
-        _make_flush_outcome,
-        _make_models_config,
-        _make_stub_knowledge_responder,
-    )
 
 class PromptsRuntimeWiringTests(unittest.IsolatedAsyncioTestCase):
     """Verify all 8 required system prompt slots hot-reload and take effect at runtime."""

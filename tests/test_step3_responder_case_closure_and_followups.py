@@ -16,12 +16,6 @@ from tests._step3_responder_fixtures import (
     _PipelineFiltersAndKnowledgeRegressionTestsSupport,
     _commit_ready_for_triage,
     )
-else:
-    from _step3_responder_fixtures import (
-        FakeTier2Responder,
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
-        _commit_ready_for_triage,
-    )
 
 class PipelineFiltersAndKnowledgeRegressionTestsCaseClosureAndFollowups(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_closed_case_relation_72h_windows_and_fallback(self):

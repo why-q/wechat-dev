@@ -16,10 +16,6 @@ import relay_receiver
 from tests._relay_receiver_fixtures import (
     _RelayReceiverTestsSupport,
     )
-else:
-    from _relay_receiver_fixtures import (
-        _RelayReceiverTestsSupport,
-    )
 
 class RelayReceiverTestsLifespanRecovery(_RelayReceiverTestsSupport):
     def test_lifespan_finally_clears_all_app_state_attributes(self):

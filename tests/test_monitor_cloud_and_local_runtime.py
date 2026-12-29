@@ -14,13 +14,6 @@ from tests._monitor_fixtures import (
     _ServiceMonitorProbesTestSupport,
     _write_sample_index,
     )
-else:
-    from _monitor_fixtures import (
-        _FakePipeline,
-        _FakeResponder,
-        _ServiceMonitorProbesTestSupport,
-        _write_sample_index,
-    )
 
 class ServiceMonitorProbesTestCloudAndLocalRuntime(_ServiceMonitorProbesTestSupport):
     async def test_cloud_activity_and_public_gateway_are_independent(self) -> None:

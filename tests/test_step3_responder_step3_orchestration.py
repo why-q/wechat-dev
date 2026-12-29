@@ -25,11 +25,6 @@ from tests._step3_responder_fixtures import (
     FakeTier2Responder,
     _asgi_req,
     )
-else:
-    from _step3_responder_fixtures import (
-        FakeTier2Responder,
-        _asgi_req,
-    )
 
 class Step3OrchestrationTests(unittest.TestCase):
     def setUp(self):

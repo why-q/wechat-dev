@@ -13,11 +13,6 @@ from tests._history_maintenance_fixtures import (
     _HistoryMaintenanceStoreTestsSupport,
     _seed_full_store,
     )
-else:
-    from _history_maintenance_fixtures import (
-        _HistoryMaintenanceStoreTestsSupport,
-        _seed_full_store,
-    )
 
 class HistoryMaintenanceStoreTestsPurgeAndDispatch(_HistoryMaintenanceStoreTestsSupport):
     def test_purge_expired_events_holds_lock_during_media_delete_against_restore(self) -> None:

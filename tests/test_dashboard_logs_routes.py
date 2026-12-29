@@ -14,10 +14,6 @@ from support_backend.notifications import NOTIFICATION_SCRIPT_SHA256
 from tests._dashboard_logs_routes_fixtures import (
     _DashboardLogsRoutesTestSupport,
     )
-else:
-    from _dashboard_logs_routes_fixtures import (
-        _DashboardLogsRoutesTestSupport,
-    )
 
 class DashboardLogsRoutesTest(_DashboardLogsRoutesTestSupport):
     def test_auth_rbac_http_rejection_csp_and_sidebar_visibility(self) -> None:

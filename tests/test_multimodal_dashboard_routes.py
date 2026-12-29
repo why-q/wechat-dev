@@ -11,13 +11,6 @@ from tests._multimodal_dashboard_routes_fixtures import (
     _SVG_BYTES,
     _WEBP_BYTES,
     )
-else:
-    from _multimodal_dashboard_routes_fixtures import (
-        _BaseMultimodalRouteTestCase,
-        _PNG_BYTES,
-        _SVG_BYTES,
-        _WEBP_BYTES,
-    )
 
 class MediaServingRouteTests(_BaseMultimodalRouteTestCase):
     def test_media_endpoint_auth_cross_site_validation_and_serving(self) -> None:

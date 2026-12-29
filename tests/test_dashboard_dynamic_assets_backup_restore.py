@@ -24,12 +24,6 @@ from tests._dashboard_dynamic_assets_fixtures import (
     _PUBLIC_ORIGIN,
     _make_zip_bytes,
     )
-else:
-    from _dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _PUBLIC_ORIGIN,
-        _make_zip_bytes,
-    )
 
 class DashboardDynamicAssetsTestsBackupRestore(_DashboardDynamicAssetsTestsSupport):
     def test_backup_keeps_template_version_from_before_compression(self) -> None:

@@ -20,13 +20,6 @@ from tests._dashboard_dynamic_assets_fixtures import (
     _make_zip_bytes,
     _multipart_body,
     )
-else:
-    from _dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _PUBLIC_ORIGIN,
-        _make_zip_bytes,
-        _multipart_body,
-    )
 
 class DashboardDynamicAssetsTestsRestoreTransactions(_DashboardDynamicAssetsTestsSupport):
     def test_corpus_edits_wait_for_restore_snapshot_and_publish_or_rollback(self) -> None:

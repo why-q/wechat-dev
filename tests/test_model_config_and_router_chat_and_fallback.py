@@ -19,10 +19,6 @@ from support_backend.model_config import SLOT_TIER1_DECISION, SLOT_TIER2_RAG_CHA
 from tests._model_config_and_router_fixtures import (
     _TestUnifiedModelRouterSupport,
     )
-else:
-    from _model_config_and_router_fixtures import (
-        _TestUnifiedModelRouterSupport,
-    )
 
 class TestUnifiedModelRouter(_TestUnifiedModelRouterSupport):
     def test_build_reasoning_kwargs_supports_openai_and_deepseek_styles(self) -> None:

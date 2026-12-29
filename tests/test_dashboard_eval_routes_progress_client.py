@@ -6,10 +6,6 @@ import unittest
 from tests._dashboard_eval_routes_fixtures import (
     _TestDashboardEvalRoutesSupport,
     )
-else:
-    from _dashboard_eval_routes_fixtures import (
-        _TestDashboardEvalRoutesSupport,
-    )
 
 class TestDashboardEvalRoutesProgressClient(_TestDashboardEvalRoutesSupport):
     def test_eval_progress_script_embedded_on_all_tabs_and_starts_polling_after_soft_nav(self) -> None:

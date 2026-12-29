@@ -10,12 +10,6 @@ from tests._step5_routes_fixtures import (
     _Step5EndToEndRouteTestsSupport,
     _extract_cookie,
     )
-else:
-    from _step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-        _extract_cookie,
-    )
 
 class Step5EndToEndRouteTestsPasswordAndSessionSecurity(_Step5EndToEndRouteTestsSupport):
     def test_env_account_session_invalidated_on_password_rotation_and_logout(self):

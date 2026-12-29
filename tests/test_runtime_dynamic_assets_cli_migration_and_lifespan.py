@@ -21,12 +21,6 @@ from tests._runtime_dynamic_assets_fixtures import (
     _SEED_ASSETS_DIR,
     _STATIC_CORPUS_DIR,
     )
-else:
-    from _runtime_dynamic_assets_fixtures import (
-        _REPO_ROOT,
-        _SEED_ASSETS_DIR,
-        _STATIC_CORPUS_DIR,
-    )
 
 class CLIMigrationAndLifespanTests(unittest.TestCase):
     """Tests for CLI `migrate-assets` / `export-assets`, lazy exports, systemd unit, and lifespan."""

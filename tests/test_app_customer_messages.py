@@ -9,12 +9,6 @@ from tests._app_fixtures import (
     _message_xml,
     _signed_query,
     )
-else:
-    from _app_fixtures import (
-        _CallbackDashboardTestsSupport,
-        _message_xml,
-        _signed_query,
-    )
 
 class CallbackDashboardTestsCustomerMessages(_CallbackDashboardTestsSupport):
     def test_customer_message_is_bounded_in_utf8_and_keeps_citations(self):

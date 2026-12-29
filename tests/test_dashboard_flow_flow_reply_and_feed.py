@@ -17,11 +17,6 @@ from tests._dashboard_flow_fixtures import (
     _DashboardFlowStoreAndRouteTestsSupport,
     _basic_auth,
     )
-else:
-    from _dashboard_flow_fixtures import (
-        _DashboardFlowStoreAndRouteTestsSupport,
-        _basic_auth,
-    )
 
 class DashboardFlowStoreAndRouteTests(_DashboardFlowStoreAndRouteTestsSupport):
     def test_flow_reply_keeps_full_paragraphs_and_recovers_legacy_preview(self) -> None:

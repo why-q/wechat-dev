@@ -15,13 +15,6 @@ from tests._step5_routes_fixtures import (
     _editor_revision,
     _extract_cookie,
     )
-else:
-    from _step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-        _editor_revision,
-        _extract_cookie,
-    )
 
 class Step5EndToEndRouteTestsPresetPublishAndReview(_Step5EndToEndRouteTestsSupport):
     def test_preset_publish_write_error_and_concurrent_lock_safety(self):

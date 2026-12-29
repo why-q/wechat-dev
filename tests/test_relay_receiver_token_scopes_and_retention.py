@@ -13,10 +13,6 @@ import relay_receiver
 from tests._relay_receiver_fixtures import (
     _RelayReceiverTestsSupport,
     )
-else:
-    from _relay_receiver_fixtures import (
-        _RelayReceiverTestsSupport,
-    )
 
 class RelayReceiverTestsTokenScopesAndRetention(_RelayReceiverTestsSupport):
     def test_token_scope_split_separates_ingest_and_admin_endpoints(self):

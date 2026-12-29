@@ -26,14 +26,6 @@ from tests._prompts_catalog_fixtures import (
     _PromptCatalogTestsSupport,
     _copy_seed_dir,
     )
-else:
-    from _prompts_catalog_fixtures import (
-        CANONICAL_SYSTEM_IDS,
-        EXPECTED_LITERAL_PROMPTS,
-        SEED_PROMPTS_DIR,
-        _PromptCatalogTestsSupport,
-        _copy_seed_dir,
-    )
 
 class PromptCatalogTests(_PromptCatalogTestsSupport):
     def test_seed_files_match_system_specs_and_legacy_prompts_byte_for_byte(self) -> None:

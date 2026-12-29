@@ -7,10 +7,6 @@ from support_backend.filters import classify_message
 from tests._ignore_action_fixtures import (
     _IgnoreDashboardRouteTestsSupport,
     )
-else:
-    from _ignore_action_fixtures import (
-        _IgnoreDashboardRouteTestsSupport,
-    )
 
 class IgnoreDashboardRouteTestsSessionIgnoreAndHistory(_IgnoreDashboardRouteTestsSupport):
     def test_session_restore_form_stays_stale_when_new_message_arrives(self) -> None:

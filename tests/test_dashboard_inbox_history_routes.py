@@ -12,12 +12,6 @@ from tests._dashboard_inbox_fixtures import (
     _inbox_row_count,
     _row_li,
     )
-else:
-    from _dashboard_inbox_fixtures import (
-        _InboxProjectionTestsSupport,
-        _inbox_row_count,
-        _row_li,
-    )
 
 class InboxProjectionTestsHistoryRoutes(_InboxProjectionTestsSupport):
     def test_inbox_history_route_auth_redaction_expiry_and_modal_js(self):

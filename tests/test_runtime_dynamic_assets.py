@@ -17,12 +17,6 @@ from tests._runtime_dynamic_assets_fixtures import (
     _StubDecisionClient,
     _make_payload,
     )
-else:
-    from _runtime_dynamic_assets_fixtures import (
-        _SEED_ASSETS_DIR,
-        _StubDecisionClient,
-        _make_payload,
-    )
 
 class DynamicTemplatesRuntimeTests(unittest.IsolatedAsyncioTestCase):
     """End-to-end hot-reload tests covering all 10 required fixed-reply template slots."""

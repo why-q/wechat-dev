@@ -12,7 +12,7 @@ from support_backend.filter_rules import (
     render_filter_rule_markdown,
     reset_filter_rule_to_default,
     save_filter_rule_markdown,
-    test_filter_message,
+    test_filter_message as filter_message,
     toggle_filter_rule_enabled,
     validate_filter_regex,
 )
@@ -25,11 +25,6 @@ from support_backend.filters import (
 from tests._filter_rules_fixtures import (
     EXPECTED_SEED_IDS,
     SEED_FILTERS_DIR,
-    )
-else:
-    from _filter_rules_fixtures import (
-        EXPECTED_SEED_IDS,
-        SEED_FILTERS_DIR,
     )
 
 class FilterRuleSafetyAndCrudTests(unittest.TestCase):
@@ -376,7 +371,7 @@ class FilterRuleSafetyAndCrudTests(unittest.TestCase):
         cat = FilterRuleCatalog.from_dir(self.filters_dir)
 
         # Baseline without draft.
-        res_base = test_filter_message("加微信领考研资料", catalog=cat)
+        res_base = filter_message("加微信领考研资料", catalog=cat)
         self.assertTrue(res_base["ok"])
         self.assertEqual(res_base["category"], "question")
         self.assertFalse(res_base["draft_applied"])
@@ -393,7 +388,7 @@ class FilterRuleSafetyAndCrudTests(unittest.TestCase):
             enabled=True,
             patterns=(r"加微信领",),
         )
-        res_draft = test_filter_message("加微信领考研资料", catalog=cat, draft_markdown=draft_md)
+        res_draft = filter_message("加微信领考研资料", catalog=cat, draft_markdown=draft_md)
         self.assertTrue(res_draft["ok"])
         self.assertEqual(res_draft["category"], "invalid")
         self.assertEqual(res_draft["reason"], "spam_ad")
@@ -403,20 +398,20 @@ class FilterRuleSafetyAndCrudTests(unittest.TestCase):
         self.assertIsNone(cat.get("spam_preview"))
 
         # Closing ack preview.
-        res_ack = test_filter_message("好的，谢谢老师！", catalog=cat)
+        res_ack = filter_message("好的，谢谢老师！", catalog=cat)
         self.assertTrue(res_ack["ok"])
         self.assertEqual(res_ack["category"], "invalid")
         self.assertTrue(res_ack["is_closing_ack"])
 
         # Invalid draft returns validation_errors without applying.
         bad_draft = '---\nid: "bad"\ncategory: "invalid"\npatterns:\n  - ".*"\n---\n'
-        res_bad = test_filter_message("加微信领考研资料", catalog=cat, draft_markdown=bad_draft)
+        res_bad = filter_message("加微信领考研资料", catalog=cat, draft_markdown=bad_draft)
         self.assertFalse(res_bad["ok"])
         self.assertFalse(res_bad["draft_applied"])
         self.assertTrue(any("unguarded_wildcard_forbidden" in e for e in res_bad["validation_errors"]))
 
         # Non-text event preview.
-        res_evt = test_filter_message("", catalog=cat, msg_type="event", event="VIEW")
+        res_evt = filter_message("", catalog=cat, msg_type="event", event="VIEW")
         self.assertTrue(res_evt["ok"])
         self.assertEqual(res_evt["category"], "unsupported")
         self.assertEqual(res_evt["reason"], "wechat_event:VIEW")

@@ -16,10 +16,6 @@ from support_backend.notifications import (
 from tests._announcements_core_fixtures import (
     _AnnouncementNotificationHelperAndJsTestsSupport,
     )
-else:
-    from _announcements_core_fixtures import (
-        _AnnouncementNotificationHelperAndJsTestsSupport,
-    )
 
 class AnnouncementNotificationHelperAndJsTests(_AnnouncementNotificationHelperAndJsTestsSupport):
     def test_target_url_and_announcement_notification_levels(self) -> None:

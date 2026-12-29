@@ -17,10 +17,6 @@ from tests.test_history_restore_transaction import _write_asset_manifest
 from tests._history_maintenance_fixtures import (
     _HistoryMaintenanceRouteTestsSupport,
     )
-else:
-    from _history_maintenance_fixtures import (
-        _HistoryMaintenanceRouteTestsSupport,
-    )
 
 class HistoryMaintenanceRouteTestsPartialAssetRestore(_HistoryMaintenanceRouteTestsSupport):
     def test_partial_template_restore_preserves_local_seed_state(self) -> None:

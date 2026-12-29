@@ -7,10 +7,6 @@ from support_backend.dashboard_librarian import render_librarian_workbench
 from tests._dashboard_librarian_fixtures import (
     _sample_analytics,
     )
-else:
-    from _dashboard_librarian_fixtures import (
-        _sample_analytics,
-    )
 
 class LibrarianWorkbenchTests(unittest.TestCase):
     def _case_dialog(self, html_out: str, case_id: int, action: str) -> str:

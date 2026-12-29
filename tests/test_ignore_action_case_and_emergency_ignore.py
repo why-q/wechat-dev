@@ -7,11 +7,6 @@ from tests._ignore_action_fixtures import (
     _IgnoreDashboardRouteTestsSupport,
     _basic_auth,
     )
-else:
-    from _ignore_action_fixtures import (
-        _IgnoreDashboardRouteTestsSupport,
-        _basic_auth,
-    )
 
 class IgnoreDashboardRouteTests(_IgnoreDashboardRouteTestsSupport):
     def test_case_ignore_restore_and_emergency_confirm_gate(self) -> None:

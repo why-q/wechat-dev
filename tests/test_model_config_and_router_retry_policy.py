@@ -13,10 +13,6 @@ from support_backend.model_config import SLOT_TIER1_DECISION, SLOT_TIER2_RAG_CHA
 from tests._model_config_and_router_fixtures import (
     _TestUnifiedModelRouterSupport,
     )
-else:
-    from _model_config_and_router_fixtures import (
-        _TestUnifiedModelRouterSupport,
-    )
 
 class TestUnifiedModelRouterRetryPolicy(_TestUnifiedModelRouterSupport):
     def test_transient_429_backoff_respects_retry_after_and_non_retryable_fails_fast(self) -> None:

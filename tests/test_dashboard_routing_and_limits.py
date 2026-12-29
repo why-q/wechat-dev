@@ -7,10 +7,6 @@ from support_backend import dashboard as dashboard_module
 from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
     )
-else:
-    from _dashboard_fixtures import (
-        _DashboardRouteTestsSupport,
-    )
 
 class DashboardRouteTestsRoutingAndLimits(_DashboardRouteTestsSupport):
     def test_explicit_page_size_clears_legacy_dashboard_cookie_path_in_both_routes(self) -> None:

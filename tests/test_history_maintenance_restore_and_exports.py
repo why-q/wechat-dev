@@ -21,10 +21,6 @@ from tests.test_dashboard import _basic_auth
 from tests._history_maintenance_fixtures import (
     _HistoryMaintenanceRouteTestsSupport,
     )
-else:
-    from _history_maintenance_fixtures import (
-        _HistoryMaintenanceRouteTestsSupport,
-    )
 
 class HistoryMaintenanceRouteTestsRestoreAndExports(_HistoryMaintenanceRouteTestsSupport):
     def test_admin_restore_from_backup_zip_and_sqlite_rbac_csrf_and_validation(self) -> None:

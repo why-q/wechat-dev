@@ -14,12 +14,6 @@ from tests._relay_receiver_fixtures import (
     _RelayReceiverTestsSupport,
     _free_tcp_port,
     )
-else:
-    from _relay_receiver_fixtures import (
-        _ASGIClient,
-        _RelayReceiverTestsSupport,
-        _free_tcp_port,
-    )
 
 class RelayReceiverTestsForwardingAndSend(_RelayReceiverTestsSupport):
     def test_end_to_end_loopback_forward_from_cloud_callback_to_receiver(self):

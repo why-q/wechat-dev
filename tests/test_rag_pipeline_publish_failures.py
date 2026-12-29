@@ -11,10 +11,6 @@ from support_backend.rag_pipeline import RagPromotionManager
 from tests._rag_pipeline_fixtures import (
     _RagPromotionPipelineTestsSupport,
     )
-else:
-    from _rag_pipeline_fixtures import (
-        _RagPromotionPipelineTestsSupport,
-    )
 
 class RagPromotionPipelineTestsPublishFailures(_RagPromotionPipelineTestsSupport):
     def test_promote_staged_isolates_malformed_yaml_and_invalid_utf8_files(self):

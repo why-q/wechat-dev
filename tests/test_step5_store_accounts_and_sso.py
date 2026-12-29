@@ -24,11 +24,6 @@ from tests._step5_store_fixtures import (
     FakeClock,
     _Step5StoreTestsSupport,
     )
-else:
-    from _step5_store_fixtures import (
-        FakeClock,
-        _Step5StoreTestsSupport,
-    )
 
 class Step5StoreTests(_Step5StoreTestsSupport):
     def test_account_delete_migration_preserves_existing_users(self):

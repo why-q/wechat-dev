@@ -16,12 +16,6 @@ from tests._eval_workspace_fixtures import (
     V1_CASES,
     _TestEvalWorkspaceSupport,
     )
-else:
-    from _eval_workspace_fixtures import (
-        CORPUS_DIR,
-        V1_CASES,
-        _TestEvalWorkspaceSupport,
-    )
 
 class TestEvalWorkspaceModelAndPrivacyGuards(_TestEvalWorkspaceSupport):
     def test_sandbox_probe_respects_disabled_models_json_embedding_slot(self) -> None:

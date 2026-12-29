@@ -13,11 +13,6 @@ from tests._runtime_dynamic_assets_fixtures import (
     _SEED_ASSETS_DIR,
     _write_minimal_index,
     )
-else:
-    from _runtime_dynamic_assets_fixtures import (
-        _SEED_ASSETS_DIR,
-        _write_minimal_index,
-    )
 
 class ServiceMonitorAssetErrorsTests(unittest.IsolatedAsyncioTestCase):
     """Tests for ServiceMonitor surfacing corrupt template/filter .md load errors."""

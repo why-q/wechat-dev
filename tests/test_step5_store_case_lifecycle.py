@@ -8,11 +8,6 @@ from tests._step5_store_fixtures import (
     FakeClock,
     _Step5StoreTestsSupport,
     )
-else:
-    from _step5_store_fixtures import (
-        FakeClock,
-        _Step5StoreTestsSupport,
-    )
 
 class Step5StoreTestsCaseLifecycle(_Step5StoreTestsSupport):
     def test_reopen_recent_closed_staff_case_preserves_continuity_without_hijacking_new_topics(self):

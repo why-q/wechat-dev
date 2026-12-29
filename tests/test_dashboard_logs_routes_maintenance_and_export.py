@@ -10,11 +10,6 @@ from tests._dashboard_logs_routes_fixtures import (
     _DashboardLogsRoutesTestSupport,
     _PUBLIC_ORIGIN,
     )
-else:
-    from _dashboard_logs_routes_fixtures import (
-        _DashboardLogsRoutesTestSupport,
-        _PUBLIC_ORIGIN,
-    )
 
 class DashboardLogsRoutesTestMaintenanceAndExport(_DashboardLogsRoutesTestSupport):
     def test_purge_csrf_expired_and_debug(self) -> None:

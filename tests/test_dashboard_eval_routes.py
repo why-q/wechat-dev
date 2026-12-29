@@ -24,12 +24,6 @@ from tests._dashboard_eval_routes_fixtures import (
     _TestDashboardEvalRoutesSupport,
     _basic_auth,
     )
-else:
-    from _dashboard_eval_routes_fixtures import (
-        V1_CASES,
-        _TestDashboardEvalRoutesSupport,
-        _basic_auth,
-    )
 
 class TestDashboardEvalRoutes(_TestDashboardEvalRoutesSupport):
     def test_rbac_blocks_librarian_and_allows_admin_on_all_tabs(self) -> None:

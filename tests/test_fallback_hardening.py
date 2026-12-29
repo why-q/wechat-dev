@@ -32,10 +32,6 @@ from support_backend.schema import FlushOutcome
 from tests._fallback_hardening_fixtures import (
     _FallbackHardeningTestsSupport,
     )
-else:
-    from _fallback_hardening_fixtures import (
-        _FallbackHardeningTestsSupport,
-    )
 
 class FallbackHardeningTests(_FallbackHardeningTestsSupport):
     def test_1a_wechat_direct_client_retries_explicit_token_rejection_only(self):

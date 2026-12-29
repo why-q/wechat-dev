@@ -28,14 +28,6 @@ from tests._eval_runner_fixtures import (
     _StubRetrievedItem,
     _StubRetriever,
     )
-else:
-    from _eval_runner_fixtures import (
-        CORPUS_DIR,
-        V1_CASES_PATH,
-        _StubNode,
-        _StubRetrievedItem,
-        _StubRetriever,
-    )
 
 class TestScorecardMarkdown(unittest.TestCase):
     def test_format_scorecard_for_all_three_layers(self) -> None:

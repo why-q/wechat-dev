@@ -30,12 +30,6 @@ from tests._filter_rules_fixtures import (
     SEED_FILTERS_DIR,
     V1_EVAL_CASES_PATH,
     )
-else:
-    from _filter_rules_fixtures import (
-        EXPECTED_SEED_IDS,
-        SEED_FILTERS_DIR,
-        V1_EVAL_CASES_PATH,
-    )
 
 class SeedFilesAndParityTests(unittest.TestCase):
     @classmethod

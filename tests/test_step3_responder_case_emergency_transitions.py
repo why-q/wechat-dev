@@ -17,11 +17,6 @@ from tests._step3_responder_fixtures import (
     _PipelineFiltersAndKnowledgeRegressionTestsSupport,
     _commit_ready_for_triage,
     )
-else:
-    from _step3_responder_fixtures import (
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
-        _commit_ready_for_triage,
-    )
 
 class PipelineFiltersAndKnowledgeRegressionTestsCaseEmergencyTransitions(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_decision_route_emergency_overrides_active_case_and_creates_emergency_case(self):

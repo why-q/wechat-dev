@@ -23,10 +23,6 @@ from support_backend.model_config import (
 from tests._model_config_and_router_fixtures import (
     _TestUnifiedModelRouterSupport,
     )
-else:
-    from _model_config_and_router_fixtures import (
-        _TestUnifiedModelRouterSupport,
-    )
 
 class TestUnifiedModelRouterQueueAndProbe(_TestUnifiedModelRouterSupport):
     def test_concurrency_queue_rejects_excess_and_preserves_waiter(self) -> None:

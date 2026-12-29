@@ -33,13 +33,6 @@ from tests._monitor_fixtures import (
     _ServiceMonitorProbesTestSupport,
     _write_sample_index,
     )
-else:
-    from _monitor_fixtures import (
-        _FakePipeline,
-        _FakeResponder,
-        _ServiceMonitorProbesTestSupport,
-        _write_sample_index,
-    )
 
 class ServiceMonitorProbesTestDeepProbeAndRetention(_ServiceMonitorProbesTestSupport):
     async def test_systemone_deep_probe_uses_real_schema_end_to_end(self) -> None:

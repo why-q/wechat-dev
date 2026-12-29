@@ -10,11 +10,6 @@ from tests._support_backend_fixtures import (
     FakeClock,
     _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
     )
-else:
-    from _support_backend_fixtures import (
-        FakeClock,
-        _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
-    )
 
 class ExpiryPurgeAndDashboardAnalyticsTestsCollisionAndPipelineRecovery(_ExpiryPurgeAndDashboardAnalyticsTestsSupport):
     def test_inbox_older_closed_case_collision_visibility_and_two_turn_reply_scoping(self):

@@ -9,11 +9,6 @@ from tests._support_backend_fixtures import (
     FakeClock,
     _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
     )
-else:
-    from _support_backend_fixtures import (
-        FakeClock,
-        _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
-    )
 
 class ExpiryPurgeAndDashboardAnalyticsTestsAnalyticsAndIsolation(_ExpiryPurgeAndDashboardAnalyticsTestsSupport):
     def test_dashboard_admin_analytics_empty_and_populated(self):

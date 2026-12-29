@@ -23,10 +23,7 @@ from support_backend.prompts import PromptCatalog
 from support_backend.rag_pipeline import RagPromotionManager
 from support_backend.templates import TemplateCatalog
 
-try:
-    from tests.test_dashboard_rag import _HttpsASGIClient, _editor_revision, _multipart_body
-except ImportError:
-    from test_dashboard_rag import _HttpsASGIClient, _editor_revision, _multipart_body
+from tests._dashboard_rag_fixtures import _HttpsASGIClient, _editor_revision, _multipart_body
 
 _PUBLIC_ORIGIN = "https://dashboard.example.test"
 

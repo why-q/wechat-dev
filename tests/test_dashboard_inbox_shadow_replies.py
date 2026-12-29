@@ -11,11 +11,6 @@ from tests._dashboard_inbox_fixtures import (
     _InboxProjectionTestsSupport,
     _row_li,
     )
-else:
-    from _dashboard_inbox_fixtures import (
-        _InboxProjectionTestsSupport,
-        _row_li,
-    )
 
 class InboxProjectionTestsShadowReplies(_InboxProjectionTestsSupport):
     def test_shadow_drafts_follow_their_own_message_in_a_shared_batch(self):

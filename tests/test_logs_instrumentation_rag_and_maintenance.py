@@ -13,11 +13,6 @@ from tests._logs_instrumentation_fixtures import (
     _FakeClock,
     _LogsInstrumentationFlowTestsSupport,
     )
-else:
-    from _logs_instrumentation_fixtures import (
-        _FakeClock,
-        _LogsInstrumentationFlowTestsSupport,
-    )
 
 class LogsInstrumentationFlowTestsRagAndMaintenance(_LogsInstrumentationFlowTestsSupport):
     def test_rag_pipeline_logs_promote_rebuild_and_corrupt_manifest(self) -> None:

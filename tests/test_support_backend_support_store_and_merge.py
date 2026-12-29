@@ -9,10 +9,6 @@ from support_backend import SupportStore, classify_message
 from tests._support_backend_fixtures import (
     FakeClock,
     )
-else:
-    from _support_backend_fixtures import (
-        FakeClock,
-    )
 
 class SupportStoreAndMergeTests(unittest.TestCase):
     def setUp(self):

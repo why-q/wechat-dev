@@ -19,12 +19,6 @@ from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
     _basic_auth,
     )
-else:
-    from _dashboard_fixtures import (
-        _ASGIClient,
-        _DashboardRouteTestsSupport,
-        _basic_auth,
-    )
 
 class DashboardRouteTests(_DashboardRouteTestsSupport):
     def test_other_requests_can_progress_during_dashboard_analytics(self):

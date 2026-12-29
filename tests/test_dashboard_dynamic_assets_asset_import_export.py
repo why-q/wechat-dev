@@ -18,13 +18,6 @@ from tests._dashboard_dynamic_assets_fixtures import (
     _make_zip_bytes,
     _multipart_body,
     )
-else:
-    from _dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _PUBLIC_ORIGIN,
-        _make_zip_bytes,
-        _multipart_body,
-    )
 
 class DashboardDynamicAssetsTestsAssetImportExport(_DashboardDynamicAssetsTestsSupport):
     def test_zip_auto_import_export_and_zip_slip_rejection(self) -> None:

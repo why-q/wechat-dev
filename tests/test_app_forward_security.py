@@ -20,14 +20,6 @@ from tests._app_fixtures import (
     _message_xml,
     _signed_query,
     )
-else:
-    from _app_fixtures import (
-        _ASGIClient,
-        _CallbackDashboardTestsSupport,
-        _TOKEN,
-        _message_xml,
-        _signed_query,
-    )
 
 class CallbackDashboardTestsForwardSecurity(_CallbackDashboardTestsSupport):
     def test_cloud_expected_headers_reject_mismatches_but_allow_container_check(self):

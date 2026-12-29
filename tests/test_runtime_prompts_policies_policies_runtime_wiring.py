@@ -22,10 +22,6 @@ from support_backend.presets import PresetCatalog
 from tests._runtime_prompts_policies_fixtures import (
     _SEED_ASSETS_DIR,
     )
-else:
-    from _runtime_prompts_policies_fixtures import (
-        _SEED_ASSETS_DIR,
-    )
 
 class PoliciesRuntimeWiringTests(unittest.IsolatedAsyncioTestCase):
     """Verify all 4 required system policy slots affect runtime modules and hot-reload."""

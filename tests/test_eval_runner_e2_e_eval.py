@@ -25,14 +25,6 @@ from tests._eval_runner_fixtures import (
     _StubKnowledgeResponder,
     _StubRetriever,
     )
-else:
-    from _eval_runner_fixtures import (
-        CORPUS_DIR,
-        _StubDecisionClient,
-        _StubJudgeClient,
-        _StubKnowledgeResponder,
-        _StubRetriever,
-    )
 
 class TestE2EEval(unittest.TestCase):
     def test_eval_limits_reject_e2e_over_limit(self) -> None:

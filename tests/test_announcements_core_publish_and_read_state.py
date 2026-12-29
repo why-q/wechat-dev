@@ -7,10 +7,6 @@ from support_backend.notifications import build_announcement_target_url
 from tests._announcements_core_fixtures import (
     _AnnouncementsCoreStoreTestsSupport,
     )
-else:
-    from _announcements_core_fixtures import (
-        _AnnouncementsCoreStoreTestsSupport,
-    )
 
 class AnnouncementsCoreStoreTestsPublishAndReadState(_AnnouncementsCoreStoreTestsSupport):
     def test_monotonic_publish_seq_survives_delete_clear_history_and_restore(self) -> None:

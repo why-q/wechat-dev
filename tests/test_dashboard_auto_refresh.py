@@ -7,10 +7,6 @@ from support_backend import dashboard as dashboard_module
 from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
     )
-else:
-    from _dashboard_fixtures import (
-        _DashboardRouteTestsSupport,
-    )
 
 class DashboardRouteTestsAutoRefresh(_DashboardRouteTestsSupport):
     def test_librarian_workbench_auto_refresh_payload_and_js_runtime(self):

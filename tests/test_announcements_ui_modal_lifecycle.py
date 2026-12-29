@@ -9,10 +9,6 @@ from support_backend.dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT
 from tests._announcements_ui_fixtures import (
     _AnnouncementModalScriptRuntimeTestsSupport,
     )
-else:
-    from _announcements_ui_fixtures import (
-        _AnnouncementModalScriptRuntimeTestsSupport,
-    )
 
 class AnnouncementModalScriptRuntimeTests(_AnnouncementModalScriptRuntimeTestsSupport):
     def test_modal_script_lifecycle_xss_auto_open_events_sync_and_retry(self) -> None:

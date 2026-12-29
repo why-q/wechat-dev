@@ -23,10 +23,6 @@ from support_backend.dashboard import CLEAR_HISTORY_CONFIRM_PHRASE
 from tests._history_maintenance_fixtures import (
     _HistoryMaintenanceRouteTestsSupport,
     )
-else:
-    from _history_maintenance_fixtures import (
-        _HistoryMaintenanceRouteTestsSupport,
-    )
 
 class HistoryMaintenanceRouteTestsBackupAndRecovery(_HistoryMaintenanceRouteTestsSupport):
     def test_admin_one_click_backup_zip_contents_and_rbac(self) -> None:

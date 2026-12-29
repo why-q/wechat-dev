@@ -9,12 +9,6 @@ from tests._app_fixtures import (
     _message_xml,
     _signed_query,
     )
-else:
-    from _app_fixtures import (
-        _CallbackDashboardTestsSupport,
-        _message_xml,
-        _signed_query,
-    )
 
 class CallbackDashboardTestsCallbackValidation(_CallbackDashboardTestsSupport):
     def test_non_text_event_returns_success_without_sending(self):

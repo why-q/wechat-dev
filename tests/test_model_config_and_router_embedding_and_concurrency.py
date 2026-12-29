@@ -25,10 +25,6 @@ from support_backend.model_config import (
 from tests._model_config_and_router_fixtures import (
     _TestUnifiedModelRouterSupport,
     )
-else:
-    from _model_config_and_router_fixtures import (
-        _TestUnifiedModelRouterSupport,
-    )
 
 class TestUnifiedModelRouterEmbeddingAndConcurrency(_TestUnifiedModelRouterSupport):
     def test_embed_texts_mirror_failover_no_redirect_index_sorting_and_fail_closed(self) -> None:

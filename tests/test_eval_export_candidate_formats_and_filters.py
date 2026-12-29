@@ -14,10 +14,6 @@ from support_backend.eval_export import CSV_FIELDNAMES, export_eval_candidates
 from tests._eval_export_fixtures import (
     _ExportEvalCandidatesTestsSupport,
     )
-else:
-    from _eval_export_fixtures import (
-        _ExportEvalCandidatesTestsSupport,
-    )
 
 class ExportEvalCandidatesTests(_ExportEvalCandidatesTestsSupport):
     def test_export_jsonl_redaction_dedup_privacy_and_permissions(self) -> None:

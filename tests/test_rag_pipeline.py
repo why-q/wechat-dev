@@ -16,11 +16,6 @@ from tests._rag_pipeline_fixtures import (
     _RagPromotionPipelineTestsSupport,
     _corpus_mutation_exit_before_schedule,
     )
-else:
-    from _rag_pipeline_fixtures import (
-        _RagPromotionPipelineTestsSupport,
-        _corpus_mutation_exit_before_schedule,
-    )
 
 class RagPromotionPipelineTests(_RagPromotionPipelineTestsSupport):
     def test_stale_editor_cannot_restore_deleted_corpus_override(self):

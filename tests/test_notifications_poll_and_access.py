@@ -11,11 +11,6 @@ from tests._notifications_fixtures import (
     _NotificationRouteAndCSPTestsSupport,
     _basic_auth,
     )
-else:
-    from _notifications_fixtures import (
-        _NotificationRouteAndCSPTestsSupport,
-        _basic_auth,
-    )
 
 class NotificationRouteAndCSPTests(_NotificationRouteAndCSPTestsSupport):
     def test_poll_endpoint_auth_rbac_validation_and_headers(self):

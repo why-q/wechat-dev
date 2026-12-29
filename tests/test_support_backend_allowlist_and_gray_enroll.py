@@ -20,11 +20,6 @@ from tests._support_backend_fixtures import (
     _AsyncPipelineAndHttpTestsSupport,
     _async_asgi_request,
     )
-else:
-    from _support_backend_fixtures import (
-        _AsyncPipelineAndHttpTestsSupport,
-        _async_asgi_request,
-    )
 
 class AsyncPipelineAndHttpTestsAllowlistAndGrayEnroll(_AsyncPipelineAndHttpTestsSupport):
     def test_http_relay_wechat_with_merge_disabled_switch(self):

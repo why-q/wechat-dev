@@ -16,13 +16,6 @@ from tests._announcements_ui_fixtures import (
     _sample_announcements,
     _visible_text,
     )
-else:
-    from _announcements_ui_fixtures import (
-        _FORBIDDEN_JARGON,
-        _assert_csp_safe,
-        _sample_announcements,
-        _visible_text,
-    )
 
 class AnnouncementsPageTests(unittest.TestCase):
     def test_constants_and_result_notices_have_no_jargon(self) -> None:

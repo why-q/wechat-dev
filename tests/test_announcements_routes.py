@@ -14,13 +14,6 @@ from tests._announcements_routes_fixtures import (
     _extract_cookie_pairs,
     _extract_visible_text,
     )
-else:
-    from _announcements_routes_fixtures import (
-        _ASGIClient,
-        _AnnouncementsRoutesTestsSupport,
-        _extract_cookie_pairs,
-        _extract_visible_text,
-    )
 
 class AnnouncementsRoutesTests(_AnnouncementsRoutesTestsSupport):
     def test_role_separation_librarian_uses_topbar_icon_not_page(self) -> None:

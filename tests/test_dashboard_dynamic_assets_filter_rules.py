@@ -15,11 +15,6 @@ from tests._dashboard_dynamic_assets_fixtures import (
     _DashboardDynamicAssetsTestsSupport,
     _editor_revision,
     )
-else:
-    from _dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _editor_revision,
-    )
 
 class DashboardDynamicAssetsTestsFilterRules(_DashboardDynamicAssetsTestsSupport):
     def test_filter_rules_crud_redos_live_tester_and_regression_gate(self) -> None:

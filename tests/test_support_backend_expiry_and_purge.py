@@ -13,12 +13,6 @@ from tests._support_backend_fixtures import (
     _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
     _async_asgi_request,
     )
-else:
-    from _support_backend_fixtures import (
-        FakeClock,
-        _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
-        _async_asgi_request,
-    )
 
 class ExpiryPurgeAndDashboardAnalyticsTests(_ExpiryPurgeAndDashboardAnalyticsTestsSupport):
     def test_purge_expired_events_fk_cleanup_and_active_batch_protection(self):

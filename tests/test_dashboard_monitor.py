@@ -19,10 +19,6 @@ from support_backend.dashboard_monitor import (
 from tests._dashboard_monitor_fixtures import (
     _sample_rich_payload,
     )
-else:
-    from _dashboard_monitor_fixtures import (
-        _sample_rich_payload,
-    )
 
 class DashboardMonitorRenderTests(unittest.TestCase):
     def test_full_render_with_rich_payload_all_statuses_and_empty_history(self) -> None:

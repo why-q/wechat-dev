@@ -24,11 +24,6 @@ from tests._runtime_dynamic_assets_fixtures import (
     _SEED_ASSETS_DIR,
     _STATIC_CORPUS_DIR,
     )
-else:
-    from _runtime_dynamic_assets_fixtures import (
-        _SEED_ASSETS_DIR,
-        _STATIC_CORPUS_DIR,
-    )
 
 class EvalAndFilterRegressionTests(unittest.TestCase):
     """Tests for eval integration with custom FilterRuleCatalog and filter regression gate."""

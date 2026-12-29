@@ -13,12 +13,6 @@ from tests._multimodal_store_pipeline_fixtures import (
     _link_payload,
     _text_payload,
     )
-else:
-    from _multimodal_store_pipeline_fixtures import (
-        _FakeClock,
-        _link_payload,
-        _text_payload,
-    )
 
 class StickerAndLinkRoutingTests(unittest.TestCase):
     def setUp(self) -> None:

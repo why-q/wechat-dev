@@ -9,11 +9,6 @@ from tests._step5_store_fixtures import (
     FakeClock,
     _Step5StoreTestsSupport,
     )
-else:
-    from _step5_store_fixtures import (
-        FakeClock,
-        _Step5StoreTestsSupport,
-    )
 
 class Step5StoreTestsPresetDrafts(_Step5StoreTestsSupport):
     def test_preset_drafts_full_lifecycle(self):

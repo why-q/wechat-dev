@@ -9,10 +9,6 @@ from support_backend.notifications import NOTIFICATION_SCRIPT
 from tests._announcements_core_fixtures import (
     _AnnouncementNotificationHelperAndJsTestsSupport,
     )
-else:
-    from _announcements_core_fixtures import (
-        _AnnouncementNotificationHelperAndJsTestsSupport,
-    )
 
 class AnnouncementNotificationHelperAndJsTestsNotificationReadState(_AnnouncementNotificationHelperAndJsTestsSupport):
     def test_notification_client_js_unread_state_and_modal_open_on_toast_click(self) -> None:

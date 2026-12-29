@@ -11,10 +11,6 @@ from support_backend.filters import classify_message
 from tests._dashboard_inbox_fixtures import (
     _InboxProjectionTestsSupport,
     )
-else:
-    from _dashboard_inbox_fixtures import (
-        _InboxProjectionTestsSupport,
-    )
 
 class InboxProjectionTestsAutoReplyFilters(_InboxProjectionTestsSupport):
     def test_auto_reply_badge_record_and_filter(self):

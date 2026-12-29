@@ -13,10 +13,6 @@ from support_backend.knowledge import KnowledgeError
 from tests._step3_responder_fixtures import (
     _PipelineFiltersAndKnowledgeRegressionTestsSupport,
     )
-else:
-    from _step3_responder_fixtures import (
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
-    )
 
 class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeClientRuntime(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_rag_embedding_mirror_failover_across_index_build_live_query_and_ssrf_guard(self):

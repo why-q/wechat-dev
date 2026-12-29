@@ -12,10 +12,6 @@ import relay_receiver
 from tests._relay_receiver_fixtures import (
     _RelayReceiverTestsSupport,
     )
-else:
-    from _relay_receiver_fixtures import (
-        _RelayReceiverTestsSupport,
-    )
 
 class RelayReceiverTestsDirectClientAndCli(_RelayReceiverTestsSupport):
     def test_direct_client_does_not_resend_after_lost_response(self):

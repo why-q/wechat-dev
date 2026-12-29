@@ -15,10 +15,7 @@ from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog
 from support_backend.rag_pipeline import RagPromotionManager
 
-try:
-    from tests.test_dashboard_rag import _HttpsASGIClient, _PUBLIC_ORIGIN, _basic_header
-except ImportError:
-    from test_dashboard_rag import _HttpsASGIClient, _PUBLIC_ORIGIN, _basic_header
+from tests._dashboard_rag_fixtures import _HttpsASGIClient, _PUBLIC_ORIGIN, _basic_header
 
 def _tier2_index_process(mode, corpus_dir, index_dir, lock_attempted, ready, resume, done):
     from llama_index.core import Settings

@@ -17,13 +17,6 @@ from tests._app_fixtures import (
     _message_xml,
     _signed_query,
     )
-else:
-    from _app_fixtures import (
-        _CallbackDashboardTestsSupport,
-        _TOKEN,
-        _message_xml,
-        _signed_query,
-    )
 
 class CallbackDashboardTestsCloudForwarding(_CallbackDashboardTestsSupport):
     def test_cloud_callback_forwards_text_and_skips_rag_when_auto_reply_disabled(self):

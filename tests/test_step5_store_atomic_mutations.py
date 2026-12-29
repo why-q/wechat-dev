@@ -11,11 +11,6 @@ from tests._step5_store_fixtures import (
     FakeClock,
     _Step5StoreTestsSupport,
     )
-else:
-    from _step5_store_fixtures import (
-        FakeClock,
-        _Step5StoreTestsSupport,
-    )
 
 class Step5StoreTestsAtomicMutations(_Step5StoreTestsSupport):
     def test_preset_drafts_same_tick_monotonic_updated_at_epoch_cas(self):

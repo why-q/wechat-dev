@@ -11,11 +11,6 @@ from tests._notifications_fixtures import (
     _NotificationRouteAndCSPTestsSupport,
     _basic_auth,
     )
-else:
-    from _notifications_fixtures import (
-        _NotificationRouteAndCSPTestsSupport,
-        _basic_auth,
-    )
 
 class NotificationRouteAndCSPTestsServiceOutages(_NotificationRouteAndCSPTestsSupport):
     def test_service_down_notifications_skip_degraded_fallback_and_dedupe(self) -> None:

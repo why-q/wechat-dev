@@ -16,10 +16,6 @@ from support_backend.schema import SCHEMA_VERSION
 from tests._announcements_core_fixtures import (
     _AnnouncementsCoreStoreTestsSupport,
     )
-else:
-    from _announcements_core_fixtures import (
-        _AnnouncementsCoreStoreTestsSupport,
-    )
 
 class AnnouncementsCoreStoreTests(_AnnouncementsCoreStoreTestsSupport):
     def test_fresh_schema_v10_and_v8_v9_migrations(self) -> None:

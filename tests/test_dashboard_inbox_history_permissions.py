@@ -10,10 +10,6 @@ from support_backend.filters import classify_message
 from tests._dashboard_inbox_fixtures import (
     _InboxProjectionTestsSupport,
     )
-else:
-    from _dashboard_inbox_fixtures import (
-        _InboxProjectionTestsSupport,
-    )
 
 class InboxProjectionTestsHistoryPermissions(_InboxProjectionTestsSupport):
     def test_inbox_history_excludes_shadow_replies_until_promoted(self):

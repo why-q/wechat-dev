@@ -28,10 +28,6 @@ from support_backend.model_config import (
 from tests._model_config_and_router_fixtures import (
     _TestUnifiedModelRouterSupport,
     )
-else:
-    from _model_config_and_router_fixtures import (
-        _TestUnifiedModelRouterSupport,
-    )
 
 class TestUnifiedModelRouterOpenaiProtocolAndSsrf(_TestUnifiedModelRouterSupport):
     def test_openai_responses_protocol_caller_reasoning_degradation_and_failover(self) -> None:

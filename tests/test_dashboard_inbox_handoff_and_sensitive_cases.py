@@ -10,10 +10,6 @@ from support_backend.filters import classify_message
 from tests._dashboard_inbox_fixtures import (
     _InboxProjectionTestsSupport,
     )
-else:
-    from _dashboard_inbox_fixtures import (
-        _InboxProjectionTestsSupport,
-    )
 
 class InboxProjectionTestsHandoffAndSensitiveCases(_InboxProjectionTestsSupport):
     def test_replying_to_gray_enroll_inbox_item_skips_preset_draft_scan_and_redacts_target(self):

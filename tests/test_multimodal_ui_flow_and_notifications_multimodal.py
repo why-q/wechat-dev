@@ -15,11 +15,6 @@ from tests._multimodal_ui_fixtures import (
     FRIENDLY_PLACEHOLDER,
     RAW_WECHAT_PLACEHOLDER,
     )
-else:
-    from _multimodal_ui_fixtures import (
-        FRIENDLY_PLACEHOLDER,
-        RAW_WECHAT_PLACEHOLDER,
-    )
 
 class FlowAndNotificationsMultimodalTests(unittest.TestCase):
     def test_dashboard_flow_placeholder_and_context_link_labels(self) -> None:

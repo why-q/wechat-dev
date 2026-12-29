@@ -13,10 +13,7 @@ from support_backend.db import SupportStore
 from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog
 
-try:
-    from tests.test_app import _ASGIClient
-except ImportError:
-    from test_app import _ASGIClient
+from tests._app_fixtures import _ASGIClient
 
 _PUBLIC_ORIGIN = "https://dashboard.example.test"
 

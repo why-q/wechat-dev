@@ -18,11 +18,6 @@ from tests._history_maintenance_fixtures import (
     _HistoryMaintenanceStoreTestsSupport,
     _seed_full_store,
     )
-else:
-    from _history_maintenance_fixtures import (
-        _HistoryMaintenanceStoreTestsSupport,
-        _seed_full_store,
-    )
 
 class HistoryMaintenanceStoreTests(_HistoryMaintenanceStoreTestsSupport):
     def test_clear_operational_history_wipes_all_history_preserves_config_and_monotonic_ids(self) -> None:

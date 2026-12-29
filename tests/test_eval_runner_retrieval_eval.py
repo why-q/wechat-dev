@@ -13,12 +13,6 @@ from tests._eval_runner_fixtures import (
     _StubRetrievedItem,
     _StubRetriever,
     )
-else:
-    from _eval_runner_fixtures import (
-        _StubNode,
-        _StubRetrievedItem,
-        _StubRetriever,
-    )
 
 class TestRetrievalEval(unittest.TestCase):
     def _make_cases(self) -> list[EvalCase]:

@@ -22,11 +22,6 @@ from tests._step3_responder_fixtures import (
     FakeTier2Responder,
     _commit_ready_for_triage,
     )
-else:
-    from _step3_responder_fixtures import (
-        FakeTier2Responder,
-        _commit_ready_for_triage,
-    )
 
 class RagPresetAutoScanTests(unittest.TestCase):
     """Tier 2 (RAG) auto-replies can sediment 1. preset drafts when opted in."""

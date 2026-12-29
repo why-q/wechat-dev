@@ -23,13 +23,6 @@ from tests._eval_workspace_fixtures import (
     V1_CASES,
     _TestEvalWorkspaceSupport,
     )
-else:
-    from _eval_workspace_fixtures import (
-        CORPUS_DIR,
-        REPO_ROOT,
-        V1_CASES,
-        _TestEvalWorkspaceSupport,
-    )
 
 class TestEvalWorkspace(_TestEvalWorkspaceSupport):
     def test_unified_cases_save_delete_and_deterministic_run(self) -> None:

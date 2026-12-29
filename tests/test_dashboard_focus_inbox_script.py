@@ -9,10 +9,6 @@ from urllib.parse import urlencode
 from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
     )
-else:
-    from _dashboard_fixtures import (
-        _DashboardRouteTestsSupport,
-    )
 
 class DashboardRouteTestsFocusInboxScript(_DashboardRouteTestsSupport):
     def test_pass2_focus_case_only_inbox_cookie_path_redirects_batch_cap_lazy_loads_and_js(self) -> None:

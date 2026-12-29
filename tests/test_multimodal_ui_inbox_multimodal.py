@@ -14,14 +14,6 @@ from tests._multimodal_ui_fixtures import (
     _ButtonNestingChecker,
     _VisibleTextExtractor,
     )
-else:
-    from _multimodal_ui_fixtures import (
-        FORBIDDEN_LIBRARIAN_JARGON,
-        FRIENDLY_PLACEHOLDER,
-        RAW_WECHAT_PLACEHOLDER,
-        _ButtonNestingChecker,
-        _VisibleTextExtractor,
-    )
 
 class InboxMultimodalTests(unittest.TestCase):
     def test_render_inbox_stickers_links_images_staff_media_and_history_reply(self) -> None:

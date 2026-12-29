@@ -9,10 +9,6 @@ from support_backend import SupportPipeline, SupportStore
 from tests._step3_responder_fixtures import (
     _PipelineFiltersAndKnowledgeRegressionTestsSupport,
     )
-else:
-    from _step3_responder_fixtures import (
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
-    )
 
 class PipelineFiltersAndKnowledgeRegressionTestsSchedulerRecovery(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_pipeline_bounded_scheduler_drain_draining_tasks_on_purge_and_sqlite_recovery(self):

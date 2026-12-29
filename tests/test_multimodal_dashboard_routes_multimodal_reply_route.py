@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from typing import Any
 from unittest import mock
 from urllib.parse import quote, urlencode
 from support_backend import dashboard as dashboard_module
@@ -16,17 +17,6 @@ from tests._multimodal_dashboard_routes_fixtures import (
     _SVG_BYTES,
     _WEBP_BYTES,
     _multipart_body,
-    )
-else:
-    from _multimodal_dashboard_routes_fixtures import (
-        _BaseMultimodalRouteTestCase,
-        _FORBIDDEN_LIBRARIAN_JARGON,
-        _GIF_BYTES,
-        _JPG_BYTES,
-        _PNG_BYTES,
-        _SVG_BYTES,
-        _WEBP_BYTES,
-        _multipart_body,
     )
 
 class MultimodalReplyRouteTests(_BaseMultimodalRouteTestCase):

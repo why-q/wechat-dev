@@ -12,10 +12,6 @@ from support_backend.rag_pipeline import export_dynamic_corpus
 from tests._rag_pipeline_fixtures import (
     _RagPromotionPipelineTestsSupport,
     )
-else:
-    from _rag_pipeline_fixtures import (
-        _RagPromotionPipelineTestsSupport,
-    )
 
 class RagPromotionPipelineTestsPromotionAndExport(_RagPromotionPipelineTestsSupport):
     def test_promote_staged_to_tier2_triggers_async_rebuild_and_hot_reload(self):

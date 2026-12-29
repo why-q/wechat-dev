@@ -11,11 +11,6 @@ from tests._ignore_action_fixtures import (
     _IgnoreDashboardRouteTestsSupport,
     _basic_auth,
     )
-else:
-    from _ignore_action_fixtures import (
-        _IgnoreDashboardRouteTestsSupport,
-        _basic_auth,
-    )
 
 class IgnoreDashboardRouteTestsStaleFormsAndPreviews(_IgnoreDashboardRouteTestsSupport):
     def test_ignore_forms_go_stale_after_reader_image(self) -> None:

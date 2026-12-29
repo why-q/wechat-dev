@@ -16,10 +16,6 @@ from support_backend.filters import FilterDecision
 from tests._history_maintenance_fixtures import (
     _HistoryMaintenanceStoreTestsSupport,
     )
-else:
-    from _history_maintenance_fixtures import (
-        _HistoryMaintenanceStoreTestsSupport,
-    )
 
 class HistoryMaintenanceStoreTestsMediaRestoreAndCleanup(_HistoryMaintenanceStoreTestsSupport):
     def test_restore_media_keeps_live_bytes_on_failure_and_retries_name_collision(self) -> None:

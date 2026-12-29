@@ -7,10 +7,6 @@ from support_backend.filters import FilterDecision
 from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
     )
-else:
-    from _dashboard_fixtures import (
-        _DashboardRouteTestsSupport,
-    )
 
 class DashboardRouteTestsAnalyticsAndCaseActions(_DashboardRouteTestsSupport):
     def test_live_charts_inline_css_and_librarian_case_closure_flow(self):

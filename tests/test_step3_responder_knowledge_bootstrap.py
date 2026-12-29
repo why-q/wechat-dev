@@ -11,10 +11,6 @@ from support_backend.knowledge import KnowledgeError
 from tests._step3_responder_fixtures import (
     _PipelineFiltersAndKnowledgeRegressionTestsSupport,
     )
-else:
-    from _step3_responder_fixtures import (
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
-    )
 
 class PipelineFiltersAndKnowledgeRegressionTestsKnowledgeBootstrap(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_knowledge_build_and_reload_use_model_router_embedding_and_url_validation(self):

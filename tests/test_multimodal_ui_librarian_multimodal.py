@@ -10,13 +10,6 @@ from tests._multimodal_ui_fixtures import (
     RAW_WECHAT_PLACEHOLDER,
     _VisibleTextExtractor,
     )
-else:
-    from _multimodal_ui_fixtures import (
-        FORBIDDEN_LIBRARIAN_JARGON,
-        FRIENDLY_PLACEHOLDER,
-        RAW_WECHAT_PLACEHOLDER,
-        _VisibleTextExtractor,
-    )
 
 class LibrarianMultimodalTests(unittest.TestCase):
     def test_case_thread_media_links_stickers_reply_form_and_zero_jargon(self) -> None:

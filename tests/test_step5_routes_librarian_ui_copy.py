@@ -11,11 +11,6 @@ from tests._step5_routes_fixtures import (
     _CookieASGIClient,
     _Step5EndToEndRouteTestsSupport,
     )
-else:
-    from _step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-    )
 
 class Step5EndToEndRouteTestsLibrarianUiCopy(_Step5EndToEndRouteTestsSupport):
     def test_librarian_visible_pages_and_notices_contain_zero_developer_jargon(self):

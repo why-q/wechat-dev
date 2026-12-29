@@ -29,15 +29,6 @@ from tests._staff_feedback_routes_fixtures import (
     _basic_auth,
     _build_multipart,
     )
-else:
-    from _staff_feedback_routes_fixtures import (
-        _ASGIClient,
-        _FAKE_MP4,
-        _FAKE_WEBM,
-        _PNG_1X1,
-        _basic_auth,
-        _build_multipart,
-    )
 
 class StaffFeedbackRoutesTests(unittest.TestCase):
     def setUp(self) -> None:

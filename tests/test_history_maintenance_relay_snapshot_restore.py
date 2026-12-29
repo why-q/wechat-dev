@@ -15,11 +15,6 @@ from tests._history_maintenance_fixtures import (
     _HistoryMaintenanceStoreTestsSupport,
     _seed_full_store,
     )
-else:
-    from _history_maintenance_fixtures import (
-        _HistoryMaintenanceStoreTestsSupport,
-        _seed_full_store,
-    )
 
 class HistoryMaintenanceStoreTestsRelaySnapshotRestore(_HistoryMaintenanceStoreTestsSupport):
     def test_relay_event_store_snapshot_and_clear_all_keeps_seq_monotonic(self) -> None:

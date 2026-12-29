@@ -10,10 +10,6 @@ from support_backend.notifications import NOTIFICATION_SCRIPT
 from tests._announcements_ui_fixtures import (
     _AnnouncementModalScriptRuntimeTestsSupport,
     )
-else:
-    from _announcements_ui_fixtures import (
-        _AnnouncementModalScriptRuntimeTestsSupport,
-    )
 
 class AnnouncementModalScriptRuntimeTestsModalPolling(_AnnouncementModalScriptRuntimeTestsSupport):
     def test_modal_script_self_polls_without_notif_bar_and_defers_popover_while_open(self) -> None:

@@ -13,11 +13,6 @@ from tests._support_backend_fixtures import (
     FakeClock,
     _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
     )
-else:
-    from _support_backend_fixtures import (
-        FakeClock,
-        _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
-    )
 
 class ExpiryPurgeAndDashboardAnalyticsTestsIndexesAndPermissions(_ExpiryPurgeAndDashboardAnalyticsTestsSupport):
     def test_indexes_case_with_messages_schema_downgrade_recovery_and_inbox_retention(self):

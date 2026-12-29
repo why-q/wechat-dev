@@ -9,11 +9,6 @@ from tests._dashboard_fixtures import (
     _ASGIClient,
     _DashboardRouteTestsSupport,
     )
-else:
-    from _dashboard_fixtures import (
-        _ASGIClient,
-        _DashboardRouteTestsSupport,
-    )
 
 class DashboardRouteTestsVisualShell(_DashboardRouteTestsSupport):
     def test_collapsible_sidebar_and_mobile_drawer_markup(self) -> None:

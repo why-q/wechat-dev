@@ -17,12 +17,6 @@ from tests._eval_workspace_fixtures import (
     V1_CASES,
     _TestEvalWorkspaceSupport,
     )
-else:
-    from _eval_workspace_fixtures import (
-        CORPUS_DIR,
-        V1_CASES,
-        _TestEvalWorkspaceSupport,
-    )
 
 class TestEvalWorkspaceReportsAndJobs(_TestEvalWorkspaceSupport):
     def test_eval_limits_preserve_workspace_clamping(self) -> None:

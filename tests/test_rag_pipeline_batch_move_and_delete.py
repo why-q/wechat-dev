@@ -8,12 +8,6 @@ from tests._rag_pipeline_fixtures import (
     _RagPromotionPipelineTestsSupport,
     _basic_header,
     )
-else:
-    from _rag_pipeline_fixtures import (
-        _PUBLIC_ORIGIN,
-        _RagPromotionPipelineTestsSupport,
-        _basic_header,
-    )
 
 class RagPromotionPipelineTestsBatchMoveAndDelete(_RagPromotionPipelineTestsSupport):
     def test_batch_delete_dynamic_tier2_and_background_coalesces_rebuild_and_renders_controls(self):

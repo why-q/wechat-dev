@@ -22,10 +22,7 @@ from support_backend.pipeline import SupportPipeline
 from support_backend.presets import PresetCatalog, write_dynamic_preset
 from support_backend.responder import SupportResponder
 
-try:
-    from tests.test_dashboard_rag import _editor_revision
-except ImportError:
-    from test_dashboard_rag import _editor_revision
+from tests._dashboard_rag_fixtures import _editor_revision
 
 
 def _basic_auth(username: str, password: str) -> str:

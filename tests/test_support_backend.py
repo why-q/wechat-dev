@@ -9,10 +9,6 @@ from support_backend import classify_message
 from tests._support_backend_fixtures import (
     _async_asgi_request,
     )
-else:
-    from _support_backend_fixtures import (
-        _async_asgi_request,
-    )
 
 class FilterClassificationTests(unittest.TestCase):
     def test_unsupported_events_media_and_bare_urls(self):

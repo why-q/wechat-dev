@@ -16,16 +16,6 @@ from tests._multimodal_store_pipeline_fixtures import (
     _link_payload,
     _text_payload,
     )
-else:
-    from _multimodal_store_pipeline_fixtures import (
-        _GIF_BYTES,
-        _ImageSchemeAAndRetentionTestsSupport,
-        _JPEG_BYTES,
-        _PNG_BYTES,
-        _image_payload,
-        _link_payload,
-        _text_payload,
-    )
 
 class ImageSchemeAAndRetentionTests(_ImageSchemeAAndRetentionTestsSupport):
     def test_isolated_image_silent_download_sanitized_projection_and_gif(self) -> None:

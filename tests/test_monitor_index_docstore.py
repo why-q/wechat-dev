@@ -14,11 +14,6 @@ from tests._monitor_fixtures import (
     _ServiceMonitorProbesTestSupport,
     _write_sample_index,
     )
-else:
-    from _monitor_fixtures import (
-        _ServiceMonitorProbesTestSupport,
-        _write_sample_index,
-    )
 
 class ServiceMonitorProbesTestIndexDocstore(_ServiceMonitorProbesTestSupport):
     async def test_rag_index_docstore_reuses_counts_until_replaced_or_modified(self) -> None:

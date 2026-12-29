@@ -10,16 +10,11 @@ from support_backend.assets_migration import migrate_runtime_assets
 from support_backend.presets import PresetCatalog
 from support_backend.templates import TemplateCatalog, render_template_markdown
 
+from tests._dashboard_rag_fixtures import _editor_revision, _multipart_body
 from tests._dashboard_dynamic_assets_fixtures import (
     _DashboardDynamicAssetsTestsSupport,
     _PUBLIC_ORIGIN,
     _basic_header,
-    )
-else:
-    from _dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _PUBLIC_ORIGIN,
-        _basic_header,
     )
 
 class DashboardDynamicAssetsTests(_DashboardDynamicAssetsTestsSupport):

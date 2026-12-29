@@ -16,10 +16,6 @@ from fastapi.testclient import TestClient
 from tests._fallback_hardening_fixtures import (
     _FallbackHardeningTestsSupport,
     )
-else:
-    from _fallback_hardening_fixtures import (
-        _FallbackHardeningTestsSupport,
-    )
 
 class FallbackHardeningTestsCloudMaintenanceReceipts(_FallbackHardeningTestsSupport):
     def test_5_app_cloud_forward_sends_maintenance_reply_on_third_failure(self):

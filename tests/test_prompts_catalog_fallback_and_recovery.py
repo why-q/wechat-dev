@@ -21,12 +21,6 @@ from tests._prompts_catalog_fixtures import (
     _PromptCatalogTestsSupport,
     _copy_seed_dir,
     )
-else:
-    from _prompts_catalog_fixtures import (
-        SEED_PROMPTS_DIR,
-        _PromptCatalogTestsSupport,
-        _copy_seed_dir,
-    )
 
 class PromptCatalogTestsFallbackAndRecovery(_PromptCatalogTestsSupport):
     def test_corrupt_missing_and_duplicate_files_fallback_safely_with_load_errors(self) -> None:

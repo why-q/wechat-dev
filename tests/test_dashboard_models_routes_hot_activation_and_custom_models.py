@@ -8,10 +8,6 @@ import unittest
 from tests._dashboard_models_routes_fixtures import (
     _TestDashboardModelsRoutesSupport,
     )
-else:
-    from _dashboard_models_routes_fixtures import (
-        _TestDashboardModelsRoutesSupport,
-    )
 
 class TestDashboardModelsRoutesHotActivationAndCustomModels(_TestDashboardModelsRoutesSupport):
     def test_saving_rag_embedding_hot_activates_cold_started_tier2_responder(self) -> None:

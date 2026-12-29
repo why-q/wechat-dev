@@ -22,13 +22,6 @@ from tests._dashboard_rag_fixtures import (
     _editor_revision,
     _multipart_body,
     )
-else:
-    from _dashboard_rag_fixtures import (
-        _DashboardRagTestsSupport,
-        _PUBLIC_ORIGIN,
-        _editor_revision,
-        _multipart_body,
-    )
 
 class DashboardRagTestsManifestAndBatchOperations(_DashboardRagTestsSupport):
     def test_malformed_yaml_and_non_utf8_md_do_not_crash_rag_listing(self):

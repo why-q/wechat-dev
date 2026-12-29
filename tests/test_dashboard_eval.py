@@ -13,14 +13,6 @@ from tests._dashboard_eval_fixtures import (
     _sample_cases,
     _sample_e2e_report,
     )
-else:
-    from _dashboard_eval_fixtures import (
-        _INLINE_HANDLER_RE,
-        _REPO_ROOT,
-        _audit_html,
-        _sample_cases,
-        _sample_e2e_report,
-    )
 
 class TestDashboardEvalRenderer(unittest.TestCase):
     def test_runs_tab_renders_gates_history_and_diagnostics(self) -> None:

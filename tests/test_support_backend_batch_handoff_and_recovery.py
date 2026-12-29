@@ -17,11 +17,6 @@ from tests._support_backend_fixtures import (
     FakeClock,
     _AsyncPipelineAndHttpTestsSupport,
     )
-else:
-    from _support_backend_fixtures import (
-        FakeClock,
-        _AsyncPipelineAndHttpTestsSupport,
-    )
 
 class AsyncPipelineAndHttpTestsBatchHandoffAndRecovery(_AsyncPipelineAndHttpTestsSupport):
     def test_preflushed_snapshot_skips_triage_after_explicit_handoff(self):

@@ -11,10 +11,6 @@ from support_backend.filters import GRAY_ENROLL_ADDED_REPLY, FilterDecision, cla
 from tests._dashboard_flow_fixtures import (
     _DashboardFlowStoreAndRouteTestsSupport,
     )
-else:
-    from _dashboard_flow_fixtures import (
-        _DashboardFlowStoreAndRouteTestsSupport,
-    )
 
 class DashboardFlowStoreAndRouteTestsEventCollisions(_DashboardFlowStoreAndRouteTestsSupport):
     def test_flow_events_outbound_collision_batch_vs_case_with_and_without_triage(self) -> None:

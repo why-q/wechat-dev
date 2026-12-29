@@ -10,10 +10,6 @@ from urllib.parse import urlencode
 from tests._step5_routes_fixtures import (
     _Step5EndToEndRouteTestsSupport,
     )
-else:
-    from _step5_routes_fixtures import (
-        _Step5EndToEndRouteTestsSupport,
-    )
 
 class Step5EndToEndRouteTests(_Step5EndToEndRouteTestsSupport):
     def test_workbench_chat_is_private_and_requires_view_permission_and_origin(self):

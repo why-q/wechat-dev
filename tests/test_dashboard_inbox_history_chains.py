@@ -10,10 +10,6 @@ from support_backend.filters import classify_message
 from tests._dashboard_inbox_fixtures import (
     _InboxProjectionTestsSupport,
     )
-else:
-    from _dashboard_inbox_fixtures import (
-        _InboxProjectionTestsSupport,
-    )
 
 class InboxProjectionTestsHistoryChains(_InboxProjectionTestsSupport):
     def test_inbox_history_new_topic_only_returns_single_message_and_isolates_prior_topics(self):

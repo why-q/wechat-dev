@@ -13,12 +13,6 @@ from tests._eval_workspace_fixtures import (
     V1_CASES,
     _TestEvalWorkspaceSupport,
     )
-else:
-    from _eval_workspace_fixtures import (
-        CORPUS_DIR,
-        V1_CASES,
-        _TestEvalWorkspaceSupport,
-    )
 
 class TestEvalWorkspaceJobLifecycle(_TestEvalWorkspaceSupport):
     def test_deterministic_blocks_while_running_and_clears_stale_failed_job(self) -> None:

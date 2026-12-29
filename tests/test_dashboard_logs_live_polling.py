@@ -7,10 +7,6 @@ from support_backend.dashboard_logs import LOGS_SCRIPT
 from tests._dashboard_logs_fixtures import (
     _DashboardLogsRenderTestsSupport,
     )
-else:
-    from _dashboard_logs_fixtures import (
-        _DashboardLogsRenderTestsSupport,
-    )
 
 class DashboardLogsRenderTestsLivePolling(_DashboardLogsRenderTestsSupport):
     def test_logs_script_live_poll_burst_catches_up_without_skipping(self) -> None:

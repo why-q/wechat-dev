@@ -8,10 +8,6 @@ from support_backend.dashboard_flow import FLOW_SCRIPT, resolve_flight_plan
 from tests._dashboard_flow_fixtures import (
     _DashboardFlowUnitTestsSupport,
     )
-else:
-    from _dashboard_flow_fixtures import (
-        _DashboardFlowUnitTestsSupport,
-    )
 
 class DashboardFlowUnitTestsFlowScript(_DashboardFlowUnitTestsSupport):
     def test_flow_script_scroll_to_visualizer_runtime_behavior(self) -> None:

@@ -33,11 +33,6 @@ from tests._assets_migration_fixtures import (
     _AssetsMigrationTestsSupport,
     _migrate_with_seed_state_barrier,
     )
-else:
-    from _assets_migration_fixtures import (
-        _AssetsMigrationTestsSupport,
-        _migrate_with_seed_state_barrier,
-    )
 
 class AssetsMigrationTests(_AssetsMigrationTestsSupport):
     def test_seed_state_helpers_and_directory_resolvers(self) -> None:

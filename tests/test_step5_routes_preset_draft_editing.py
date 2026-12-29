@@ -13,12 +13,6 @@ from tests._step5_routes_fixtures import (
     _Step5EndToEndRouteTestsSupport,
     _extract_cookie,
     )
-else:
-    from _step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-        _extract_cookie,
-    )
 
 class Step5EndToEndRouteTestsPresetDraftEditing(_Step5EndToEndRouteTestsSupport):
     def test_reply_trigger_kind_draft_from_case_and_model_router_preset_wiring(self):

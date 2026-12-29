@@ -21,12 +21,6 @@ from tests._support_backend_fixtures import (
     _AsyncPipelineAndHttpTestsSupport,
     _async_asgi_request,
     )
-else:
-    from _support_backend_fixtures import (
-        FakeClock,
-        _AsyncPipelineAndHttpTestsSupport,
-        _async_asgi_request,
-    )
 
 class AsyncPipelineAndHttpTests(_AsyncPipelineAndHttpTestsSupport):
     def test_restart_recovery_flushes_overdue_and_reschedules_pending(self):

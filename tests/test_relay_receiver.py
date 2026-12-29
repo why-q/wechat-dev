@@ -17,10 +17,6 @@ import relay_receiver
 from tests._relay_receiver_fixtures import (
     _RelayReceiverTestsSupport,
     )
-else:
-    from _relay_receiver_fixtures import (
-        _RelayReceiverTestsSupport,
-    )
 
 class RelayReceiverTests(_RelayReceiverTestsSupport):
     def test_index_closes_connection_when_pragma_fails(self):

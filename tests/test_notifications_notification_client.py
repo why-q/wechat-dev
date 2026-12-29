@@ -12,11 +12,6 @@ from tests._notifications_fixtures import (
     _NotificationRouteAndCSPTestsSupport,
     _basic_auth,
     )
-else:
-    from _notifications_fixtures import (
-        _NotificationRouteAndCSPTestsSupport,
-        _basic_auth,
-    )
 
 class NotificationRouteAndCSPTestsNotificationClient(_NotificationRouteAndCSPTestsSupport):
     def test_notification_client_js_burst_pagination_and_db_reset_cursor(self):

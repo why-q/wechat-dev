@@ -10,10 +10,7 @@ from fastapi import FastAPI
 from support_backend import PresetCatalog, SupportPipeline, SupportResponder, SupportStore
 from support_backend.dashboard import create_dashboard_router
 
-try:
-    from tests.test_dashboard_rag import _editor_revision
-except ImportError:
-    from test_dashboard_rag import _editor_revision
+from tests._dashboard_rag_fixtures import _editor_revision
 
 class _CookieASGIClient:
     def __init__(self, app: FastAPI):

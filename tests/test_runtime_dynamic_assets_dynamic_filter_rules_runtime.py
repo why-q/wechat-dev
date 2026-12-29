@@ -16,12 +16,6 @@ from tests._runtime_dynamic_assets_fixtures import (
     _StubDecisionClient,
     _make_payload,
     )
-else:
-    from _runtime_dynamic_assets_fixtures import (
-        _SEED_ASSETS_DIR,
-        _StubDecisionClient,
-        _make_payload,
-    )
 
 class DynamicFilterRulesRuntimeTests(unittest.IsolatedAsyncioTestCase):
     """End-to-end hot-reload tests for dynamic filter rules across pipeline, store, and responder."""

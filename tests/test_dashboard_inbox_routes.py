@@ -9,10 +9,6 @@ from support_backend.filters import FilterDecision, classify_message
 from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
     )
-else:
-    from _dashboard_fixtures import (
-        _DashboardRouteTestsSupport,
-    )
 
 class DashboardRouteTestsInboxRoutes(_DashboardRouteTestsSupport):
     def test_librarian_inbox_auto_reply_filter_query_param(self) -> None:

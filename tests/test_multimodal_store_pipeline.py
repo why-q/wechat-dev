@@ -20,14 +20,6 @@ from tests._multimodal_store_pipeline_fixtures import (
     _image_payload,
     _text_payload,
     )
-else:
-    from _multimodal_store_pipeline_fixtures import (
-        _FakeClock,
-        _PNG_BYTES,
-        _create_v9_sqlite,
-        _image_payload,
-        _text_payload,
-    )
 
 class SchemaV10AndBackupTests(unittest.TestCase):
     def setUp(self) -> None:

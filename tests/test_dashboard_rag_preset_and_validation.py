@@ -16,12 +16,6 @@ from tests._dashboard_rag_fixtures import (
     _PUBLIC_ORIGIN,
     _editor_revision,
     )
-else:
-    from _dashboard_rag_fixtures import (
-        _DashboardRagTestsSupport,
-        _PUBLIC_ORIGIN,
-        _editor_revision,
-    )
 
 class DashboardRagTestsPresetAndValidation(_DashboardRagTestsSupport):
     def test_staged_markdown_validation_rules(self):

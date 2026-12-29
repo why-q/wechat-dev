@@ -15,14 +15,6 @@ from tests._multimodal_dashboard_routes_fixtures import (
     _SVG_BYTES,
     _multipart_body,
     )
-else:
-    from _multimodal_dashboard_routes_fixtures import (
-        _BaseMultimodalRouteTestCase,
-        _JPG_BYTES,
-        _PNG_BYTES,
-        _SVG_BYTES,
-        _multipart_body,
-    )
 
 class MediaBackupRestoreRouteTests(_BaseMultimodalRouteTestCase):
     def test_optional_media_backup_restore_roundtrip_and_security_validation(self) -> None:

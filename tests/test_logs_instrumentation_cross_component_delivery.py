@@ -18,13 +18,6 @@ from tests._logs_instrumentation_fixtures import (
     _async_asgi_request,
     _dump_all_logs_text,
     )
-else:
-    from _logs_instrumentation_fixtures import (
-        _FakeClock,
-        _LogsInstrumentationFlowTestsSupport,
-        _async_asgi_request,
-        _dump_all_logs_text,
-    )
 
 class LogsInstrumentationFlowTestsCrossComponentDelivery(_LogsInstrumentationFlowTestsSupport):
     def test_relay_wechat_inbound_logs_share_sqlite_seq_after_store_divergence(self) -> None:

@@ -36,13 +36,6 @@ from tests._runtime_prompts_policies_fixtures import (
     _STATIC_CORPUS_DIR,
     _write_minimal_index,
     )
-else:
-    from _runtime_prompts_policies_fixtures import (
-        _REPO_ROOT,
-        _SEED_ASSETS_DIR,
-        _STATIC_CORPUS_DIR,
-        _write_minimal_index,
-    )
 
 class AssetsMigrationMonitorRestoreCLILifespanTests(unittest.IsolatedAsyncioTestCase):
     """Verify 6-category migration, monitor degradation, pipeline restore, CLI, app.py, and lifespan."""

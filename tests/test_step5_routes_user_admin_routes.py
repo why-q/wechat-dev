@@ -15,11 +15,6 @@ from tests._step5_routes_fixtures import (
     _CookieASGIClient,
     _Step5EndToEndRouteTestsSupport,
     )
-else:
-    from _step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-    )
 
 class Step5EndToEndRouteTestsUserAdminRoutes(_Step5EndToEndRouteTestsSupport):
     def test_cookie_login_rbac_user_management_and_immediate_revocation(self):

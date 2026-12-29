@@ -17,13 +17,6 @@ from tests._dashboard_prompts_policies_fixtures import (
     _make_zip_bytes,
     _multipart_body,
     )
-else:
-    from _dashboard_prompts_policies_fixtures import (
-        _DashboardPromptsPoliciesTestsSupport,
-        _PUBLIC_ORIGIN,
-        _make_zip_bytes,
-        _multipart_body,
-    )
 
 class DashboardPromptsPoliciesTestsBackupRestore(_DashboardPromptsPoliciesTestsSupport):
     def test_direct_upload_zip_auto_import_and_scoped_export_prompts_policies(self) -> None:

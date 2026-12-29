@@ -15,12 +15,9 @@ from support_backend.prompts import (
     render_prompt_markdown,
 )
 
+from tests._dashboard_rag_fixtures import _editor_revision
 from tests._dashboard_prompts_policies_fixtures import (
     _DashboardPromptsPoliciesTestsSupport,
-    )
-else:
-    from _dashboard_prompts_policies_fixtures import (
-        _DashboardPromptsPoliciesTestsSupport,
     )
 
 class DashboardPromptsPoliciesTests(_DashboardPromptsPoliciesTestsSupport):

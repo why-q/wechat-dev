@@ -27,15 +27,6 @@ from tests._dashboard_rag_fixtures import (
     _editor_revision,
     _multipart_body,
     )
-else:
-    from _dashboard_rag_fixtures import (
-        _DashboardRagTestsSupport,
-        _HttpsASGIClient,
-        _PUBLIC_ORIGIN,
-        _basic_header,
-        _editor_revision,
-        _multipart_body,
-    )
 
 class DashboardRagTests(_DashboardRagTestsSupport):
     def test_admin_rag_page_enforces_admin_only_and_renders_all_layers(self):

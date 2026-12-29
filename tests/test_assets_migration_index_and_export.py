@@ -16,10 +16,6 @@ from support_backend.rag_pipeline import RagPromotionManager
 from tests._assets_migration_fixtures import (
     _AssetsMigrationTestsSupport,
     )
-else:
-    from _assets_migration_fixtures import (
-        _AssetsMigrationTestsSupport,
-    )
 
 class AssetsMigrationTestsIndexAndExport(_AssetsMigrationTestsSupport):
     def test_build_index_cli_respects_corpus_seed_state(self) -> None:

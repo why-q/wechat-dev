@@ -29,18 +29,6 @@ from tests._logs_instrumentation_fixtures import (
     _dump_all_logs_text,
     _sample_catalog,
     )
-else:
-    from _logs_instrumentation_fixtures import (
-        _FakeClock,
-        _LogsInstrumentationFlowTestsSupport,
-        _StubDecisionClient,
-        _StubNode,
-        _StubRetrievedItem,
-        _StubRetriever,
-        _build_two_candidate_router,
-        _dump_all_logs_text,
-        _sample_catalog,
-    )
 
 class LogsInstrumentationFlowTests(_LogsInstrumentationFlowTestsSupport):
     def test_async_triage_log_does_not_block_loop_and_waits_for_write(self) -> None:

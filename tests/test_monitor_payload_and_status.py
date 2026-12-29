@@ -20,13 +20,6 @@ from tests._monitor_fixtures import (
     _ServiceMonitorProbesTestSupport,
     _write_sample_index,
     )
-else:
-    from _monitor_fixtures import (
-        _FakePipeline,
-        _FakeResponder,
-        _ServiceMonitorProbesTestSupport,
-        _write_sample_index,
-    )
 
 class ServiceMonitorProbesTestPayloadAndStatus(_ServiceMonitorProbesTestSupport):
     async def test_secret_redaction_across_results_and_dashboard_payload(self) -> None:

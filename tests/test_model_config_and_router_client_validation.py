@@ -28,10 +28,6 @@ from support_backend.model_config import (
 from tests._model_config_and_router_fixtures import (
     _TestUnifiedModelRouterSupport,
     )
-else:
-    from _model_config_and_router_fixtures import (
-        _TestUnifiedModelRouterSupport,
-    )
 
 class TestUnifiedModelRouterClientValidation(_TestUnifiedModelRouterSupport):
     def test_parse_chat_decision_json_confidence_and_slot_ready_protocol_guard(self) -> None:

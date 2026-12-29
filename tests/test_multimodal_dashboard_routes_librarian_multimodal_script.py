@@ -11,10 +11,6 @@ from support_backend.dashboard import _LIBRARIAN_SCRIPT_SHA256, _LIBRARIAN_TABS_
 from tests._multimodal_dashboard_routes_fixtures import (
     _BaseMultimodalRouteTestCase,
     )
-else:
-    from _multimodal_dashboard_routes_fixtures import (
-        _BaseMultimodalRouteTestCase,
-    )
 
 class LibrarianMultimodalScriptTests(_BaseMultimodalRouteTestCase):
     def test_librarian_script_csp_syntax_and_multimodal_interactions(self) -> None:

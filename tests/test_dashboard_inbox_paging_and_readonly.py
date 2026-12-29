@@ -12,11 +12,6 @@ from tests._dashboard_inbox_fixtures import (
     _InboxProjectionTestsSupport,
     _inbox_row_count,
     )
-else:
-    from _dashboard_inbox_fixtures import (
-        _InboxProjectionTestsSupport,
-        _inbox_row_count,
-    )
 
 class InboxProjectionTestsPagingAndReadonly(_InboxProjectionTestsSupport):
     def test_inbox_paging_survives_new_inbound_messages(self):

@@ -17,11 +17,6 @@ from tests._dashboard_models_routes_fixtures import (
     _TestDashboardModelsRoutesSupport,
     _basic_auth,
     )
-else:
-    from _dashboard_models_routes_fixtures import (
-        _TestDashboardModelsRoutesSupport,
-        _basic_auth,
-    )
 
 class TestDashboardModelsRoutes(_TestDashboardModelsRoutesSupport):
     def test_rbac_and_csrf_protection(self) -> None:

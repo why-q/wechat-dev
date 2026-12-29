@@ -11,10 +11,6 @@ from support_backend.dashboard_announcements import (
 from tests._announcements_routes_fixtures import (
     _AnnouncementsRoutesTestsSupport,
     )
-else:
-    from _announcements_routes_fixtures import (
-        _AnnouncementsRoutesTestsSupport,
-    )
 
 class AnnouncementsRoutesTestsAdminMutations(_AnnouncementsRoutesTestsSupport):
     def test_csrf_enforcement_on_admin_announcement_writes(self) -> None:

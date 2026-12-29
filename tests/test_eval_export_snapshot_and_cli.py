@@ -23,10 +23,6 @@ from support_backend.schema import SCHEMA_SQL
 from tests._eval_export_fixtures import (
     _ExportEvalCandidatesTestsSupport,
     )
-else:
-    from _eval_export_fixtures import (
-        _ExportEvalCandidatesTestsSupport,
-    )
 
 class ExportEvalCandidatesTestsSnapshotAndCli(_ExportEvalCandidatesTestsSupport):
     def test_export_uses_one_snapshot_across_sources(self) -> None:

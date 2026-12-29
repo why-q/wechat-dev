@@ -9,11 +9,6 @@ from tests._step5_routes_fixtures import (
     _CookieASGIClient,
     _Step5EndToEndRouteTestsSupport,
     )
-else:
-    from _step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-    )
 
 class Step5EndToEndRouteTestsSelfServicePassword(_Step5EndToEndRouteTestsSupport):
     def test_self_service_password_change_librarian_admin_and_guards(self):

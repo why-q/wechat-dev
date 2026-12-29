@@ -13,10 +13,6 @@ from support_backend.schema import FlushOutcome
 from tests._fallback_hardening_fixtures import (
     _FallbackHardeningTestsSupport,
     )
-else:
-    from _fallback_hardening_fixtures import (
-        _FallbackHardeningTestsSupport,
-    )
 
 class FallbackHardeningTestsCaseCreationRaces(_FallbackHardeningTestsSupport):
     def test_6_escalate_failed_batch_sends_fallback_reply_after_creating_case(self):

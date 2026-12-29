@@ -14,10 +14,6 @@ from support_backend.prompts import (
 from tests._prompts_catalog_fixtures import (
     _PromptCatalogTestsSupport,
     )
-else:
-    from _prompts_catalog_fixtures import (
-        _PromptCatalogTestsSupport,
-    )
 
 class PromptCatalogTestsValidation(_PromptCatalogTestsSupport):
     def test_validate_prompt_markdown_enforces_placeholders_and_structured_keys(self) -> None:

@@ -17,11 +17,6 @@ from tests._step3_responder_fixtures import (
     FakeTier2Responder,
     _PipelineFiltersAndKnowledgeRegressionTestsSupport,
     )
-else:
-    from _step3_responder_fixtures import (
-        FakeTier2Responder,
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
-    )
 
 class PipelineFiltersAndKnowledgeRegressionTests(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_emergency_filter_book_queries_vs_trapped_with_phone_and_card(self):
