@@ -574,7 +574,6 @@ async def _send_forward_test_reply(to_user: str, content: str) -> None:
         to_user, content, send_customer_message=_send_customer_message, logger=_LOGGER
     )
 
-
 @app.post("/wechat")
 async def receive_callback(
     request: Request, background_tasks: BackgroundTasks
