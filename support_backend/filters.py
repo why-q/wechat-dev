@@ -516,33 +516,33 @@ def default_same_case_matcher(
     return False, "distinct_new_topic"
 
 
+# Question wording can distinguish phrasing, not which ongoing business the reader means.
+_CASE_QUESTION_WORDS_RE = re.compile(r"我想|咨询|请教|问题|需要|如何|怎样|操作|办理|方法|步骤|流程|方式")
+
+
 def case_topic_scorer(
-    merged_text: str, *, rule_catalog: Any = None,
-) -> Callable[[str, str, bool], tuple[int, bool]] | None:
-    """Count distinct matches and flag terms shared by the topic and a later message."""
+    merged_text: str, *, rule_catalog: Any = None, current_summary: str = "",
+) -> Callable[[dict[str, Any]], int] | None:
+    """Rank competing tickets by topic when the current one shares the reader's subject."""
     normalized = _normalize_for_match(merged_text)
     cfg = rule_catalog.same_case_config() if rule_catalog is not None else None
     new_topic_regexes = cfg.new_topic_regexes if cfg is not None else (_DISTINCT_NEW_TOPIC_RE,)
     if any(rx.search(normalized) for rx in new_topic_regexes):
         return None
     stopword_re = cfg.bigram_stopword_re if cfg is not None else _BIGRAM_STOPWORD_RE
-    terms = _extract_cjk_bigrams(normalized, stopword_re=stopword_re)
+    subject = _CASE_QUESTION_WORDS_RE.sub(" ", normalized) if current_summary else normalized
+    terms = _extract_cjk_bigrams(subject, stopword_re=stopword_re)
+    if subject != normalized and terms.isdisjoint(_extract_cjk_bigrams(current_summary, stopword_re=stopword_re)):
+        # A different subject still gets the original full-text ranking.
+        terms = _extract_cjk_bigrams(normalized, stopword_re=stopword_re)
     if len(terms) < 2:
         return None
     new_campus_topic = has_explicit_new_topic(normalized)
 
-    def score(summary: str, latest: str, needs_campus: bool) -> tuple[int, bool]:
-        if new_campus_topic and needs_campus:
-            return 0, False
-        matches = _extract_cjk_bigrams(summary, stopword_re=stopword_re)
-        matches.intersection_update(terms)
-        if summary == latest:
-            return len(matches), False
-        recent = _extract_cjk_bigrams(latest, stopword_re=stopword_re)
-        recent.intersection_update(terms)
-        repeated = not matches.isdisjoint(recent)
-        matches.update(recent)
-        return len(matches), repeated
+    def score(case: dict[str, Any]) -> int:
+        if new_campus_topic and case.get("needs_campus"):
+            return 0
+        return _case_topic_overlap(terms, case, stopword_re)
 
     return score
 

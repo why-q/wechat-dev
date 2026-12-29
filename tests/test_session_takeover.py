@@ -95,9 +95,18 @@ class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.knowledge.query.assert_not_called()
 
     async def test_common_public_questions_follow_current_topic_despite_older_replied_case(self):
+        await self._replay_topic_followups("续借操作说明", "我想咨询一下续借问题")
+
+    async def test_nearly_identical_old_question_does_not_steal_current_topic(self):
+        await self._replay_topic_followups("我想咨询一下续借操作", "请问续借需要怎么操作")
+
+    async def test_steps_first_stays_on_current_topic_before_any_repeated_details(self):
+        await self._replay_topic_followups("我想咨询一下续借操作", "请问续借需要怎么操作", steps_first=True)
+
+    async def _replay_topic_followups(self, old_summary, old_message, *, steps_first=False):
         topic = "我想咨询一下续借问题"
-        old = self.case_for(self.question("续借操作说明"))
-        self.store.append_followup_to_staff_case(old.case_id, merged_text=topic)
+        old = self.case_for(self.question(old_summary))
+        self.store.append_followup_to_staff_case(old.case_id, merged_text=old_message)
         reply = "这是上次办理的答复。"
         self.store.record_outbound_reply(
             account_id="library", reader_id="reader", trigger_kind="staff_case_reply",
@@ -112,12 +121,14 @@ class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
             base_url="http://127.0.0.1", api_key="test-key", allow_private=True,
         )
         # Replay the observed decision fields at the transport boundary, not the chosen case.
-        batches = (
+        batches = [
             (topic, "same_case_followup", 0.46, 0.94),
             ("图书能续借几次呢？", "same_case_followup", 1.0, 0.99),
             ("续借需要怎么操作？", "same_case_followup", 1.0, 0.98),
             ("另外，图书馆什么时候开门？", "new_topic", 1.0, 0.99),
-        )
+        ]
+        if steps_first:
+            batches[1], batches[2] = batches[2], batches[1]
         ids = [handoff.staff_case_id]
         with patch("support_backend.decision_client._NO_REDIRECT_OPENER.open") as send:
             for text, relation, confidence, campus_confidence in batches:
@@ -146,6 +157,19 @@ class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_staff_case_target(old.case_id)["status"], "replied")
         self.assertEqual(self.sent, [])
         self.knowledge.query.assert_not_called()
+
+    def test_without_takeover_preserves_specific_older_question_match(self):
+        old = self.case_for(self.question("借阅证需要如何办理？"))
+        self.store.mark_staff_case_replied(old.case_id, "请带上证件。")
+        self.case_for(self.question("借阅证遗失问题"))
+        self.now += 24 * 3600 + 1
+        outcome = self.question("请问借阅证需要如何办理？")
+        session_id = self.store.get_session_human_case_id("library", "reader", outcome.event_seqs[-1])
+        self.assertIsNone(session_id)
+        candidate = self.store.get_latest_active_staff_case(
+            "library", "reader", question=outcome.batch.merged_text, session_case_id=session_id,
+        )
+        self.assertEqual(candidate["case_id"], old.case_id)
 
     async def test_different_old_topic_still_wins_during_ongoing_takeover(self):
         old = self.case_for(self.question("静音舱预约失败"))

@@ -290,24 +290,24 @@ class CaseContinuity:
                 and self._awaiting_handoff_detail_locked(session_case_id)
             )
             best_score = 1
-            matched_topic = False
-            if question and not awaiting_detail and (score := case_topic_scorer(question, rule_catalog=self._get_filter_rule_catalog())):
+            current_topic = (
+                row["summary"] if row["case_id"] == session_case_id and row["case_kind"] == "staff_todo"
+                and not row["needs_campus"] else ""
+            )
+            if question and not awaiting_detail and (score := case_topic_scorer(
+                question, rule_catalog=self._get_filter_rule_catalog(), current_summary=current_topic,
+            )):
                 candidate = row
                 while candidate is not None:
-                    overlap, repeated = score(candidate["summary"], candidate["latest_message"], candidate["needs_campus"])
-                    # Repetition helps rank the current thread, never the fallback match threshold.
-                    rank = overlap
-                    if (repeated and candidate["case_id"] == session_case_id
-                            and candidate["case_kind"] == "staff_todo" and not candidate["needs_campus"]):
-                        rank += 1
-                    if rank > best_score:
-                        row, best_score = candidate, rank
-                        matched_topic = overlap >= 2
+                    overlap = score({"summary": candidate["summary"], "latest_message": candidate["latest_message"],
+                                     "needs_campus": candidate["needs_campus"]})
+                    if overlap > best_score:
+                        row, best_score = candidate, overlap
                     candidate = rows.fetchone()
             case_id = int(row["case_id"])
             case_dict = self._row_to_case(row).to_dict()
             if question:
-                case_dict["matched_topic"] = matched_topic
+                case_dict["matched_topic"] = best_score >= 2
                 case_dict["awaiting_handoff_detail"] = awaiting_detail
             msg_limit = max(0, min(int(recent_messages_limit), 50))
             msg_rows = self._case_messages_for_triage_locked(case_id, msg_limit) if msg_limit > 0 else []
