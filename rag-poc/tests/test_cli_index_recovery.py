@@ -46,6 +46,7 @@ class IndexRecoveryTests(unittest.TestCase):
             "The library opens on Sundays [1].", encoding="utf-8"
         )
         test_file = Path(__file__).resolve()
+        fixture_file = test_file.with_name("_rag_cli_fixtures.py")
         child = subprocess.run(
             [sys.executable, "-c", """
 import os
@@ -53,8 +54,9 @@ import runpy
 import sys
 from pathlib import Path
 from unittest.mock import patch
+from rag_poc.cli import main
 
-tests = runpy.run_path(sys.argv[1])
+fixtures = runpy.run_path(sys.argv[1])
 corpus, index_dir = sys.argv[2:]
 replace = os.replace
 
@@ -63,9 +65,9 @@ def replace_and_exit(source, destination):
     if Path(source) == Path(index_dir):
         os._exit(73)
 
-with tests["_offline_index_models"](), patch("rag_poc.cli.os.replace", replace_and_exit):
-    raise SystemExit(tests["main"](["index", "--corpus", corpus, "--index-dir", index_dir]))
-""", str(test_file), str(self.corpus), str(self.index)],
+with fixtures["_offline_index_models"](), patch("rag_poc.cli.os.replace", replace_and_exit):
+    raise SystemExit(main(["index", "--corpus", corpus, "--index-dir", index_dir]))
+""", str(fixture_file), str(self.corpus), str(self.index)],
             cwd=test_file.parents[1], capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(child.returncode, 73, child.stderr)
