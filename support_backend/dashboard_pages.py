@@ -186,8 +186,8 @@ def render_login_page(
         '<input class="form-control" type="password" name="password" required autocomplete="current-password" placeholder="请输入密码">'
         "</label>\n"
         '        <div class="login-actions">\n'
-        f"{sso_link}"
         '          <button class="button login-submit" type="submit">登录工作台</button>\n'
+        f"{sso_link}"
         '        </div>\n'
         "      </form>\n"
         f"{switcher_block}"
