@@ -139,7 +139,7 @@ class RelayReceiverTestsDirectClientAndCli(_RelayReceiverTestsSupport):
         self.assertIsNotNone(captured_kwargs.get("model_router"))
 
         # build-index CLI supports --models-config, --env-file, and SUPPORT_MODELS_CONFIG_PATH auto-detect
-        from support_backend import knowledge as sb_knowledge
+        from support_backend import knowledge_cli
 
         index_dir = Path(self.tmpdir.name) / "idx_cli"
         index_dir.mkdir()
@@ -158,7 +158,7 @@ class RelayReceiverTestsDirectClientAndCli(_RelayReceiverTestsSupport):
 
         # 1) --models-config wires UnifiedModelRouter backed by models.json
         with (
-            patch.object(sb_knowledge, "build_tier2_index", side_effect=fake_build_tier2_index),
+            patch.object(knowledge_cli, "build_tier2_index", side_effect=fake_build_tier2_index),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             rc_mc = sb_main.main(
@@ -177,7 +177,7 @@ class RelayReceiverTestsDirectClientAndCli(_RelayReceiverTestsSupport):
         # 2) --env-file loads env vars cleanly without forcing model_router or mutating os.environ
         with (
             patch.dict(os.environ, {"SUPPORT_MODELS_CONFIG_PATH": str(models_path)}, clear=False),
-            patch.object(sb_knowledge, "build_tier2_index", side_effect=fake_build_tier2_index),
+            patch.object(knowledge_cli, "build_tier2_index", side_effect=fake_build_tier2_index),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             rc_env = sb_main.main(
@@ -197,7 +197,7 @@ class RelayReceiverTestsDirectClientAndCli(_RelayReceiverTestsSupport):
         # 3) Neither flag -> auto-uses existing SUPPORT_MODELS_CONFIG_PATH
         with (
             patch.dict(os.environ, {"SUPPORT_MODELS_CONFIG_PATH": str(models_path)}, clear=False),
-            patch.object(sb_knowledge, "build_tier2_index", side_effect=fake_build_tier2_index),
+            patch.object(knowledge_cli, "build_tier2_index", side_effect=fake_build_tier2_index),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             rc_auto = sb_main.main(["build-index", "--index-dir", str(index_dir)])

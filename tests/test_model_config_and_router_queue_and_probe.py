@@ -39,7 +39,7 @@ class TestUnifiedModelRouterQueueAndProbe(_TestUnifiedModelRouterSupport):
                 return key
 
         with (
-            patch("support_backend.llm_client._PROVIDER_MAX_WAITERS", 1, create=True),
+            patch("support_backend.llm_client_support._PROVIDER_MAX_WAITERS", 1),
             patch.object(gate._cond, "wait", side_effect=signal_wait),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
@@ -82,7 +82,7 @@ class TestUnifiedModelRouterQueueAndProbe(_TestUnifiedModelRouterSupport):
                 )
 
             with (
-                patch("support_backend.llm_client._PROVIDER_QUEUE_TIMEOUT_SECONDS", 0.01, create=True),
+                patch("support_backend.llm_client._PROVIDER_QUEUE_TIMEOUT_SECONDS", 0.01),
                 ThreadPoolExecutor(max_workers=1) as pool,
                 ExitStack() as occupied,
             ):
