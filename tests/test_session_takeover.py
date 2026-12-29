@@ -1,10 +1,12 @@
+import json
 import unittest
+from io import BytesIO
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from support_backend import PresetCatalog, SupportResponder, SupportStore
 from support_backend.db import TriageTargetUnavailable
-from support_backend.decision_client import DecisionAnswer
+from support_backend.decision_client import DecisionAnswer, SystemOneClient
 from support_backend.filters import classify_message
 from support_backend.presets import PresetDocument
 from support_backend.responder import TriagePlan
@@ -91,6 +93,76 @@ class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.get_staff_case_target(handoff.staff_case_id)["latest_message"], text)
         self.assertEqual(self.sent, [])
         self.knowledge.query.assert_not_called()
+
+    async def test_common_public_questions_follow_current_topic_despite_older_replied_case(self):
+        topic = "我想咨询一下续借问题"
+        old = self.case_for(self.question("续借操作说明"))
+        self.store.append_followup_to_staff_case(old.case_id, merged_text=topic)
+        reply = "这是上次办理的答复。"
+        self.store.record_outbound_reply(
+            account_id="library", reader_id="reader", trigger_kind="staff_case_reply",
+            trigger_ref_id=old.case_id, content=reply, status="sent", delivery_mode="direct_https",
+        )
+        self.store.mark_staff_case_replied(old.case_id, reply)
+        self.now += 60
+        handoff = self.ingest("人工")
+        self.assertTrue(handoff.pending_direct_reply)
+        self.assertNotEqual(handoff.staff_case_id, old.case_id)
+        self.responder.decision_client = SystemOneClient(
+            base_url="http://127.0.0.1", api_key="test-key", allow_private=True,
+        )
+        # Replay the observed decision fields at the transport boundary, not the chosen case.
+        batches = (
+            (topic, "same_case_followup", 0.46, 0.94),
+            ("图书能续借几次呢？", "same_case_followup", 1.0, 0.99),
+            ("续借需要怎么操作？", "same_case_followup", 1.0, 0.98),
+            ("另外，图书馆什么时候开门？", "new_topic", 1.0, 0.99),
+        )
+        ids = [handoff.staff_case_id]
+        with patch("support_backend.decision_client._NO_REDIRECT_OPENER.open") as send:
+            for text, relation, confidence, campus_confidence in batches:
+                send.return_value = BytesIO(json.dumps({"answers": {
+                    "route": {"choice": "public_qa", "confidence": 1.0},
+                    "preset_id": "none",
+                    "case_relation": {"choice": relation, "confidence": confidence},
+                    "campus": {"choice": "common", "confidence": campus_confidence},
+                }}).encode())
+                self.now += 45
+                outcome = self.question(text)
+                plan = await self.route(outcome)
+                self.assertEqual(plan.decision_route, "public_qa")
+                state = json.loads(send.call_args.args[0].data)["state"]
+                self.assertEqual(state["question"], text)
+                active = state["active_staff_case"]
+                self.assertEqual(active["case_id"], handoff.staff_case_id, text)
+                self.assertNotIn(reply, str(active))
+                ids.append(self.store.get_inbox_event_target(outcome.event_seqs[0])["staff_case_id"])
+        self.assertEqual(ids[:4], [handoff.staff_case_id] * 4)
+        self.assertNotIn(ids[4], (old.case_id, handoff.staff_case_id))
+        self.assertEqual(self.store.get_staff_case_target(ids[4])["summary"], batches[-1][0])
+        current = self.store.get_staff_case_with_messages(handoff.staff_case_id)
+        self.assertEqual(current["summary"], topic)
+        self.assertEqual([m["content"] for m in current["messages"]], ["人工", *(b[0] for b in batches[:3])])
+        self.assertEqual(self.store.get_staff_case_target(old.case_id)["status"], "replied")
+        self.assertEqual(self.sent, [])
+        self.knowledge.query.assert_not_called()
+
+    async def test_different_old_topic_still_wins_during_ongoing_takeover(self):
+        old = self.case_for(self.question("静音舱预约失败"))
+        self.store.mark_staff_case_replied(old.case_id, "请重新登录。")
+        self.now += 60
+        current = self.case_for(self.question("研讨室预约问题"))
+        self.store.append_followup_to_staff_case(current.case_id, merged_text="研讨室预约需要几个人？")
+        self.responder.decision_client = Mock()
+        self.responder.decision_client.evaluate.return_value = ({
+            "route": DecisionAnswer("public_qa", 0.99), "campus": DecisionAnswer("common", 0.99),
+            "case_relation": DecisionAnswer("same_case_followup", 1.0),
+        }, 10)
+        plan = await self.route(self.question("静音舱预约还是不行，怎么操作？"))
+        self.assertEqual(plan.target_staff_case_id, old.case_id)
+        self.assertEqual(self.store.get_staff_case_target(old.case_id)["status"], "open")
+        self.assertEqual(self.store.get_staff_case_target(current.case_id)["latest_message"], "研讨室预约需要几个人？")
+        self.assertEqual(self.sent, [])
 
     async def test_merged_first_detail_prefers_current_handoff_over_matching_historical_case(self):
         old = self.case_for(self.question("静音舱门禁刷卡故障，旧单详情"))

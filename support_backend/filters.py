@@ -518,8 +518,8 @@ def default_same_case_matcher(
 
 def case_topic_scorer(
     merged_text: str, *, rule_catalog: Any = None,
-) -> Callable[[dict[str, Any]], int] | None:
-    """Compare candidate tickets without giving generic follow-up markers a topic score."""
+) -> Callable[[str, str, bool], tuple[int, bool]] | None:
+    """Count distinct matches and flag terms shared by the topic and a later message."""
     normalized = _normalize_for_match(merged_text)
     cfg = rule_catalog.same_case_config() if rule_catalog is not None else None
     new_topic_regexes = cfg.new_topic_regexes if cfg is not None else (_DISTINCT_NEW_TOPIC_RE,)
@@ -531,10 +531,18 @@ def case_topic_scorer(
         return None
     new_campus_topic = has_explicit_new_topic(normalized)
 
-    def score(case: dict[str, Any]) -> int:
-        if new_campus_topic and case.get("needs_campus"):
-            return 0
-        return _case_topic_overlap(terms, case, stopword_re)
+    def score(summary: str, latest: str, needs_campus: bool) -> tuple[int, bool]:
+        if new_campus_topic and needs_campus:
+            return 0, False
+        matches = _extract_cjk_bigrams(summary, stopword_re=stopword_re)
+        matches.intersection_update(terms)
+        if summary == latest:
+            return len(matches), False
+        recent = _extract_cjk_bigrams(latest, stopword_re=stopword_re)
+        recent.intersection_update(terms)
+        repeated = not matches.isdisjoint(recent)
+        matches.update(recent)
+        return len(matches), repeated
 
     return score
 

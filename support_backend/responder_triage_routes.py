@@ -160,7 +160,13 @@ class ResponderTriageRouteMixin:
                 )
             if campus_choice == "common":
                 decision_route = "public_qa"
-                case_relation = "new_topic"
+                # A campus-independent question can still follow up on an ordinary takeover.
+                if not (
+                    session_takeover and active_case and active_status in ("open", "replied")
+                    and active_case["case_kind"] == "staff_todo" and not active_case["needs_campus"]
+                    and case_relation == "same_case_followup" and rel_conf_ok
+                ):
+                    case_relation = "new_topic"
         allow_closed_case_reopen = not (
             active_case is not None
             and (
