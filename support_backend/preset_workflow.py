@@ -21,36 +21,34 @@ from .model_config import SLOT_PRESET_WORKFLOW
 from .presets import PresetCatalog, normalize_alias_text
 from .shared import build_ssrf_safe_opener, extract_json_object, validate_http_base_url
 
+from ._preset_workflow_guardrails import (
+    _EMAIL_RE,
+    _LIB_PHONE_AREA_RE,
+    _LIB_PHONE_LOCAL_RE,
+    _LONG_DIGITS_RE,
+    _MOBILE_PHONE_RE,
+    _OFFICIAL_LIBRARY_EMAILS,
+    _ONE_OFF_PHRASES,
+    _PRESET_ID_RE,
+    _URL_RE,
+    _clean_aliases,
+    _is_official_library_email,
+    _strip_allowed_public_tokens,
+    deterministic_preset_guardrails,
+    preset_pii_and_oneoff_guardrails,
+)
+from ._preset_workflow_diff import (
+    _DIFF_DP_CELL_LIMIT,
+    _DIFF_INVISIBLE_CHARS_RE,
+    _DIFF_MULTI_SPACE_RE,
+    _DIFF_UNICODE_HSPACE_RE,
+    _diff_line_key,
+    _match_diff_lines,
+    compute_preset_diff,
+)
+
 LlmJsonFn = Callable[[str, str], dict[str, Any]]
 
-_PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,64}$")
-_URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]!$&'+;=%-]+", re.IGNORECASE)
-_LIB_PHONE_AREA_RE = re.compile(r"(?<!\d)0754[- \t]*\d{4}[- \t]*\d{4}(?!\d)")
-_LIB_PHONE_LOCAL_RE = re.compile(r"(?<!\d)8650[- \t]?\d{4}(?!\d)")
-_MOBILE_PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d(?:[- \t]?\d{4}){2}(?!\d)")
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_OFFICIAL_LIBRARY_EMAILS = frozenset(
-    {
-        "o_refslib@stu.edu.cn",
-        "o_lib@stu.edu.cn",
-        "lib@stu.edu.cn",
-        "library@stu.edu.cn",
-        "refslib@stu.edu.cn",
-        "stunic@stu.edu.cn",
-    }
-)
-_LONG_DIGITS_RE = re.compile(r"(?<!\d)\d{8,18}(?!\d)")
-_ONE_OFF_PHRASES: tuple[str, ...] = (
-    "已帮您",
-    "已为您",
-    "刚为您",
-    "刚才帮您",
-    "您的学号",
-    "您的借阅证号",
-    "已手动为您",
-    "已帮同学",
-    "特例为您",
-)
 
 FALLBACK_GENERATION_NOTE = "AI 转换暂不可用，已生成基础草稿，请人工编辑并脱敏后再提交审核。"
 DETERMINISTIC_AUDIT_SUGGESTION = "请先修正上述格式、冲突或隐私/个案问题后再提交发布。"
@@ -240,170 +238,6 @@ def make_preset_llm_fn(model_router: UnifiedModelRouter) -> Callable[[str, str],
         return parsed
 
     return _call
-
-
-def _is_official_library_email(email: str) -> bool:
-    lower = email.strip().lower()
-    if lower in _OFFICIAL_LIBRARY_EMAILS:
-        return True
-    local, _, domain = lower.partition("@")
-    if domain == "lib.stu.edu.cn":
-        return True
-    if domain == "stu.edu.cn" and local.startswith("o_"):
-        return True
-    return False
-
-
-def _strip_allowed_public_tokens(text: str, *, policy_catalog: Any = None) -> str:
-    if policy_catalog is not None:
-        return policy_catalog.preset_and_redaction_guardrails.strip_allowed_public_tokens(text)
-    cleaned = _URL_RE.sub(" ", text)
-    cleaned = _LIB_PHONE_AREA_RE.sub(" ", cleaned)
-    cleaned = _LIB_PHONE_LOCAL_RE.sub(" ", cleaned)
-    cleaned = _EMAIL_RE.sub(
-        lambda m: " " if _is_official_library_email(m.group(0)) else m.group(0),
-        cleaned,
-    )
-    return cleaned
-
-
-def _clean_aliases(aliases: Sequence[str]) -> list[str]:
-    result: list[str] = []
-    seen: set[str] = set()
-    for raw in aliases:
-        item = str(raw).strip()
-        if not item or item in seen:
-            continue
-        seen.add(item)
-        result.append(item)
-    return result
-
-
-def preset_pii_and_oneoff_guardrails(
-    *,
-    title: str,
-    aliases: Sequence[str],
-    applicability: str,
-    body: str,
-    policy_catalog: Any = None,
-) -> list[str]:
-    """Check preset text fields for unredacted PII and one-off reply phrasing."""
-    reasons: list[str] = []
-    clean_title = str(title).strip()
-    cleaned_aliases = _clean_aliases(aliases)
-    clean_applicability = str(applicability).strip()
-    clean_body = str(body).strip()
-
-    all_text = "\n".join([clean_title, *cleaned_aliases, clean_applicability, clean_body])
-    stripped_for_pii = _strip_allowed_public_tokens(all_text, policy_catalog=policy_catalog)
-
-    if _MOBILE_PHONE_RE.search(stripped_for_pii):
-        reasons.append("检测到疑似个人手机号，请脱敏删除后再提交。")
-
-    if _EMAIL_RE.search(stripped_for_pii):
-        reasons.append("检测到疑似电子邮箱地址，请脱敏删除后再提交。")
-
-    without_mobile = _MOBILE_PHONE_RE.sub(" ", stripped_for_pii)
-    if _LONG_DIGITS_RE.search(without_mobile):
-        reasons.append("检测到疑似学号、借阅证号、图书条码或证件号（8-18 位连续数字），请脱敏删除。")
-
-    one_off_phrases = (
-        policy_catalog.preset_and_redaction_guardrails.one_off_phrases
-        if policy_catalog is not None
-        else _ONE_OFF_PHRASES
-    )
-    matched_phrases = [phrase for phrase in one_off_phrases if phrase in all_text]
-    if matched_phrases:
-        reasons.append(
-            "检测到一次性人工个案处理措辞（" + "、".join(matched_phrases) + "），请改写为通用规则说明。"
-        )
-
-    return reasons
-
-
-def deterministic_preset_guardrails(
-    *,
-    mode: str,
-    target_preset_id: str,
-    preset_id: str,
-    title: str,
-    aliases: Sequence[str],
-    applicability: str,
-    body: str,
-    catalog: PresetCatalog,
-    policy_catalog: Any = None,
-) -> list[str]:
-    """Run deterministic format, collision, and PII/one-off leakage guardrails."""
-    reasons: list[str] = []
-    clean_mode = str(mode).strip()
-    clean_target_id = str(target_preset_id).strip()
-    clean_id = str(preset_id).strip()
-    clean_title = str(title).strip()
-    clean_applicability = str(applicability).strip()
-    clean_body = str(body).strip()
-    cleaned_aliases = _clean_aliases(aliases)
-
-    if clean_mode not in {"create", "merge"}:
-        reasons.append(f"发布模式无效（{clean_mode or '空'}），仅支持 create 或 merge。")
-
-    if not _PRESET_ID_RE.match(clean_id):
-        reasons.append("preset_id 格式不合法，须为 3-64 位字母、数字、下划线或短横线。")
-    elif clean_id.lower() == "none":
-        reasons.append("preset_id「none」为系统保留标识（表示未命中任何固定答案），请更换其他 ID。")
-
-    if len(clean_title) < 2:
-        reasons.append("标题不能为空且至少包含 2 个字符。")
-
-    if len(clean_applicability) < 8:
-        reasons.append("适用条件（applicability）过短，须至少 8 个字符以明确边界。")
-
-    if len(clean_body) < 8:
-        reasons.append("回复正文（body）过短，须至少 8 个字符。")
-
-    if clean_mode == "merge":
-        if not clean_target_id or catalog.get_by_id(clean_target_id) is None:
-            reasons.append(f"并入目标模板不存在：{clean_target_id or '空'}。")
-        elif clean_id != clean_target_id:
-            reasons.append(f"并入模式下 preset_id（{clean_id}）必须与 target_preset_id（{clean_target_id}）一致。")
-    elif clean_mode == "create":
-        if clean_id and catalog.get_by_id(clean_id) is not None:
-            reasons.append(f"preset_id「{clean_id}」已存在，请改用 merge 模式并入或更换新 ID。")
-
-    valid_alias_count = 0
-    seen_norm_aliases: set[str] = set()
-    for alias in cleaned_aliases:
-        norm = normalize_alias_text(alias)
-        if not norm:
-            reasons.append(f"别名「{alias}」去除标点后为空，请删除或修改。")
-            continue
-        if len(norm) <= 1:
-            reasons.append(f"别名「{alias}」过短（单字易误触发），请使用更具体的短语。")
-            continue
-        valid_alias_count += 1
-        if norm in seen_norm_aliases:
-            continue
-        seen_norm_aliases.add(norm)
-        existing = catalog.match_exact(alias)
-        if existing is not None:
-            if not (clean_mode == "merge" and existing.preset_id == clean_target_id):
-                reasons.append(
-                    f"别名「{alias}」与已有模板「{existing.title}」（{existing.preset_id}）冲突。"
-                )
-
-    if valid_alias_count == 0:
-        reasons.append("至少需要 1 个有效触发别名（aliases）。")
-
-    reasons.extend(
-        preset_pii_and_oneoff_guardrails(
-            title=clean_title,
-            aliases=cleaned_aliases,
-            applicability=clean_applicability,
-            body=clean_body,
-            policy_catalog=policy_catalog,
-        )
-    )
-
-    return reasons
 
 
 def _build_catalog_digest(catalog: PresetCatalog) -> list[dict[str, Any]]:
@@ -874,128 +708,3 @@ def audit_preset_for_publish(
         suggested_target_id=suggested_target_id,
         checker="deterministic+ai",
     )
-
-
-_DIFF_INVISIBLE_CHARS_RE = re.compile(r"[\u00ad\u200b\u200c\u200e\u200f\u2060\ufeff\ufe0e\ufe0f]")
-_DIFF_UNICODE_HSPACE_RE = re.compile(r"[\t\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]+")
-_DIFF_MULTI_SPACE_RE = re.compile(r" {2,}")
-_DIFF_DP_CELL_LIMIT = 250_000
-
-
-def _diff_line_key(line: str) -> str:
-    """Normalize invisible whitespace and Unicode format noise for diff matching."""
-    text = unicodedata.normalize("NFC", line)
-    text = _DIFF_INVISIBLE_CHARS_RE.sub("", text)
-    text = _DIFF_UNICODE_HSPACE_RE.sub(" ", text)
-    text = _DIFF_MULTI_SPACE_RE.sub(" ", text)
-    return text.strip()
-
-
-def _match_diff_lines(old_keys: list[str], new_keys: list[str]) -> list[tuple[int, int]]:
-    """Find optimal monotonic line matches, prioritizing non-empty content lines over blank lines."""
-    n, m = len(old_keys), len(new_keys)
-    if n == 0 or m == 0:
-        return []
-
-    prefix = 0
-    limit = min(n, m)
-    while prefix < limit and old_keys[prefix] == new_keys[prefix]:
-        prefix += 1
-
-    suffix = 0
-    rem = min(n - prefix, m - prefix)
-    while suffix < rem and old_keys[n - 1 - suffix] == new_keys[m - 1 - suffix]:
-        suffix += 1
-
-    pairs: list[tuple[int, int]] = [(i, i) for i in range(prefix)]
-    o_lo, o_hi = prefix, n - suffix
-    n_lo, n_hi = prefix, m - suffix
-    mid_n, mid_m = o_hi - o_lo, n_hi - n_lo
-
-    if mid_n > 0 and mid_m > 0:
-        if mid_n * mid_m <= _DIFF_DP_CELL_LIMIT:
-            ok = old_keys[o_lo:o_hi]
-            nk = new_keys[n_lo:n_hi]
-            # Encode lexicographic weight (non_empty_lines, non_empty_chars, empty_lines) into one int
-            # so blank lines can never anchor over an unchanged content paragraph.
-            char_scale = max(mid_n, mid_m) + 1
-            max_chars = sum(len(k) for k in ok) + 1
-            line_scale = max_chars * char_scale
-            weights = [line_scale + len(k) * char_scale if k else 1 for k in ok]
-
-            dp = [[0] * (mid_m + 1) for _ in range(mid_n + 1)]
-            for i in range(mid_n - 1, -1, -1):
-                key_i = ok[i]
-                w_i = weights[i]
-                row_i = dp[i]
-                row_next = dp[i + 1]
-                for j in range(mid_m - 1, -1, -1):
-                    best = row_next[j] if row_next[j] >= row_i[j + 1] else row_i[j + 1]
-                    if key_i == nk[j]:
-                        cand = row_next[j + 1] + w_i
-                        if cand >= best:
-                            best = cand
-                    row_i[j] = best
-
-            i = 0
-            j = 0
-            while i < mid_n and j < mid_m:
-                if ok[i] == nk[j] and dp[i][j] == dp[i + 1][j + 1] + weights[i]:
-                    pairs.append((o_lo + i, n_lo + j))
-                    i += 1
-                    j += 1
-                elif dp[i + 1][j] >= dp[i][j + 1]:
-                    i += 1
-                else:
-                    j += 1
-        else:
-            # Large-input fallback: match non-empty lines first with autojunk disabled, then align blanks in gaps.
-            old_ne = [(idx, old_keys[idx]) for idx in range(o_lo, o_hi) if old_keys[idx]]
-            new_ne = [(idx, new_keys[idx]) for idx in range(n_lo, n_hi) if new_keys[idx]]
-            matcher = difflib.SequenceMatcher(
-                None,
-                [k for _, k in old_ne],
-                [k for _, k in new_ne],
-                autojunk=False,
-            )
-            ne_pairs: list[tuple[int, int]] = []
-            for block in matcher.get_matching_blocks():
-                for off in range(block.size):
-                    ne_pairs.append((old_ne[block.a + off][0], new_ne[block.b + off][0]))
-            prev_o, prev_n = o_lo, n_lo
-            for oi, nj in [*ne_pairs, (o_hi, n_hi)]:
-                bo = [idx for idx in range(prev_o, oi) if not old_keys[idx]]
-                bn = [idx for idx in range(prev_n, nj) if not new_keys[idx]]
-                for idx_o, idx_n in zip(bo, bn):
-                    pairs.append((idx_o, idx_n))
-                if oi < o_hi:
-                    pairs.append((oi, nj))
-                prev_o, prev_n = oi + 1, nj + 1
-
-    for k in range(suffix):
-        pairs.append((n - suffix + k, m - suffix + k))
-    return pairs
-
-
-def compute_preset_diff(old_body: str, new_body: str) -> list[dict[str, str]]:
-    """Compute a line-level diff list (`same` / `add` / `del`) for HTML merge previews."""
-    old_lines = old_body.splitlines()
-    new_lines = new_body.splitlines()
-    old_keys = [_diff_line_key(line) for line in old_lines]
-    new_keys = [_diff_line_key(line) for line in new_lines]
-    entries: list[dict[str, str]] = []
-    oi = 0
-    nj = 0
-    for match_o, match_n in _match_diff_lines(old_keys, new_keys):
-        for line in old_lines[oi:match_o]:
-            entries.append({"kind": "del", "text": line})
-        for line in new_lines[nj:match_n]:
-            entries.append({"kind": "add", "text": line})
-        entries.append({"kind": "same", "text": new_lines[match_n]})
-        oi = match_o + 1
-        nj = match_n + 1
-    for line in old_lines[oi:]:
-        entries.append({"kind": "del", "text": line})
-    for line in new_lines[nj:]:
-        entries.append({"kind": "add", "text": line})
-    return entries
