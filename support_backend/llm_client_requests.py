@@ -16,12 +16,9 @@ from .llm_client_support import (
     _parse_retry_after_seconds,
     _safe_exc_code,
     _validate_embedding_vectors,
-    extract_json_object,
-    log_debug,
-    log_error,
-    log_info,
-    log_warning,
 )
+from .runtime_logs import log_debug, log_error, log_info, log_warning
+from .shared import extract_json_object
 
 
 class _ModelRequestMethods:

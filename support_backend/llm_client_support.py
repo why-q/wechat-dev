@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -15,20 +15,14 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .decision_client import DecisionAnswer, DecisionClientError, SystemOneClient, _parse_retry_after_header
 from .model_config import (
-    CHAT_COMPATIBLE_PROTOCOLS,
     DEFAULT_PROVIDER_MAX_CONCURRENCY,
     PROTOCOL_OPENAI_CHAT,
     PROTOCOL_OPENAI_RESPONSES,
-    SLOT_RAG_EMBEDDING,
-    SLOT_TIER1_DECISION,
-    VALID_PROTOCOLS,
-    ModelRegistry,
     ResolvedModel,
     normalize_openai_base_url,
 )
 from .prompts import render_prompt_placeholders
-from .runtime_logs import log_debug, log_error, log_info, log_warning
-from .shared import build_ssrf_safe_httpx_client, extract_json_object, normalized_url_origin
+from .shared import build_ssrf_safe_httpx_client, normalized_url_origin
 
 _LOGGER = logging.getLogger("uvicorn.error")
 
