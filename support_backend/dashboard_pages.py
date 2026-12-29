@@ -119,8 +119,8 @@ def render_login_page(
     footer = "请使用馆员或管理员账号登录"
     if sso_enabled:
         sso_link = (
-            '      <a class="button button--quiet login-submit" '
-            f'href="/dashboard/login/sso?next={quote(safe_next, safe="/")}">汕头大学单点登录</a>\n'
+            '        <a class="button login-submit login-mystu" '
+            f'href="/dashboard/login/sso?next={quote(safe_next, safe="/")}">MySTU 登录</a>\n'
         )
         footer = "已列入馆员名单的员工请使用单点登录。"
     favicon_html = f'<link rel="icon" href="{escape_html(favicon_uri)}">\n  ' if favicon_uri else ""
@@ -185,9 +185,10 @@ def render_login_page(
         f'        <label>{"工作台密码" if sso_enabled else "密码"}'
         '<input class="form-control" type="password" name="password" required autocomplete="current-password" placeholder="请输入密码">'
         "</label>\n"
+        f"{sso_link}"
         '        <button class="button login-submit" type="submit">登录工作台</button>\n'
         "      </form>\n"
-        f"{sso_link}{switcher_block}"
+        f"{switcher_block}"
         f'      <p class="login-footer">{footer}</p>\n'
         "    </main>\n"
         "  </div>\n"

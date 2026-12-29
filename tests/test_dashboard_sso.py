@@ -292,7 +292,7 @@ class DashboardSSOTests(unittest.TestCase):
         page = self.client.request("GET", failed.headers["location"])
         self.assertIn("使用工作台密码登录", page.text)
         self.assertNotIn("ST-private", repr(self.store.query_system_logs()["items"]))
-        self.assertIn("汕头大学单点登录", self._post(_LOGIN, username="unbound", password="wrong").text)
+        self.assertIn("MySTU 登录", self._post(_LOGIN, username="unbound", password="wrong").text)
         local = self._post(_LOGIN, username="unbound", password="local-password")
         self.assertIn(_SESSION, _extract_cookie_pairs(local.set_cookies))
 
@@ -314,7 +314,7 @@ class DashboardSSOTests(unittest.TestCase):
 
     def test_disabled_insecure_and_wrong_host_do_not_initiate_or_validate(self):
         disabled = self._client()
-        self.assertNotIn("汕头大学单点登录", disabled.request("GET", _LOGIN).text)
+        self.assertNotIn("MySTU 登录", disabled.request("GET", _LOGIN).text)
         with patch.object(cas, "validate_ticket") as validate:
             for path in (_SSO, _SSO + "/callback?ticket=ST-private"):
                 self.assertEqual(disabled.request("GET", path).status_code, 404)

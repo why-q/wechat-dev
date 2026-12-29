@@ -4789,6 +4789,12 @@ button.inbox-session-case-label {
   font-size: 14px;
 }
 
+.login-form .button.login-mystu {
+  background: #1559a6;
+  border-color: #1559a6;
+  color: #fff;
+}
+
 .login-footer {
   margin: 18px 0 0;
   padding-top: 14px;
