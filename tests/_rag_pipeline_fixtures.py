@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from fastapi import FastAPI
-from support_backend import knowledge_config, knowledge_index, rag_pipeline
+from support_backend import knowledge_config, knowledge_index, rag_pipeline, rag_pipeline_corpus
 from support_backend.dashboard import create_dashboard_router
 from support_backend.db import SupportStore
 from support_backend.knowledge import list_tier2_source_files
@@ -89,7 +89,7 @@ def _corpus_mutation_exit_before_schedule(manager, action):
 
     manager.trigger_index_rebuild = lambda **kwargs: os._exit(0)
     if action == "interrupt":
-        with patch.object(rag_pipeline, "_atomic_create_new_text", side_effect=lambda *args, **kwargs: os._exit(0)):
+        with patch.object(rag_pipeline_corpus, "_atomic_create_new_text", side_effect=lambda *args, **kwargs: os._exit(0)):
             manager.create_corpus_document(
                 prefix="0",
                 title="崩溃后恢复规则",

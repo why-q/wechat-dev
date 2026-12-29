@@ -48,7 +48,7 @@ from .monitor import MAX_BACKUP_RELAY_BYTES, MAX_BACKUP_SQLITE_BYTES
 from .policies import validate_policy_markdown
 from .presets import PresetCatalog, PresetConflictError, _preset_document, split_frontmatter
 from .prompts import BASE_CONTEXT_FILENAME, MAX_PROMPT_BODY_CHARS, validate_prompt_markdown
-from .rag_pipeline import _lock_corpus_writes
+from .rag_pipeline_support import _lock_corpus_writes
 from .schema import SCHEMA_VERSION
 from .templates import validate_template_markdown
 

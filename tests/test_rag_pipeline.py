@@ -8,7 +8,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
-from support_backend import rag_pipeline
+from support_backend import rag_pipeline, rag_pipeline_corpus, rag_pipeline_rebuild
 from support_backend.dashboard_rag import MarkdownEditConflictError, markdown_edit_revision
 from support_backend.rag_pipeline import RagPromotionManager
 
@@ -47,7 +47,7 @@ class RagPromotionPipelineTests(_RagPromotionPipelineTestsSupport):
         resume_write = threading.Event()
         delete_progress = threading.Event()
         thread_role = threading.local()
-        original_write = rag_pipeline.atomic_write_text
+        original_write = rag_pipeline_corpus.atomic_write_text
         original_flock = rag_pipeline.fcntl.flock
 
         def pause_before_write(path, content, **kwargs):
@@ -69,7 +69,7 @@ class RagPromotionPipelineTests(_RagPromotionPipelineTestsSupport):
                 delete_progress.set()
 
         with (
-            patch.object(rag_pipeline, "atomic_write_text", pause_before_write),
+            patch.object(rag_pipeline_corpus, "atomic_write_text", pause_before_write),
             patch.object(rag_pipeline.fcntl, "flock", observe_delete_lock),
             ThreadPoolExecutor(max_workers=2) as workers,
         ):
@@ -110,8 +110,6 @@ class RagPromotionPipelineTests(_RagPromotionPipelineTestsSupport):
         self.assertFalse((self.dynamic_corpus_dir / "promotion-log.jsonl").exists())
 
     def test_process_exit_after_corpus_mutation_resumes_index_rebuild(self):
-        import multiprocessing
-
         self.manager._build_index_fn(
             corpus_dir=self.corpus_dir,
             index_dir=self.runtime_index_dir,
@@ -214,7 +212,7 @@ class RagPromotionPipelineTests(_RagPromotionPipelineTestsSupport):
             return None
 
         with patch.object(
-            rag_pipeline, "pending_corpus_index_mutation", side_effect=crash_after_quarantine,
+            rag_pipeline_rebuild, "pending_corpus_index_mutation", side_effect=crash_after_quarantine,
         ):
             self.assertIsNone(self.manager.resume_pending_index_rebuild(reason="test_crash_gap"))
 

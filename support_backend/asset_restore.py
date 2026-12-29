@@ -644,7 +644,7 @@ def recover_asset_restore(
     if not any(path.exists() or path.is_symlink() for path in (stage, pending, rollback)):
         return False
     # Imported here because the corpus manager also records mutations in this module.
-    from .rag_pipeline import _lock_corpus_writes
+    from .rag_pipeline_support import _lock_corpus_writes
 
     corpus_dir = target_dirs.get("corpus")
     corpus_guard = _lock_corpus_writes(corpus_dir) if corpus_dir is not None else nullcontext()

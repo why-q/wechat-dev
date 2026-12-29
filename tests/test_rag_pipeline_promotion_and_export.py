@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
-from support_backend import rag_pipeline
+from support_backend import rag_pipeline, rag_pipeline_promotion
 from support_backend.dashboard_rag import save_uploaded_markdown_files
 from support_backend.rag_pipeline import export_dynamic_corpus
 
@@ -107,7 +107,7 @@ class RagPromotionPipelineTestsPromotionAndExport(_RagPromotionPipelineTestsSupp
         filename = initial.processed[0]["filename"]
         snapshot_barrier = threading.Barrier(2)
         update_written_barrier = threading.Barrier(2)
-        rendered = rag_pipeline._render_promoted_markdown
+        rendered = rag_pipeline_promotion._render_promoted_markdown
         outcomes = []
         failures = []
 
@@ -129,7 +129,7 @@ class RagPromotionPipelineTestsPromotionAndExport(_RagPromotionPipelineTestsSupp
             except BaseException as exc:
                 failures.append(exc)
 
-        with patch.object(rag_pipeline, "_render_promoted_markdown", side_effect=pause_render):
+        with patch.object(rag_pipeline_promotion, "_render_promoted_markdown", side_effect=pause_render):
             worker = threading.Thread(target=promote)
             worker.start()
             snapshot_barrier.wait(timeout=5)

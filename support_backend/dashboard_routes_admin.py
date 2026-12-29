@@ -42,7 +42,7 @@ from .dashboard_request_utils import (
     _redirect_admin,
     _site_branding_from_request,
 )
-from .rag_pipeline import _lock_corpus_writes
+from .rag_pipeline_support import _lock_corpus_writes
 from .dashboard_security import (
     _plain_error,
     _responder_from_request,

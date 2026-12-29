@@ -67,7 +67,6 @@ class RagPromotionPipelineTestsPublishFailures(_RagPromotionPipelineTestsSupport
 
     def test_promote_writes_promoted_tombstone_preflights_corrupt_manifest_and_blocks_title_only_body(self):
         import sqlite3
-        from unittest.mock import patch
         from support_backend.articles import ArticleArchiveStore, normalize_wechat_article_items
 
         # 1) Archive a real article via ArticleArchiveStore, then promote -> manifest state MUST be "promoted" (not "deleted").
@@ -127,7 +126,7 @@ class RagPromotionPipelineTestsPublishFailures(_RagPromotionPipelineTestsSupport
         # 2) delete_dynamic_corpus_file MUST still trigger index rebuild even if audit JSONL write raises OSError.
         promoted_doc = outcome.target_files[0]
         builds_before = len(self.build_calls)
-        with patch("support_backend.rag_pipeline._append_audit_jsonl", side_effect=OSError("disk full")):
+        with patch("support_backend.rag_pipeline_corpus._append_audit_jsonl", side_effect=OSError("disk full")):
             deleted, rebuilt = self.manager.delete_dynamic_corpus_file(
                 promoted_doc,
                 actor="admin",
@@ -205,9 +204,6 @@ class RagPromotionPipelineTestsPublishFailures(_RagPromotionPipelineTestsSupport
         self.assertEqual((self.staged_dir / "manifest.json").read_text(encoding="utf-8"), corrupt_raw)
 
     def test_trigger_index_rebuild_thread_start_failure_resets_running_state(self):
-        import threading
-        from unittest.mock import patch
-
         with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
             with self.assertRaises(RuntimeError):
                 self.manager.trigger_index_rebuild(reason="test_start_failure")
@@ -227,7 +223,6 @@ class RagPromotionPipelineTestsPublishFailures(_RagPromotionPipelineTestsSupport
 
     def test_run_rebuild_loop_base_exception_clears_running_and_marks_failed(self):
         import asyncio
-        import threading
 
         # 1) Synchronous path with BaseException (CancelledError)
         def abort_sync_build(*, corpus_dir: Path, index_dir: Path, dynamic_corpus_dir: Path | None = None):
