@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import http.client
-import inspect
 import json
 import logging
 import os
@@ -117,6 +116,10 @@ from support_backend.relay_routes import RelayRouteDependencies as _RelayRouteDe
 
 import support_backend.relay_lifecycle as _relay_lifecycle
 from support_backend.relay_lifecycle import RelayLifecycleDependencies as _RelayLifecycleDependencies
+
+
+import support_backend.relay_runtime as _relay_runtime
+from support_backend.relay_runtime import RelayRuntimeDependencies as _RelayRuntimeDependencies
 
 
 _AUTH_TOKEN = os.environ.get("RELAY_AUTH_TOKEN", "")
@@ -384,74 +387,66 @@ class RelayEventStore(_RelayEventStoreCore, _RelayEventHistoryMixin):
         )
 
 
+def _relay_runtime_dependencies() -> _RelayRuntimeDependencies:
+    return _RelayRuntimeDependencies(
+        ArticleArchiveStore=ArticleArchiveStore,
+        RelayEventStore=RelayEventStore,
+        SupportPipeline=SupportPipeline,
+        SupportStore=SupportStore,
+        _ADMIN_TOKEN=_ADMIN_TOKEN,
+        _AUTH_TOKEN=_AUTH_TOKEN,
+        _DIRECT_CLIENT=_DIRECT_CLIENT,
+        _INGEST_TOKEN=_INGEST_TOKEN,
+        _LOG_PATH=_LOG_PATH,
+        _SUPPORT_ARTICLES_DIR_RAW=_SUPPORT_ARTICLES_DIR_RAW,
+        _SUPPORT_AUTO_REPLY_ALLOWLIST=_SUPPORT_AUTO_REPLY_ALLOWLIST,
+        _SUPPORT_AUTO_REPLY_ENABLED=_SUPPORT_AUTO_REPLY_ENABLED,
+        _SUPPORT_AUTO_REPLY_SHADOW_LEVEL=_SUPPORT_AUTO_REPLY_SHADOW_LEVEL,
+        _SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS=_SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS,
+        _SUPPORT_DB_PATH_RAW=_SUPPORT_DB_PATH_RAW,
+        _SUPPORT_GRAY_ENROLL_KEYWORD=_SUPPORT_GRAY_ENROLL_KEYWORD,
+        _SUPPORT_IMMEDIATE_MAX_PREEMPTS=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+        _SUPPORT_LOG_DEBUG_RETENTION_DAYS=_SUPPORT_LOG_DEBUG_RETENTION_DAYS,
+        _SUPPORT_LOG_MAX_ROWS=_SUPPORT_LOG_MAX_ROWS,
+        _SUPPORT_LOG_RETENTION_DAYS=_SUPPORT_LOG_RETENTION_DAYS,
+        _SUPPORT_MAX_CONCURRENT_TRIAGE=_SUPPORT_MAX_CONCURRENT_TRIAGE,
+        _SUPPORT_MEDIA_DIR_RAW=_SUPPORT_MEDIA_DIR_RAW,
+        _SUPPORT_MERGE_ENABLED=_SUPPORT_MERGE_ENABLED,
+        _SUPPORT_QUIET_SECONDS=_SUPPORT_QUIET_SECONDS,
+        _SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW=_SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW,
+    )
+
+
 def _effective_ingest_token() -> str:
-    return _INGEST_TOKEN.strip() or _AUTH_TOKEN
+    return _relay_runtime._effective_ingest_token(_relay_runtime_dependencies())
 
 
 def _effective_admin_token() -> str:
-    return _ADMIN_TOKEN.strip() or _AUTH_TOKEN
+    return _relay_runtime._effective_admin_token(_relay_runtime_dependencies())
 
 
 def _verify_bearer_token(request: Request, *, scope: str = "admin") -> None:
-    expected = _effective_ingest_token() if scope == "ingest" else _effective_admin_token()
-    if not expected:
-        raise HTTPException(503, "relay authentication is not configured")
-    scheme, separator, supplied = request.headers.get("authorization", "").partition(" ")
-    if (
-        scheme.lower() != "bearer"
-        or not separator
-        or not supplied
-        or not hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
-    ):
-        raise HTTPException(
-            401,
-            "invalid bearer token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    return _relay_runtime._verify_bearer_token(_relay_runtime_dependencies(), request=request, scope=scope)
 
 
 def _get_store(application: FastAPI) -> RelayEventStore:
-    store = getattr(application.state, "relay_store", None)
-    if store is None:
-        store = RelayEventStore(_LOG_PATH)
-        application.state.relay_store = store
-    return store
+    return _relay_runtime._get_store(_relay_runtime_dependencies(), application=application)
 
 
 def _resolve_articles_dir(db_path: Path | None = None) -> Path:
-    if _SUPPORT_ARTICLES_DIR_RAW:
-        return Path(_SUPPORT_ARTICLES_DIR_RAW)
-    if db_path is not None:
-        return db_path.parent / "articles"
-    if _SUPPORT_DB_PATH_RAW:
-        return Path(_SUPPORT_DB_PATH_RAW).parent / "articles"
-    return _LOG_PATH.parent / "articles"
+    return _relay_runtime._resolve_articles_dir(_relay_runtime_dependencies(), db_path=db_path)
 
 
 def _resolve_media_dir(db_path: Path | None = None) -> Path:
-    if _SUPPORT_MEDIA_DIR_RAW:
-        return Path(_SUPPORT_MEDIA_DIR_RAW)
-    if db_path is not None:
-        return db_path.parent / "media"
-    if _SUPPORT_DB_PATH_RAW:
-        return Path(_SUPPORT_DB_PATH_RAW).parent / "media"
-    return _LOG_PATH.parent / "media"
+    return _relay_runtime._resolve_media_dir(_relay_runtime_dependencies(), db_path=db_path)
 
 
 def _resolve_staff_feedback_media_dir(db_path: Path | None = None) -> Path:
-    if _SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW:
-        return Path(_SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW)
-    if db_path is not None:
-        return db_path.parent / "staff-feedback-media"
-    if _SUPPORT_DB_PATH_RAW:
-        return Path(_SUPPORT_DB_PATH_RAW).parent / "staff-feedback-media"
-    return _LOG_PATH.parent / "staff-feedback-media"
+    return _relay_runtime._resolve_staff_feedback_media_dir(_relay_runtime_dependencies(), db_path=db_path)
 
 
 def _accepted_init_params(cls: type[Any]) -> tuple[frozenset[str], bool]:
-    params = inspect.signature(cls.__init__).parameters
-    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    return frozenset(params.keys()), has_var_kw
+    return _relay_runtime._accepted_init_params(_relay_runtime_dependencies(), cls=cls)
 
 
 def _build_support_store_kwargs(
@@ -461,24 +456,13 @@ def _build_support_store_kwargs(
     staff_feedback_media_store: StaffFeedbackMediaStore | None = None,
     store_cls: type[Any] | None = None,
 ) -> dict[str, Any]:
-    target_cls = SupportStore if store_cls is None else store_cls
-    kwargs: dict[str, Any] = {
-        "quiet_seconds": _SUPPORT_QUIET_SECONDS,
-        "max_wait_seconds": max_wait_seconds,
-        "merge_enabled": _SUPPORT_MERGE_ENABLED,
-        "max_preempts": _SUPPORT_IMMEDIATE_MAX_PREEMPTS,
-        "defer_case_routing_to_triage": True,
-    }
-    accepted, has_var_kw = _accepted_init_params(target_cls)
-    if has_var_kw or "context_media_window_seconds" in accepted:
-        kwargs["context_media_window_seconds"] = _SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS
-    if has_var_kw or "media_store" in accepted:
-        kwargs["media_store"] = media_store
-    if staff_feedback_media_store is not None and (
-        has_var_kw or "staff_feedback_media_store" in accepted
-    ):
-        kwargs["staff_feedback_media_store"] = staff_feedback_media_store
-    return kwargs
+    return _relay_runtime._build_support_store_kwargs(
+        _relay_runtime_dependencies(),
+        max_wait_seconds=max_wait_seconds,
+        media_store=media_store,
+        staff_feedback_media_store=staff_feedback_media_store,
+        store_cls=store_cls,
+    )
 
 
 def _build_support_pipeline_kwargs(
@@ -487,58 +471,28 @@ def _build_support_pipeline_kwargs(
     on_purge: Any,
     pipeline_cls: type[Any] | None = None,
 ) -> dict[str, Any]:
-    target_cls = SupportPipeline if pipeline_cls is None else pipeline_cls
-    kwargs: dict[str, Any] = {
-        "send_text_fn": _DIRECT_CLIENT.send_text,
-        "auto_reply_enabled": _SUPPORT_AUTO_REPLY_ENABLED,
-        "auto_reply_allowlist": _SUPPORT_AUTO_REPLY_ALLOWLIST,
-        "gray_enroll_keyword": _SUPPORT_GRAY_ENROLL_KEYWORD,
-        "triage_fn": triage_fn,
-        "on_purge": on_purge,
-        "max_concurrent_triage": _SUPPORT_MAX_CONCURRENT_TRIAGE,
-        "log_retention_seconds": _SUPPORT_LOG_RETENTION_DAYS * 86400.0,
-        "log_debug_retention_seconds": _SUPPORT_LOG_DEBUG_RETENTION_DAYS * 86400.0,
-        "log_max_rows": _SUPPORT_LOG_MAX_ROWS,
-    }
-    accepted, has_var_kw = _accepted_init_params(target_cls)
-    if has_var_kw or "auto_reply_shadow_level" in accepted:
-        kwargs["auto_reply_shadow_level"] = _SUPPORT_AUTO_REPLY_SHADOW_LEVEL
-    if has_var_kw or "fetch_media_fn" in accepted:
-        kwargs["fetch_media_fn"] = _DIRECT_CLIENT.download_media
-    if has_var_kw or "send_image_fn" in accepted:
-        kwargs["send_image_fn"] = _DIRECT_CLIENT.send_image
-    return kwargs
+    return _relay_runtime._build_support_pipeline_kwargs(
+        _relay_runtime_dependencies(),
+        triage_fn=triage_fn,
+        on_purge=on_purge,
+        pipeline_cls=pipeline_cls,
+    )
 
 
 def _get_article_store(application: FastAPI) -> ArticleArchiveStore:
-    store = getattr(application.state, "article_store", None)
-    if isinstance(store, ArticleArchiveStore):
-        return store
-    responder = getattr(application.state, "support_responder", None)
-    policy_getter = getattr(responder, "get_policy_catalog", None) if responder is not None else None
-    store = ArticleArchiveStore(
-        _resolve_articles_dir(),
-        policy_catalog_getter=policy_getter if callable(policy_getter) else None,
-    )
-    application.state.article_store = store
-    return store
+    return _relay_runtime._get_article_store(_relay_runtime_dependencies(), application=application)
 
 
 def _get_support_pipeline(application: FastAPI) -> SupportPipeline | None:
-    pipeline = getattr(application.state, "support_pipeline", None)
-    return pipeline if isinstance(pipeline, SupportPipeline) else None
+    return _relay_runtime._get_support_pipeline(_relay_runtime_dependencies(), application=application)
 
 
 def _require_support_pipeline(application: FastAPI) -> SupportPipeline:
-    pipeline = _get_support_pipeline(application)
-    if pipeline is None:
-        raise HTTPException(503, "support pipeline is not initialized")
-    return pipeline
+    return _relay_runtime._require_support_pipeline(_relay_runtime_dependencies(), application=application)
 
 
 def _require_authed_pipeline(request: Request) -> SupportPipeline:
-    _verify_bearer_token(request, scope="admin")
-    return _require_support_pipeline(request.app)
+    return _relay_runtime._require_authed_pipeline(_relay_runtime_dependencies(), request=request)
 
 
 async def _run_direct_echo(seq: int, to_user: str, text: str) -> None:
