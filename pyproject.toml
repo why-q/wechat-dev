@@ -1,7 +1,7 @@
 [project]
 name = "wechat-dev-test"
 version = "0.1.0"
-description = "Plaintext WeChat test-account callback service"
+description = "WeChat Official Account callback and forwarding service for library support"
 requires-python = ">=3.11"
 dependencies = [
     "defusedxml>=0.7.1,<1",
