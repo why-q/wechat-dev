@@ -798,10 +798,7 @@ def _relay_route_dependencies() -> _RelayRouteDependencies:
 
 @app.post("/relay/heartbeat", status_code=204, response_class=Response)
 async def receive_cloud_heartbeat(request: Request) -> Response:
-    return await _relay_routes.receive_cloud_heartbeat(
-        request=request,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.receive_cloud_heartbeat(_relay_route_dependencies(), request)
 
 
 @app.post("/relay/wechat", response_class=JSONResponse)
@@ -809,9 +806,7 @@ async def receive_forwarded_wechat(
     request: Request, background_tasks: BackgroundTasks
 ) -> JSONResponse:
     return await _relay_routes.receive_forwarded_wechat(
-        request=request,
-        background_tasks=background_tasks,
-        deps=_relay_route_dependencies(),
+        _relay_route_dependencies(), request, background_tasks
     )
 
 
@@ -820,27 +815,17 @@ async def list_forwarded_events(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
 ) -> JSONResponse:
-    return await _relay_routes.list_forwarded_events(
-        request=request,
-        limit=limit,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.list_forwarded_events(_relay_route_dependencies(), request, limit)
 
 
 @app.post("/relay/send-test", response_class=JSONResponse)
 async def send_test_reply(request: Request) -> JSONResponse:
-    return await _relay_routes.send_test_reply(
-        request=request,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.send_test_reply(_relay_route_dependencies(), request)
 
 
 @app.get("/relay/support/overview", response_class=JSONResponse)
 async def support_overview(request: Request) -> JSONResponse:
-    return await _relay_routes.support_overview(
-        request=request,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.support_overview(_relay_route_dependencies(), request)
 
 
 @app.get("/relay/support/allowlist", response_class=JSONResponse)
@@ -848,27 +833,17 @@ async def list_support_allowlist(
     request: Request,
     limit: int = Query(default=200, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_allowlist(
-        request=request,
-        limit=limit,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.list_support_allowlist(_relay_route_dependencies(), request, limit)
 
 
 @app.post("/relay/support/allowlist/remove", response_class=JSONResponse)
 async def remove_support_allowlist(request: Request) -> JSONResponse:
-    return await _relay_routes.remove_support_allowlist(
-        request=request,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.remove_support_allowlist(_relay_route_dependencies(), request)
 
 
 @app.post("/relay/support/allowlist/clear", response_class=JSONResponse)
 async def clear_support_allowlist(request: Request) -> JSONResponse:
-    return await _relay_routes.clear_support_allowlist(
-        request=request,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.clear_support_allowlist(_relay_route_dependencies(), request)
 
 
 @app.get("/relay/support/events", response_class=JSONResponse)
@@ -878,10 +853,7 @@ async def list_support_events(
     category: str | None = Query(default=None),
 ) -> JSONResponse:
     return await _relay_routes.list_support_events(
-        request=request,
-        limit=limit,
-        category=category,
-        deps=_relay_route_dependencies(),
+        _relay_route_dependencies(), request, limit, category
     )
 
 
@@ -892,10 +864,7 @@ async def list_support_batches(
     status: str | None = Query(default=None),
 ) -> JSONResponse:
     return await _relay_routes.list_support_batches(
-        request=request,
-        limit=limit,
-        status=status,
-        deps=_relay_route_dependencies(),
+        _relay_route_dependencies(), request, limit, status
     )
 
 
@@ -904,11 +873,7 @@ async def list_support_feedbacks(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_feedbacks(
-        request=request,
-        limit=limit,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.list_support_feedbacks(_relay_route_dependencies(), request, limit)
 
 
 @app.get("/relay/support/cases", response_class=JSONResponse)
@@ -919,29 +884,18 @@ async def list_support_cases(
     cursor: str | None = Query(default=None, max_length=80),
 ) -> JSONResponse:
     return await _relay_routes.list_support_cases(
-        request=request,
-        limit=limit,
-        status=status,
-        cursor=cursor,
-        deps=_relay_route_dependencies(),
+        _relay_route_dependencies(), request, limit, status, cursor
     )
 
 
 @app.post("/relay/support/cases", response_class=JSONResponse)
 async def create_support_case(request: Request) -> JSONResponse:
-    return await _relay_routes.create_support_case(
-        request=request,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.create_support_case(_relay_route_dependencies(), request)
 
 
 @app.post("/relay/support/cases/{case_id}/close", response_class=JSONResponse)
 async def close_support_case(request: Request, case_id: int) -> JSONResponse:
-    return await _relay_routes.close_support_case(
-        request=request,
-        case_id=case_id,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.close_support_case(_relay_route_dependencies(), request, case_id)
 
 
 @app.get("/relay/support/replies", response_class=JSONResponse)
@@ -949,27 +903,17 @@ async def list_support_replies(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_replies(
-        request=request,
-        limit=limit,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.list_support_replies(_relay_route_dependencies(), request, limit)
 
 
 @app.post("/relay/support/flush-due", response_class=JSONResponse)
 async def flush_due_support_batches(request: Request) -> JSONResponse:
-    return await _relay_routes.flush_due_support_batches(
-        request=request,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.flush_due_support_batches(_relay_route_dependencies(), request)
 
 
 @app.post("/relay/support/purge-expired", response_class=JSONResponse)
 async def purge_expired_support_events(request: Request) -> JSONResponse:
-    return await _relay_routes.purge_expired_support_events(
-        request=request,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.purge_expired_support_events(_relay_route_dependencies(), request)
 
 
 @app.get("/relay/support/triage-runs", response_class=JSONResponse)
@@ -977,11 +921,7 @@ async def list_support_triage_runs(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_triage_runs(
-        request=request,
-        limit=limit,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.list_support_triage_runs(_relay_route_dependencies(), request, limit)
 
 
 @app.get("/relay/articles", response_class=JSONResponse)
@@ -991,16 +931,10 @@ async def list_archived_articles(
     include_empty: bool = Query(default=True),
 ) -> JSONResponse:
     return await _relay_routes.list_archived_articles(
-        request=request,
-        limit=limit,
-        include_empty=include_empty,
-        deps=_relay_route_dependencies(),
+        _relay_route_dependencies(), request, limit, include_empty
     )
 
 
 @app.get("/relay/support/presets", response_class=JSONResponse)
 async def list_support_presets(request: Request) -> JSONResponse:
-    return await _relay_routes.list_support_presets(
-        request=request,
-        deps=_relay_route_dependencies(),
-    )
+    return await _relay_routes.list_support_presets(_relay_route_dependencies(), request)
