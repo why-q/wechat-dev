@@ -49,7 +49,9 @@ async def receive_cloud_heartbeat(deps: RelayRouteDependencies, request: Request
     return Response(status_code=204, headers=deps._HEADERS)
 
 
-async def receive_forwarded_wechat(deps: RelayRouteDependencies, request: Request, background_tasks: BackgroundTasks) -> JSONResponse:
+async def receive_forwarded_wechat(
+    deps: RelayRouteDependencies, request: Request, background_tasks: BackgroundTasks
+) -> JSONResponse:
     deps._verify_bearer_token(request, scope="ingest")
     payload = await deps._read_json_object(request, max_bytes=deps.MAX_WECHAT_ENVELOPE_BYTES)
     deps._verify_cloud_headers(payload)
@@ -160,7 +162,9 @@ async def receive_forwarded_wechat(deps: RelayRouteDependencies, request: Reques
     return JSONResponse(response_payload, headers=deps._HEADERS)
 
 
-async def list_forwarded_events(deps: RelayRouteDependencies, request: Request, limit: int=Query(default=20, ge=1, le=100)) -> JSONResponse:
+async def list_forwarded_events(
+    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=20, ge=1, le=100)
+) -> JSONResponse:
     deps._verify_bearer_token(request, scope="admin")
     store = deps._get_store(request.app)
     events = await asyncio.to_thread(store.recent_events, limit=limit)
@@ -305,12 +309,16 @@ async def support_overview(deps: RelayRouteDependencies, request: Request) -> JS
     )
 
 
-async def list_support_allowlist(deps: RelayRouteDependencies, request: Request, limit: int=Query(default=200, ge=1, le=200)) -> JSONResponse:
+async def list_support_allowlist(
+    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=200, ge=1, le=200)
+) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     entries = await asyncio.to_thread(pipeline.store.list_allowlist, limit=limit)
     return JSONResponse(
         {
-            "static_count": len(await asyncio.to_thread(pipeline.store.active_static_readers, pipeline.auto_reply_allowlist)),
+            "static_count": len(
+                await asyncio.to_thread(pipeline.store.active_static_readers, pipeline.auto_reply_allowlist)
+            ),
             "count": len(entries),
             "gray_enroll_enabled": bool(pipeline.gray_enroll_keyword),
             "entries": entries,
@@ -339,25 +347,43 @@ async def clear_support_allowlist(deps: RelayRouteDependencies, request: Request
     return JSONResponse({"removed": removed}, headers=deps._HEADERS)
 
 
-async def list_support_events(deps: RelayRouteDependencies, request: Request, limit: int=Query(default=20, ge=1, le=200), category: str | None=Query(default=None)) -> JSONResponse:
+async def list_support_events(
+    deps: RelayRouteDependencies,
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=200),
+    category: str | None = Query(default=None),
+) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     events = await asyncio.to_thread(pipeline.store.list_events, limit=limit, category=category)
     return JSONResponse({"count": len(events), "events": events}, headers=deps._HEADERS)
 
 
-async def list_support_batches(deps: RelayRouteDependencies, request: Request, limit: int=Query(default=20, ge=1, le=200), status: str | None=Query(default=None)) -> JSONResponse:
+async def list_support_batches(
+    deps: RelayRouteDependencies,
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=200),
+    status: str | None = Query(default=None),
+) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     batches = await asyncio.to_thread(pipeline.store.list_batches, limit=limit, status=status)
     return JSONResponse({"count": len(batches), "batches": batches}, headers=deps._HEADERS)
 
 
-async def list_support_feedbacks(deps: RelayRouteDependencies, request: Request, limit: int=Query(default=20, ge=1, le=200)) -> JSONResponse:
+async def list_support_feedbacks(
+    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=20, ge=1, le=200)
+) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     feedbacks = await asyncio.to_thread(pipeline.store.list_feedbacks, limit=limit)
     return JSONResponse({"count": len(feedbacks), "feedbacks": feedbacks}, headers=deps._HEADERS)
 
 
-async def list_support_cases(deps: RelayRouteDependencies, request: Request, limit: int=Query(default=20, ge=1, le=200), status: str | None=Query(default=None), cursor: str | None=Query(default=None, max_length=80)) -> JSONResponse:
+async def list_support_cases(
+    deps: RelayRouteDependencies,
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=200),
+    status: str | None = Query(default=None),
+    cursor: str | None = Query(default=None, max_length=80),
+) -> JSONResponse:
     """Pass `next_cursor` as `cursor` with the same status filter until it is null."""
     pipeline = deps._require_authed_pipeline(request)
     before = None
@@ -432,7 +458,9 @@ async def close_support_case(deps: RelayRouteDependencies, request: Request, cas
     return JSONResponse({"case": closed.to_dict()}, headers=deps._HEADERS)
 
 
-async def list_support_replies(deps: RelayRouteDependencies, request: Request, limit: int=Query(default=20, ge=1, le=200)) -> JSONResponse:
+async def list_support_replies(
+    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=20, ge=1, le=200)
+) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     replies = await asyncio.to_thread(pipeline.store.list_outbound_replies, limit=limit)
     return JSONResponse({"count": len(replies), "replies": replies}, headers=deps._HEADERS)
@@ -465,13 +493,20 @@ async def purge_expired_support_events(deps: RelayRouteDependencies, request: Re
     )
 
 
-async def list_support_triage_runs(deps: RelayRouteDependencies, request: Request, limit: int=Query(default=20, ge=1, le=200)) -> JSONResponse:
+async def list_support_triage_runs(
+    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=20, ge=1, le=200)
+) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     runs = await asyncio.to_thread(pipeline.store.list_triage_runs, limit=limit)
     return JSONResponse({"count": len(runs), "runs": runs}, headers=deps._HEADERS)
 
 
-async def list_archived_articles(deps: RelayRouteDependencies, request: Request, limit: int=Query(default=50, ge=1, le=500), include_empty: bool=Query(default=True)) -> JSONResponse:
+async def list_archived_articles(
+    deps: RelayRouteDependencies,
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=500),
+    include_empty: bool = Query(default=True),
+) -> JSONResponse:
     deps._verify_bearer_token(request, scope="admin")
     store = deps._get_article_store(request.app)
     try:
