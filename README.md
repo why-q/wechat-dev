@@ -145,6 +145,15 @@ PYTHONPATH=rag-poc rag-poc/.venv/bin/python -m unittest discover -s rag-poc/test
 rag-poc/.venv/bin/python -m support_backend eval --layer deterministic --split all
 ```
 
+浏览器回归使用 Python Playwright 和对应版本的完整 Chromium（无头运行，单独的 headless shell 不支持本测试所需的通知授权）。先在开发环境准备依赖（也可预置缓存），再从仓库根目录离线运行：
+
+```bash
+uv run --project rag-poc --frozen --with playwright==1.66.0 playwright install chromium --no-shell
+uv run --offline --project rag-poc --frozen --with playwright==1.66.0 python -m unittest discover -s tests -p 'test_dashboard_browser.py' -v
+```
+
+常规 `unittest discover` 在当前 Python 环境有 Playwright 时也会运行这两项，未装 Python 包时跳过。测试用临时演示库和回环端口检查手机、电脑视口，回复只存入演示库，不代表真机、微信或系统通知送达。
+
 ## 文档索引
 
 - [馆员工作台使用指南](docs/librarian-guide.md) · [馆员录屏脚本](docs/librarian-video-scripts.md)：接单、多图回复、跨部门交接、模板投稿和反馈
