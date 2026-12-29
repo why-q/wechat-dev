@@ -12,7 +12,7 @@ from typing import Any, Mapping, Sequence
 
 from .knowledge_corpus import DEFAULT_RAG_TIMEOUT_SECONDS, KnowledgeError
 from .llm_client import UnifiedModelRouter
-from .model_config import CHAT_COMPATIBLE_PROTOCOLS, ModelRegistry, SLOT_RAG_EMBEDDING
+from .model_config import CHAT_COMPATIBLE_PROTOCOLS, SLOT_RAG_EMBEDDING
 from .shared import build_ssrf_safe_httpx_client, validate_http_base_url
 
 @dataclass(frozen=True, slots=True)
