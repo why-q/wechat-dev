@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .media import (
     ALLOWED_INBOUND_IMAGE_MIMES,
     MediaValidationError,
@@ -83,14 +85,11 @@ from .dashboard_librarian import (
     render_librarian_queue_panel,
 )
 
-def register_routes(router, dependencies):
+from typing import Any
+
+def register_routes(router: APIRouter, *, _auth, _auto_scan_authorized, preset_generator_llm_fn, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    _auto_scan_authorized = dependencies['_auto_scan_authorized']
-    preset_generator_llm_fn = dependencies['preset_generator_llm_fn']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     @router.get("/dashboard/librarian")
     async def librarian_dashboard(request: Request) -> Response:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .dashboard_eval import (
     EVAL_EXTRA_CSS,
     render_eval_workbench,
@@ -64,12 +66,12 @@ import re
 from datetime import datetime
 from urllib.parse import quote
 
-def register_routes(router, dependencies):
+from typing import Any
+from collections.abc import Sequence
+
+def register_routes(router: APIRouter, *, _auth, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     def _model_registry_and_router_from_request(
         request: Request,
@@ -693,4 +695,4 @@ def register_routes(router, dependencies):
             tab="candidates",
             msg=f"共提取 {summary.get('exported_count', 0)} 条去重脱敏样本",
         )
-    dependencies['_model_registry_and_router_from_request'] = _model_registry_and_router_from_request
+    return _model_registry_and_router_from_request

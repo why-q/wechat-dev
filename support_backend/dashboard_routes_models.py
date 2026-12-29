@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .model_config import (
     CANONICAL_SLOTS,
     SLOT_RAG_EMBEDDING,
@@ -50,13 +52,11 @@ import asyncio
 from .runtime_logs import log_info
 from urllib.parse import quote
 
-def register_routes(router, dependencies):
+from typing import Any
+
+def register_routes(router: APIRouter, *, _auth, _model_registry_and_router_from_request, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    _model_registry_and_router_from_request = dependencies['_model_registry_and_router_from_request']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     def _redirect_models(result: str, *, msg: str = "", editor: tuple[str, str] | None = None) -> RedirectResponse:
         params = [f"result={quote(result, safe='-_')}"]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .articles import ArticleArchiveError
 from .dashboard_rag import (
     MarkdownEditConflictError,
@@ -49,12 +51,9 @@ from .runtime_logs import log_info
 from urllib.parse import quote
 from .shared import render_notice_html
 
-def register_routes(router, dependencies):
+def register_routes(router: APIRouter, *, _auth, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     @router.get("/dashboard/admin/rag/staged/edit")
     async def admin_rag_edit_staged_page(request: Request) -> Response:

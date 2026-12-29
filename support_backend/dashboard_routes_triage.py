@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from collections.abc import Mapping
 from fastapi import Request
 from fastapi.responses import Response
@@ -35,13 +37,11 @@ from .dashboard_security import (
 import asyncio
 from .preset_workflow import generate_preset_proposal
 
-def register_routes(router, dependencies):
+from typing import Any
+
+def register_routes(router: APIRouter, *, _auth, preset_generator_llm_fn, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    preset_generator_llm_fn = dependencies['preset_generator_llm_fn']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     def _request_history_epoch(request: Request) -> int | None:
         pipeline = getattr(request.app.state, "support_pipeline", None)
@@ -284,4 +284,4 @@ def register_routes(router, dependencies):
         if responder is not None and hasattr(responder, "reload_learned_rules"):
             await asyncio.to_thread(responder.reload_learned_rules)
         return _redirect_admin("triage-rule-learned")
-    dependencies['_request_history_epoch'] = _request_history_epoch
+    return _request_history_epoch

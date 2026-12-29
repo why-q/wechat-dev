@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .articles import ArticleArchiveError
 from fastapi import Request
 from fastapi.responses import Response
@@ -40,13 +42,9 @@ import asyncio
 from datetime import datetime
 from .runtime_logs import log_info
 
-def register_routes(router, dependencies):
+def register_routes(router: APIRouter, *, _auth, preset_generator_llm_fn, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    preset_generator_llm_fn = dependencies['preset_generator_llm_fn']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     @router.get("/dashboard/admin/rag/export")
     async def admin_rag_export_assets(request: Request) -> Response:

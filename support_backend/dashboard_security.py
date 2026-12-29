@@ -42,6 +42,12 @@ from urllib.parse import (
     urlsplit,
 )
 
+from typing import Any
+from collections.abc import Mapping
+from fastapi import Request
+from fastapi.responses import Response
+from .dashboard_page_support import _DashboardSettings
+
 def _format_origin(host: str, port: int | None) -> str:
     normalized_host = host.lower()
     if ":" in normalized_host and not normalized_host.startswith("["):

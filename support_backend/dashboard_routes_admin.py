@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .dashboard_page_support import (
     CLEAR_HISTORY_CONFIRM_PHRASE,
     VALID_FEEDBACK_EXPORT_FORMATS,
@@ -66,17 +68,11 @@ from contextlib import nullcontext
 from urllib.parse import quote
 from .assets_migration import resolve_runtime_root
 
-def register_routes(router, dependencies):
+from typing import Any
+
+def register_routes(router: APIRouter, *, _auth, filters_lock, policies_lock, preset_publish_lock, prompts_lock, settings, templates_lock):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    filters_lock = dependencies['filters_lock']
-    policies_lock = dependencies['policies_lock']
-    preset_publish_lock = dependencies['preset_publish_lock']
-    prompts_lock = dependencies['prompts_lock']
-    router = dependencies['router']
-    settings = dependencies['settings']
-    templates_lock = dependencies['templates_lock']
 
     @router.get("/dashboard/admin")
     async def admin_dashboard(request: Request) -> Response:

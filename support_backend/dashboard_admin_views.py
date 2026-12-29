@@ -47,6 +47,15 @@ from .shared import (
 from .dashboard_charts import render_admin_overview
 from .dashboard_librarian import render_librarian_workbench
 
+from typing import Any
+from .auth import DashboardPrincipal
+from collections.abc import (
+    Mapping,
+    Sequence,
+)
+from .policies import SiteBrandingConfig
+from .db import SupportStore
+
 def _compact_page_head(
     *,
     title: str,

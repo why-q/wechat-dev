@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .dashboard_rag import (
     FilterEvalUnavailable,
     HIGH_RISK_FILTER_CATEGORIES,
@@ -69,13 +71,12 @@ from .runtime_logs import log_info
 from contextlib import nullcontext
 from urllib.parse import quote
 
-def register_routes(router, dependencies):
+from typing import Any
+from pathlib import Path
+
+def register_routes(router: APIRouter, *, _auth, filters_lock, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    filters_lock = dependencies['filters_lock']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     @router.get("/dashboard/admin/rag/filters/edit")
     async def admin_rag_edit_filter_page(request: Request) -> Response:

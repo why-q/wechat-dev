@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .dashboard_logs import (
     DEFAULT_LOG_EXPORT_LIMIT,
     LOGS_EXTRA_CSS,
@@ -50,12 +52,11 @@ from .dashboard_shell import (
 import asyncio
 from .runtime_logs import log_info
 
-def register_routes(router, dependencies):
+from typing import Any
+
+def register_routes(router: APIRouter, *, _auth, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     @router.get("/dashboard/admin/logs")
     async def admin_logs_page(request: Request) -> Response:

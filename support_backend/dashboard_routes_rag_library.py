@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .articles import ArticleArchiveError
 from .presets import (
     PresetCatalog,
@@ -75,17 +77,12 @@ from .templates import (
     validate_template_markdown,
 )
 
-def register_routes(router, dependencies):
+from typing import Any
+from pathlib import Path
+
+def register_routes(router: APIRouter, *, _auth, filters_lock, policies_lock, preset_publish_lock, prompts_lock, settings, templates_lock):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    filters_lock = dependencies['filters_lock']
-    policies_lock = dependencies['policies_lock']
-    preset_publish_lock = dependencies['preset_publish_lock']
-    prompts_lock = dependencies['prompts_lock']
-    router = dependencies['router']
-    settings = dependencies['settings']
-    templates_lock = dependencies['templates_lock']
 
     @router.get("/dashboard/admin/rag")
     async def admin_rag_docs_page(request: Request) -> Response:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from .dashboard_inbox import (
     PAGE_SIZE,
     normalize_page_size,
@@ -17,6 +17,8 @@ from datetime import (
     timedelta,
     timezone,
 )
+
+from fastapi import Request
 
 _SESSION_COOKIE_NAME = "library_dashboard_session"
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEPARTMENT_LABELS,
@@ -48,13 +50,9 @@ import re
 from .runtime_logs import log_info
 from .dashboard_pages import render_admin_users_page
 
-def register_routes(router, dependencies):
+def register_routes(router: APIRouter, *, _auth, settings, sso_enabled):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    router = dependencies['router']
-    settings = dependencies['settings']
-    sso_enabled = dependencies['sso_enabled']
 
     @router.get("/dashboard/admin/users")
     async def admin_users_page(request: Request) -> Response:

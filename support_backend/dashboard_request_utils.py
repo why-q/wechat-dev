@@ -77,6 +77,15 @@ from .assets_migration import (
 )
 from .media import sanitize_attachment_display_name
 
+from typing import Any
+from collections.abc import Mapping
+from .dashboard_page_support import (
+    PresetLlmFn,
+    _DashboardSettings,
+)
+from fastapi import Request
+from .db import SupportStore
+
 def _valid_identifier(value: str) -> bool:
     return bool(value and len(value) <= _MAX_IDENTIFIER_LENGTH and all(character.isprintable() for character in value))
 

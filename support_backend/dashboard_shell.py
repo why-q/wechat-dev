@@ -46,6 +46,13 @@ from .shared import escape_html
 import hashlib
 import json
 
+from .auth import DashboardPrincipal
+from fastapi import Request
+from fastapi.responses import Response
+from collections.abc import Sequence
+from .policies import SiteBrandingConfig
+from .db import SupportStore
+
 def _response(body: str, *, status_code: int = 200, headers: dict[str, str] | None = None) -> HTMLResponse:
     return HTMLResponse(body, status_code=status_code, headers=headers or _SECURITY_HEADERS)
 

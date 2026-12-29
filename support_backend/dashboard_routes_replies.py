@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from fastapi import (
     BackgroundTasks,
     Request,
@@ -40,14 +42,9 @@ from .dashboard_security import (
     _store_from_request,
 )
 
-def register_routes(router, dependencies):
+def register_routes(router: APIRouter, *, _auth, _auto_scan_authorized, preset_generator_llm_fn, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    _auto_scan_authorized = dependencies['_auto_scan_authorized']
-    preset_generator_llm_fn = dependencies['preset_generator_llm_fn']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/reply")
     async def reply_inbox_from_dashboard(

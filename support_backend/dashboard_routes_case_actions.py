@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from typing import Any
 from .auth import (
     DEPARTMENT_LABELS,
@@ -29,13 +31,9 @@ from .dashboard_security import (
 )
 from .runtime_logs import log_info
 
-def register_routes(router, dependencies):
+def register_routes(router: APIRouter, *, _auth, _request_history_epoch, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    _request_history_epoch = dependencies['_request_history_epoch']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     async def _transfer(request: Request, identifier: int, *, inbox: bool) -> Response:
         pipeline = getattr(request.app.state, "support_pipeline", None)
@@ -338,4 +336,4 @@ def register_routes(router, dependencies):
             store=store,
         )
         return _redirect_librarian(f"inbox-{action}", **redir_kw)
-    dependencies['_reschedule_detached_batch'] = _reschedule_detached_batch
+    return _reschedule_detached_batch

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .filters import FEEDBACK_RECEIVED_REPLY
 from .auth import (
     PERM_CLOSE_CASE,
@@ -25,13 +27,9 @@ from .dashboard_security import (
 )
 import asyncio
 
-def register_routes(router, dependencies):
+def register_routes(router: APIRouter, *, _auth, _reschedule_detached_batch, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    _reschedule_detached_batch = dependencies['_reschedule_detached_batch']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     @router.post("/dashboard/librarian/inbox/{event_seq}/to-feedback")
     async def convert_inbox_to_feedback(request: Request, event_seq: int) -> Response:

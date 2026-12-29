@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from fastapi.responses import (
     FileResponse,
     JSONResponse,
@@ -68,14 +70,11 @@ import json
 import sqlite3
 from .runtime_logs import log_info
 
-def register_routes(router, dependencies):
+from typing import Any
+
+def register_routes(router: APIRouter, *, _auth, settings, staff_feedback_rate_limiter, staff_feedback_read_key):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    router = dependencies['router']
-    settings = dependencies['settings']
-    staff_feedback_rate_limiter = dependencies['staff_feedback_rate_limiter']
-    staff_feedback_read_key = dependencies['staff_feedback_read_key']
 
     @router.get("/dashboard/staff-feedback")
     async def staff_feedback_page(request: Request) -> Response:

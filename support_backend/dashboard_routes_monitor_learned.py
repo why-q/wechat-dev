@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .monitor import (
     AI_DEEP_SERVICE_KEYS,
     BUILTIN_SERVICE_KEYS,
@@ -84,14 +86,11 @@ from .preset_workflow import preset_pii_and_oneoff_guardrails
 from urllib.parse import quote
 from .assets_migration import resolve_active_presets_dirs
 
-def register_routes(router, dependencies):
+from pathlib import Path
+
+def register_routes(router: APIRouter, *, _auth, preset_publish_lock, settings, templates_lock):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    preset_publish_lock = dependencies['preset_publish_lock']
-    router = dependencies['router']
-    settings = dependencies['settings']
-    templates_lock = dependencies['templates_lock']
 
     @router.get("/dashboard/admin/monitor")
     async def admin_monitor_page(request: Request) -> Response:

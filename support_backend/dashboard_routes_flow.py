@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .dashboard_flow import (
     FLOW_EXTRA_CSS,
     FLOW_FEED_PATH,
@@ -41,9 +43,7 @@ from .dashboard_security import (
 from .dashboard_request_utils import _site_branding_from_request
 import asyncio
 
-def register_routes(router, dependencies):
-    _auth = dependencies['_auth']
-    router = dependencies['router']
+def register_routes(router: APIRouter, *, _auth):
 
     @router.get(FLOW_PAGE_PATH)
     async def dashboard_flow_page(request: Request) -> Response:

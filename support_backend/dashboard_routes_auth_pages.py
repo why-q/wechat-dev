@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .auth import (
     ALL_LIBRARIAN_PERMISSIONS,
     DEPARTMENT_LABELS,
@@ -72,16 +74,9 @@ from .dashboard_pages import (
     render_staff_department_page,
 )
 
-def register_routes(router, dependencies):
+def register_routes(router: APIRouter, *, _auth, _clear_sso, _login_success, password_change_rate_limiter, settings, sso_enabled):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    _clear_sso = dependencies['_clear_sso']
-    _login_success = dependencies['_login_success']
-    password_change_rate_limiter = dependencies['password_change_rate_limiter']
-    router = dependencies['router']
-    settings = dependencies['settings']
-    sso_enabled = dependencies['sso_enabled']
 
     @router.post("/dashboard/logout")
     async def logout_submit(request: Request) -> Response:

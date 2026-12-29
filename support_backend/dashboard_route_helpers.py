@@ -32,6 +32,15 @@ from .dashboard_security import (
 from .preset_workflow import maybe_scan_preset_draft
 from urllib.parse import quote
 
+from typing import Any
+from collections.abc import Mapping
+from .policies import PolicyCatalog
+from .presets import PresetCatalog
+from .dashboard_page_support import PresetLlmFn
+from .prompts import PromptCatalog
+from fastapi import Request
+from .db import SupportStore
+
 def _rag_notice_from_params(params: Mapping[str, str]) -> tuple[str, str]:
     result = (params.get("result") or "").strip().lower()
     if not result:

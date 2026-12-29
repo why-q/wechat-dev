@@ -73,6 +73,7 @@ from .dashboard_request_utils import (
     _csrf_valid,
     _site_branding_from_request,
 )
+from .dashboard_route_support import DashboardRouteSupport
 from .dashboard_shell import (
     _render_theme_switcher,
     _response,
@@ -80,7 +81,6 @@ from .dashboard_shell import (
 import asyncio
 import os
 import re
-import time
 from . import cas
 from .runtime_logs import (
     log_info,
@@ -89,13 +89,9 @@ from .runtime_logs import (
 from urllib.parse import quote
 from .dashboard_pages import render_login_page
 
-def register_routes(router, dependencies):
+def register_routes(router: APIRouter, *, admin_password, librarian_password, public_origin, sso_enabled) -> DashboardRouteSupport:
     from . import dashboard as compat_dashboard
 
-    admin_password = dependencies['admin_password']
-    librarian_password = dependencies['librarian_password']
-    public_origin = dependencies['public_origin']
-    sso_enabled = dependencies['sso_enabled']
     settings = _DashboardSettings(
         public_origin=_normalize_https_origin(public_origin),
         admin_password=admin_password,
@@ -117,7 +113,6 @@ def register_routes(router, dependencies):
     filters_lock = asyncio.Lock()
     prompts_lock = asyncio.Lock()
     policies_lock = asyncio.Lock()
-    router = APIRouter()
 
     async def _auth(
         request: Request,
@@ -414,7 +409,7 @@ def register_routes(router, dependencies):
         # Only the challenge goes to CAS; the browser secret and return path stay local.
         secret = generate_session_token()
         state = hash_session_token(secret)
-        now = time.monotonic()
+        now = compat_dashboard.time.monotonic()
         while pending_sso and (len(pending_sso) >= 1024 or next(iter(pending_sso.values()))[0] <= now):
             pending_sso.popitem(last=False)
         pending_sso[state] = (now + _SSO_TTL_SECONDS, next_path)
@@ -443,7 +438,7 @@ def register_routes(router, dependencies):
             return resp
 
         tickets = request.query_params.getlist("ticket")
-        if (not pending or pending[0] <= time.monotonic() or len(tickets) != 1
+        if (not pending or pending[0] <= compat_dashboard.time.monotonic() or len(tickets) != 1
                 or not re.fullmatch(r"[!-~]{1,1024}", tickets[0])):
             return failed("expired")
         store = _store_from_request(request)
@@ -475,17 +470,18 @@ def register_routes(router, dependencies):
             detail={"method": "cas", "reason": result}, store=store,
         )
         return failed(result)
-    dependencies['_auth'] = _auth
-    dependencies['_auto_scan_authorized'] = _auto_scan_authorized
-    dependencies['_clear_sso'] = _clear_sso
-    dependencies['_login_success'] = _login_success
-    dependencies['filters_lock'] = filters_lock
-    dependencies['password_change_rate_limiter'] = password_change_rate_limiter
-    dependencies['policies_lock'] = policies_lock
-    dependencies['preset_publish_lock'] = preset_publish_lock
-    dependencies['prompts_lock'] = prompts_lock
-    dependencies['router'] = router
-    dependencies['settings'] = settings
-    dependencies['staff_feedback_rate_limiter'] = staff_feedback_rate_limiter
-    dependencies['staff_feedback_read_key'] = staff_feedback_read_key
-    dependencies['templates_lock'] = templates_lock
+    return DashboardRouteSupport(
+        _auth=_auth,
+        _auto_scan_authorized=_auto_scan_authorized,
+        _clear_sso=_clear_sso,
+        _login_success=_login_success,
+        filters_lock=filters_lock,
+        password_change_rate_limiter=password_change_rate_limiter,
+        policies_lock=policies_lock,
+        preset_publish_lock=preset_publish_lock,
+        prompts_lock=prompts_lock,
+        settings=settings,
+        staff_feedback_rate_limiter=staff_feedback_rate_limiter,
+        staff_feedback_read_key=staff_feedback_read_key,
+        templates_lock=templates_lock,
+    )

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .prompts import (
     BASE_CONTEXT_FILENAME,
     MAX_PROMPT_BODY_CHARS,
@@ -63,14 +65,9 @@ from .runtime_logs import log_info
 from contextlib import nullcontext
 from urllib.parse import quote
 
-def register_routes(router, dependencies):
+def register_routes(router: APIRouter, *, _auth, policies_lock, prompts_lock, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    policies_lock = dependencies['policies_lock']
-    prompts_lock = dependencies['prompts_lock']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     @router.get("/dashboard/admin/rag/prompts/edit")
     async def admin_rag_edit_prompt_page(request: Request) -> Response:

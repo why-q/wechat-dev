@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from fastapi import APIRouter
+
 from .preset_workflow import (
     DETERMINISTIC_AUDIT_SUGGESTION,
     MAX_REVISION_NOTE_CHARS,
@@ -84,14 +86,13 @@ from .runtime_logs import log_info
 from .dashboard_pages import render_presets_review_page
 from .assets_migration import resolve_active_presets_dirs
 
-def register_routes(router, dependencies):
+from typing import Any
+from collections.abc import Mapping
+from pathlib import Path
+
+def register_routes(router: APIRouter, *, _auth, preset_auditor_llm_fn, preset_publish_lock, settings):
     from . import dashboard as compat_dashboard
 
-    _auth = dependencies['_auth']
-    preset_auditor_llm_fn = dependencies['preset_auditor_llm_fn']
-    preset_publish_lock = dependencies['preset_publish_lock']
-    router = dependencies['router']
-    settings = dependencies['settings']
 
     @router.get("/dashboard/presets")
     async def presets_review_page(request: Request) -> Response:
