@@ -10,9 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 import relay_receiver
 
-if __package__:
-    from tests._relay_receiver_fixtures import (
-        _RelayReceiverTestsSupport,
+from tests._relay_receiver_fixtures import (
+    _RelayReceiverTestsSupport,
     )
 else:
     from _relay_receiver_fixtures import (

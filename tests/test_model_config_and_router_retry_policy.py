@@ -10,9 +10,8 @@ from support_backend.decision_client import DecisionAnswer, DecisionClientError
 from support_backend.llm_client import ModelRouterError, UnifiedModelRouter
 from support_backend.model_config import SLOT_TIER1_DECISION, SLOT_TIER2_RAG_CHAT, ModelRegistry
 
-if __package__:
-    from tests._model_config_and_router_fixtures import (
-        _TestUnifiedModelRouterSupport,
+from tests._model_config_and_router_fixtures import (
+    _TestUnifiedModelRouterSupport,
     )
 else:
     from _model_config_and_router_fixtures import (

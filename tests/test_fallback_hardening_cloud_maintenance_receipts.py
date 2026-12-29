@@ -13,9 +13,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from fastapi.testclient import TestClient
 
-if __package__:
-    from tests._fallback_hardening_fixtures import (
-        _FallbackHardeningTestsSupport,
+from tests._fallback_hardening_fixtures import (
+    _FallbackHardeningTestsSupport,
     )
 else:
     from _fallback_hardening_fixtures import (

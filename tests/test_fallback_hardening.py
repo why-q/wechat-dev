@@ -29,9 +29,8 @@ from support_backend.pipeline import SupportPipeline
 from support_backend.responder import SupportResponder
 from support_backend.schema import FlushOutcome
 
-if __package__:
-    from tests._fallback_hardening_fixtures import (
-        _FallbackHardeningTestsSupport,
+from tests._fallback_hardening_fixtures import (
+    _FallbackHardeningTestsSupport,
     )
 else:
     from _fallback_hardening_fixtures import (

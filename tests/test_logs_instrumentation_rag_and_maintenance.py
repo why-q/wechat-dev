@@ -9,10 +9,9 @@ from support_backend.pipeline import SupportPipeline
 from support_backend.rag_pipeline import RagPromotionManager
 from support_backend.runtime_logs import attach_log_store, detach_log_store
 
-if __package__:
-    from tests._logs_instrumentation_fixtures import (
-        _FakeClock,
-        _LogsInstrumentationFlowTestsSupport,
+from tests._logs_instrumentation_fixtures import (
+    _FakeClock,
+    _LogsInstrumentationFlowTestsSupport,
     )
 else:
     from _logs_instrumentation_fixtures import (

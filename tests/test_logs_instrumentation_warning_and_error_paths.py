@@ -17,15 +17,14 @@ from support_backend.pipeline import SupportPipeline
 from support_backend.responder import SupportResponder
 from support_backend.runtime_logs import attach_log_store, detach_log_store
 
-if __package__:
-    from tests._logs_instrumentation_fixtures import (
-        _LogsInstrumentationFlowTestsSupport,
-        _StubDecisionClient,
-        _StubKnowledgeResponder,
-        _async_asgi_request,
-        _build_two_candidate_router,
-        _dump_all_logs_text,
-        _sample_catalog,
+from tests._logs_instrumentation_fixtures import (
+    _LogsInstrumentationFlowTestsSupport,
+    _StubDecisionClient,
+    _StubKnowledgeResponder,
+    _async_asgi_request,
+    _build_two_candidate_router,
+    _dump_all_logs_text,
+    _sample_catalog,
     )
 else:
     from _logs_instrumentation_fixtures import (

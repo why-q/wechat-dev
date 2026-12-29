@@ -21,9 +21,8 @@ from support_backend.dashboard_flow import (
 )
 from support_backend.filters import GRAY_ENROLL_ADDED_REPLY
 
-if __package__:
-    from tests._dashboard_flow_fixtures import (
-        _DashboardFlowUnitTestsSupport,
+from tests._dashboard_flow_fixtures import (
+    _DashboardFlowUnitTestsSupport,
     )
 else:
     from _dashboard_flow_fixtures import (

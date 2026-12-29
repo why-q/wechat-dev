@@ -4,9 +4,8 @@ import json
 import unittest
 from support_backend.notifications import NOTIFICATION_SCRIPT, should_notify_for_level
 
-if __package__:
-    from tests._notifications_fixtures import (
-        _NotificationRouteAndCSPTestsSupport,
+from tests._notifications_fixtures import (
+    _NotificationRouteAndCSPTestsSupport,
     )
 else:
     from _notifications_fixtures import (

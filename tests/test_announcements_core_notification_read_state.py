@@ -6,9 +6,8 @@ import subprocess
 import unittest
 from support_backend.notifications import NOTIFICATION_SCRIPT
 
-if __package__:
-    from tests._announcements_core_fixtures import (
-        _AnnouncementNotificationHelperAndJsTestsSupport,
+from tests._announcements_core_fixtures import (
+    _AnnouncementNotificationHelperAndJsTestsSupport,
     )
 else:
     from _announcements_core_fixtures import (

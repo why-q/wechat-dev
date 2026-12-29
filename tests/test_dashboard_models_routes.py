@@ -13,10 +13,9 @@ from support_backend.model_config import (
     SlotConfig,
 )
 
-if __package__:
-    from tests._dashboard_models_routes_fixtures import (
-        _TestDashboardModelsRoutesSupport,
-        _basic_auth,
+from tests._dashboard_models_routes_fixtures import (
+    _TestDashboardModelsRoutesSupport,
+    _basic_auth,
     )
 else:
     from _dashboard_models_routes_fixtures import (

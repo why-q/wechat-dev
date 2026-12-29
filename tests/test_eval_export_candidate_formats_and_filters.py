@@ -11,9 +11,8 @@ from unittest import mock
 from support_backend.db import SupportStore
 from support_backend.eval_export import CSV_FIELDNAMES, export_eval_candidates
 
-if __package__:
-    from tests._eval_export_fixtures import (
-        _ExportEvalCandidatesTestsSupport,
+from tests._eval_export_fixtures import (
+    _ExportEvalCandidatesTestsSupport,
     )
 else:
     from _eval_export_fixtures import (

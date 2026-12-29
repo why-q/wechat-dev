@@ -22,10 +22,9 @@ from support_backend.filters import (
     default_same_case_matcher,
 )
 
-if __package__:
-    from tests._filter_rules_fixtures import (
-        EXPECTED_SEED_IDS,
-        SEED_FILTERS_DIR,
+from tests._filter_rules_fixtures import (
+    EXPECTED_SEED_IDS,
+    SEED_FILTERS_DIR,
     )
 else:
     from _filter_rules_fixtures import (

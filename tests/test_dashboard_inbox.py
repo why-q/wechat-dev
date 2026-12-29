@@ -8,11 +8,10 @@ from support_backend.dashboard_inbox import format_inbox_history_payload, render
 from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 
-if __package__:
-    from tests._dashboard_inbox_fixtures import (
-        _InboxProjectionTestsSupport,
-        _inbox_row_count,
-        _row_li,
+from tests._dashboard_inbox_fixtures import (
+    _InboxProjectionTestsSupport,
+    _inbox_row_count,
+    _row_li,
     )
 else:
     from _dashboard_inbox_fixtures import (

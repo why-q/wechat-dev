@@ -19,10 +19,9 @@ from support_backend.dashboard_logs import (
 )
 from support_backend.schema import SystemLogSnapshot
 
-if __package__:
-    from tests._dashboard_logs_fixtures import (
-        _DashboardLogsRenderTestsSupport,
-        _sample_rich_query_result,
+from tests._dashboard_logs_fixtures import (
+    _DashboardLogsRenderTestsSupport,
+    _sample_rich_query_result,
     )
 else:
     from _dashboard_logs_fixtures import (

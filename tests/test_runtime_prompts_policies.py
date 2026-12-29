@@ -22,13 +22,12 @@ from support_backend.presets import PresetCatalog, PresetDocument
 from support_backend.prompts import PromptCatalog, write_prompt_file
 from support_backend.responder import SupportResponder
 
-if __package__:
-    from tests._runtime_prompts_policies_fixtures import (
-        _FakeRetrievedItem,
-        _SEED_ASSETS_DIR,
-        _make_flush_outcome,
-        _make_models_config,
-        _make_stub_knowledge_responder,
+from tests._runtime_prompts_policies_fixtures import (
+    _FakeRetrievedItem,
+    _SEED_ASSETS_DIR,
+    _make_flush_outcome,
+    _make_models_config,
+    _make_stub_knowledge_responder,
     )
 else:
     from _runtime_prompts_policies_fixtures import (

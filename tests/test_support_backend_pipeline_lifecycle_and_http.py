@@ -16,11 +16,10 @@ from support_backend import (
 )
 from support_backend.db import SCHEMA_VERSION
 
-if __package__:
-    from tests._support_backend_fixtures import (
-        FakeClock,
-        _AsyncPipelineAndHttpTestsSupport,
-        _async_asgi_request,
+from tests._support_backend_fixtures import (
+    FakeClock,
+    _AsyncPipelineAndHttpTestsSupport,
+    _async_asgi_request,
     )
 else:
     from _support_backend_fixtures import (

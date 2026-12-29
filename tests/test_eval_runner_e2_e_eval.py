@@ -18,13 +18,12 @@ from support_backend.knowledge import (
 )
 from support_backend.policies import PolicyCatalog, write_policy_file
 
-if __package__:
-    from tests._eval_runner_fixtures import (
-        CORPUS_DIR,
-        _StubDecisionClient,
-        _StubJudgeClient,
-        _StubKnowledgeResponder,
-        _StubRetriever,
+from tests._eval_runner_fixtures import (
+    CORPUS_DIR,
+    _StubDecisionClient,
+    _StubJudgeClient,
+    _StubKnowledgeResponder,
+    _StubRetriever,
     )
 else:
     from _eval_runner_fixtures import (

@@ -8,9 +8,8 @@ from support_backend import SupportStore
 from support_backend.dashboard_flow import FLOW_FEED_PATH, FLOW_PAGE_PATH
 from support_backend.filters import GRAY_ENROLL_ADDED_REPLY, FilterDecision, classify_message
 
-if __package__:
-    from tests._dashboard_flow_fixtures import (
-        _DashboardFlowStoreAndRouteTestsSupport,
+from tests._dashboard_flow_fixtures import (
+    _DashboardFlowStoreAndRouteTestsSupport,
     )
 else:
     from _dashboard_flow_fixtures import (

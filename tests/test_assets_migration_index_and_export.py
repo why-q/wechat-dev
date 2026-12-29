@@ -13,9 +13,8 @@ from support_backend.assets_migration import export_runtime_assets, migrate_runt
 from support_backend.knowledge import list_tier2_source_files
 from support_backend.rag_pipeline import RagPromotionManager
 
-if __package__:
-    from tests._assets_migration_fixtures import (
-        _AssetsMigrationTestsSupport,
+from tests._assets_migration_fixtures import (
+    _AssetsMigrationTestsSupport,
     )
 else:
     from _assets_migration_fixtures import (

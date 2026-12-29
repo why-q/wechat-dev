@@ -19,9 +19,8 @@ from support_backend.policies import PolicyCatalog, write_policy_file
 from support_backend.preset_workflow import deterministic_preset_guardrails
 from support_backend.presets import PresetCatalog
 
-if __package__:
-    from tests._runtime_prompts_policies_fixtures import (
-        _SEED_ASSETS_DIR,
+from tests._runtime_prompts_policies_fixtures import (
+    _SEED_ASSETS_DIR,
     )
 else:
     from _runtime_prompts_policies_fixtures import (

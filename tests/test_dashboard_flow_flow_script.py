@@ -5,9 +5,8 @@ import subprocess
 import unittest
 from support_backend.dashboard_flow import FLOW_SCRIPT, resolve_flight_plan
 
-if __package__:
-    from tests._dashboard_flow_fixtures import (
-        _DashboardFlowUnitTestsSupport,
+from tests._dashboard_flow_fixtures import (
+    _DashboardFlowUnitTestsSupport,
     )
 else:
     from _dashboard_flow_fixtures import (

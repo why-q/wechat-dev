@@ -13,9 +13,8 @@ from unittest.mock import patch
 from support_backend import SupportPipeline, SupportStore
 from support_backend.filters import FilterDecision
 
-if __package__:
-    from tests._history_maintenance_fixtures import (
-        _HistoryMaintenanceStoreTestsSupport,
+from tests._history_maintenance_fixtures import (
+    _HistoryMaintenanceStoreTestsSupport,
     )
 else:
     from _history_maintenance_fixtures import (

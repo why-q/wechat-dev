@@ -3,10 +3,9 @@ from __future__ import annotations
 import unittest
 from urllib.parse import urlencode
 
-if __package__:
-    from tests._ignore_action_fixtures import (
-        _IgnoreDashboardRouteTestsSupport,
-        _basic_auth,
+from tests._ignore_action_fixtures import (
+    _IgnoreDashboardRouteTestsSupport,
+    _basic_auth,
     )
 else:
     from _ignore_action_fixtures import (

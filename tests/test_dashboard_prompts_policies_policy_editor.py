@@ -8,9 +8,8 @@ from support_backend.policies import (
     render_policy_markdown,
 )
 
-if __package__:
-    from tests._dashboard_prompts_policies_fixtures import (
-        _DashboardPromptsPoliciesTestsSupport,
+from tests._dashboard_prompts_policies_fixtures import (
+    _DashboardPromptsPoliciesTestsSupport,
     )
 else:
     from _dashboard_prompts_policies_fixtures import (

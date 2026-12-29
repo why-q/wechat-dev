@@ -19,11 +19,10 @@ from support_backend.eval_schema import (
 )
 from tests.test_history_restore_transaction import _write_asset_manifest
 
-if __package__:
-    from tests._dashboard_eval_routes_fixtures import (
-        V1_CASES,
-        _TestDashboardEvalRoutesSupport,
-        _basic_auth,
+from tests._dashboard_eval_routes_fixtures import (
+    V1_CASES,
+    _TestDashboardEvalRoutesSupport,
+    _basic_auth,
     )
 else:
     from _dashboard_eval_routes_fixtures import (

@@ -10,9 +10,8 @@ from unittest.mock import patch
 from support_backend import SupportResponder, SupportStore, Tier2KnowledgeResponder
 from support_backend.knowledge import KnowledgeError
 
-if __package__:
-    from tests._step3_responder_fixtures import (
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
+from tests._step3_responder_fixtures import (
+    _PipelineFiltersAndKnowledgeRegressionTestsSupport,
     )
 else:
     from _step3_responder_fixtures import (

@@ -11,10 +11,9 @@ from support_backend.assets_migration import (
 from support_backend.eval_workspace import EvalWorkspace
 from support_backend.filter_rules import FilterRuleCatalog, render_filter_rule_markdown
 
-if __package__:
-    from tests._dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _editor_revision,
+from tests._dashboard_dynamic_assets_fixtures import (
+    _DashboardDynamicAssetsTestsSupport,
+    _editor_revision,
     )
 else:
     from _dashboard_dynamic_assets_fixtures import (

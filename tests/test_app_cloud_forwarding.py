@@ -11,12 +11,11 @@ from urllib.request import HTTPHandler, HTTPSHandler
 from urllib.response import addinfourl
 import app as wechat_app
 
-if __package__:
-    from tests._app_fixtures import (
-        _CallbackDashboardTestsSupport,
-        _TOKEN,
-        _message_xml,
-        _signed_query,
+from tests._app_fixtures import (
+    _CallbackDashboardTestsSupport,
+    _TOKEN,
+    _message_xml,
+    _signed_query,
     )
 else:
     from _app_fixtures import (

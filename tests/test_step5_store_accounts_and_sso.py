@@ -20,10 +20,9 @@ from support_backend.auth import (
 from support_backend.db import SupportStore
 from support_backend.schema import SCHEMA_VERSION
 
-if __package__:
-    from tests._step5_store_fixtures import (
-        FakeClock,
-        _Step5StoreTestsSupport,
+from tests._step5_store_fixtures import (
+    FakeClock,
+    _Step5StoreTestsSupport,
     )
 else:
     from _step5_store_fixtures import (

@@ -8,9 +8,8 @@ from unittest.mock import patch
 from support_backend.presets import PresetCatalog
 from support_backend.rag_pipeline import RagPromotionManager
 
-if __package__:
-    from tests._rag_pipeline_fixtures import (
-        _RagPromotionPipelineTestsSupport,
+from tests._rag_pipeline_fixtures import (
+    _RagPromotionPipelineTestsSupport,
     )
 else:
     from _rag_pipeline_fixtures import (

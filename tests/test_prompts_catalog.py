@@ -19,13 +19,12 @@ from support_backend.prompts import (
     validate_prompt_markdown,
 )
 
-if __package__:
-    from tests._prompts_catalog_fixtures import (
-        CANONICAL_SYSTEM_IDS,
-        EXPECTED_LITERAL_PROMPTS,
-        SEED_PROMPTS_DIR,
-        _PromptCatalogTestsSupport,
-        _copy_seed_dir,
+from tests._prompts_catalog_fixtures import (
+    CANONICAL_SYSTEM_IDS,
+    EXPECTED_LITERAL_PROMPTS,
+    SEED_PROMPTS_DIR,
+    _PromptCatalogTestsSupport,
+    _copy_seed_dir,
     )
 else:
     from _prompts_catalog_fixtures import (

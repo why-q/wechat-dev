@@ -10,10 +10,9 @@ from typing import Any
 from support_backend.db import SupportStore
 from support_backend.monitor import ServiceMonitor
 
-if __package__:
-    from tests._monitor_fixtures import (
-        _ServiceMonitorProbesTestSupport,
-        _write_sample_index,
+from tests._monitor_fixtures import (
+    _ServiceMonitorProbesTestSupport,
+    _write_sample_index,
     )
 else:
     from _monitor_fixtures import (

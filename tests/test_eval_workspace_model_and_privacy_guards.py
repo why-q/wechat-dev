@@ -11,11 +11,10 @@ from support_backend.decision_client import DecisionAnswer
 from support_backend.eval_schema import EvalCase, EvidenceRef
 from support_backend.eval_workspace import EvalWorkspace
 
-if __package__:
-    from tests._eval_workspace_fixtures import (
-        CORPUS_DIR,
-        V1_CASES,
-        _TestEvalWorkspaceSupport,
+from tests._eval_workspace_fixtures import (
+    CORPUS_DIR,
+    V1_CASES,
+    _TestEvalWorkspaceSupport,
     )
 else:
     from _eval_workspace_fixtures import (

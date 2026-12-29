@@ -11,12 +11,11 @@ from support_backend.policies import SYSTEM_POLICY_MAP, render_policy_markdown
 from support_backend.prompts import render_prompt_markdown
 from tests.test_history_restore_transaction import _make_asset_backup
 
-if __package__:
-    from tests._dashboard_prompts_policies_fixtures import (
-        _DashboardPromptsPoliciesTestsSupport,
-        _PUBLIC_ORIGIN,
-        _make_zip_bytes,
-        _multipart_body,
+from tests._dashboard_prompts_policies_fixtures import (
+    _DashboardPromptsPoliciesTestsSupport,
+    _PUBLIC_ORIGIN,
+    _make_zip_bytes,
+    _multipart_body,
     )
 else:
     from _dashboard_prompts_policies_fixtures import (

@@ -11,11 +11,10 @@ from support_backend.dashboard_rag import (
 from support_backend.policies import PolicyCatalog, render_policy_markdown
 from support_backend.presets import PresetCatalog
 
-if __package__:
-    from tests._dashboard_rag_fixtures import (
-        _DashboardRagTestsSupport,
-        _PUBLIC_ORIGIN,
-        _editor_revision,
+from tests._dashboard_rag_fixtures import (
+    _DashboardRagTestsSupport,
+    _PUBLIC_ORIGIN,
+    _editor_revision,
     )
 else:
     from _dashboard_rag_fixtures import (

@@ -18,17 +18,16 @@ from support_backend.responder import SupportResponder
 from support_backend.runtime_logs import attach_log_store, detach_log_store, mask_reader_id
 from support_backend.schema import FlushOutcome
 
-if __package__:
-    from tests._logs_instrumentation_fixtures import (
-        _FakeClock,
-        _LogsInstrumentationFlowTestsSupport,
-        _StubDecisionClient,
-        _StubNode,
-        _StubRetrievedItem,
-        _StubRetriever,
-        _build_two_candidate_router,
-        _dump_all_logs_text,
-        _sample_catalog,
+from tests._logs_instrumentation_fixtures import (
+    _FakeClock,
+    _LogsInstrumentationFlowTestsSupport,
+    _StubDecisionClient,
+    _StubNode,
+    _StubRetrievedItem,
+    _StubRetriever,
+    _build_two_candidate_router,
+    _dump_all_logs_text,
+    _sample_catalog,
     )
 else:
     from _logs_instrumentation_fixtures import (

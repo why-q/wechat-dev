@@ -16,10 +16,9 @@ from support_backend import (
     SupportStore,
 )
 
-if __package__:
-    from tests._support_backend_fixtures import (
-        _AsyncPipelineAndHttpTestsSupport,
-        _async_asgi_request,
+from tests._support_backend_fixtures import (
+    _AsyncPipelineAndHttpTestsSupport,
+    _async_asgi_request,
     )
 else:
     from _support_backend_fixtures import (

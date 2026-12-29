@@ -9,9 +9,8 @@ from support_backend import rag_pipeline
 from support_backend.dashboard_rag import save_uploaded_markdown_files
 from support_backend.rag_pipeline import export_dynamic_corpus
 
-if __package__:
-    from tests._rag_pipeline_fixtures import (
-        _RagPromotionPipelineTestsSupport,
+from tests._rag_pipeline_fixtures import (
+    _RagPromotionPipelineTestsSupport,
     )
 else:
     from _rag_pipeline_fixtures import (

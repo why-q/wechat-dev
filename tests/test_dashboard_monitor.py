@@ -16,9 +16,8 @@ from support_backend.dashboard_monitor import (
     render_latency_sparkline_svg,
 )
 
-if __package__:
-    from tests._dashboard_monitor_fixtures import (
-        _sample_rich_payload,
+from tests._dashboard_monitor_fixtures import (
+    _sample_rich_payload,
     )
 else:
     from _dashboard_monitor_fixtures import (

@@ -9,10 +9,9 @@ from support_backend.monitor import BUILTIN_SERVICE_KEYS, ServiceMonitor
 from support_backend.presets import PresetCatalog
 from support_backend.responder import SupportResponder
 
-if __package__:
-    from tests._runtime_dynamic_assets_fixtures import (
-        _SEED_ASSETS_DIR,
-        _write_minimal_index,
+from tests._runtime_dynamic_assets_fixtures import (
+    _SEED_ASSETS_DIR,
+    _write_minimal_index,
     )
 else:
     from _runtime_dynamic_assets_fixtures import (

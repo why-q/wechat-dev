@@ -5,12 +5,11 @@ from __future__ import annotations
 import unittest
 from support_backend.auth import PERM_CLOSE_CASE
 
-if __package__:
-    from tests._multimodal_dashboard_routes_fixtures import (
-        _BaseMultimodalRouteTestCase,
-        _PNG_BYTES,
-        _SVG_BYTES,
-        _WEBP_BYTES,
+from tests._multimodal_dashboard_routes_fixtures import (
+    _BaseMultimodalRouteTestCase,
+    _PNG_BYTES,
+    _SVG_BYTES,
+    _WEBP_BYTES,
     )
 else:
     from _multimodal_dashboard_routes_fixtures import (

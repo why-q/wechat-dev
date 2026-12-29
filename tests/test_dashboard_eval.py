@@ -6,13 +6,12 @@ import unittest
 from support_backend.dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from support_backend.eval_schema import EvalCase, EvidenceRef, load_eval_cases
 
-if __package__:
-    from tests._dashboard_eval_fixtures import (
-        _INLINE_HANDLER_RE,
-        _REPO_ROOT,
-        _audit_html,
-        _sample_cases,
-        _sample_e2e_report,
+from tests._dashboard_eval_fixtures import (
+    _INLINE_HANDLER_RE,
+    _REPO_ROOT,
+    _audit_html,
+    _sample_cases,
+    _sample_e2e_report,
     )
 else:
     from _dashboard_eval_fixtures import (

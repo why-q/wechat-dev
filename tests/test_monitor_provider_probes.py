@@ -10,9 +10,8 @@ from support_backend.db import SupportStore
 from support_backend.decision_client import DecisionAnswer, DecisionClientError
 from support_backend.monitor import HttpProbeResponse, ServiceMonitor
 
-if __package__:
-    from tests._monitor_fixtures import (
-        _ServiceMonitorProbesTestSupport,
+from tests._monitor_fixtures import (
+    _ServiceMonitorProbesTestSupport,
     )
 else:
     from _monitor_fixtures import (

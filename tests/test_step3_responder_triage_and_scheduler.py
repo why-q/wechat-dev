@@ -13,10 +13,9 @@ from support_backend import (
     Tier2Result,
 )
 
-if __package__:
-    from tests._step3_responder_fixtures import (
-        FakeTier2Responder,
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
+from tests._step3_responder_fixtures import (
+    FakeTier2Responder,
+    _PipelineFiltersAndKnowledgeRegressionTestsSupport,
     )
 else:
     from _step3_responder_fixtures import (

@@ -9,10 +9,9 @@ from unittest.mock import patch
 from support_backend import SupportPipeline, SupportStore, classify_message
 from support_backend.db import SCHEMA_VERSION
 
-if __package__:
-    from tests._support_backend_fixtures import (
-        FakeClock,
-        _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
+from tests._support_backend_fixtures import (
+    FakeClock,
+    _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
     )
 else:
     from _support_backend_fixtures import (

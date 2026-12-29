@@ -14,11 +14,10 @@ from fastapi import FastAPI
 from support_backend import dashboard as dashboard_module
 from support_backend.dashboard import create_dashboard_router
 
-if __package__:
-    from tests._dashboard_fixtures import (
-        _ASGIClient,
-        _DashboardRouteTestsSupport,
-        _basic_auth,
+from tests._dashboard_fixtures import (
+    _ASGIClient,
+    _DashboardRouteTestsSupport,
+    _basic_auth,
     )
 else:
     from _dashboard_fixtures import (

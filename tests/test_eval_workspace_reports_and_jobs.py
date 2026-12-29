@@ -12,11 +12,10 @@ from unittest.mock import patch
 from support_backend.eval_schema import EvalCase, serialize_eval_cases_jsonl
 from support_backend.eval_workspace import EvalWorkspace
 
-if __package__:
-    from tests._eval_workspace_fixtures import (
-        CORPUS_DIR,
-        V1_CASES,
-        _TestEvalWorkspaceSupport,
+from tests._eval_workspace_fixtures import (
+    CORPUS_DIR,
+    V1_CASES,
+    _TestEvalWorkspaceSupport,
     )
 else:
     from _eval_workspace_fixtures import (

@@ -9,11 +9,10 @@ import uvicorn
 import app as wechat_app
 import relay_receiver
 
-if __package__:
-    from tests._relay_receiver_fixtures import (
-        _ASGIClient,
-        _RelayReceiverTestsSupport,
-        _free_tcp_port,
+from tests._relay_receiver_fixtures import (
+    _ASGIClient,
+    _RelayReceiverTestsSupport,
+    _free_tcp_port,
     )
 else:
     from _relay_receiver_fixtures import (

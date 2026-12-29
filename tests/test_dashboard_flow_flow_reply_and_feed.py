@@ -13,10 +13,9 @@ from support_backend.dashboard_flow import (
 )
 from support_backend.filters import FilterDecision, classify_message
 
-if __package__:
-    from tests._dashboard_flow_fixtures import (
-        _DashboardFlowStoreAndRouteTestsSupport,
-        _basic_auth,
+from tests._dashboard_flow_fixtures import (
+    _DashboardFlowStoreAndRouteTestsSupport,
+    _basic_auth,
     )
 else:
     from _dashboard_flow_fixtures import (

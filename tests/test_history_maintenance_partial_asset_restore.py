@@ -14,9 +14,8 @@ import relay_receiver
 from support_backend import SupportPipeline, SupportStore
 from tests.test_history_restore_transaction import _write_asset_manifest
 
-if __package__:
-    from tests._history_maintenance_fixtures import (
-        _HistoryMaintenanceRouteTestsSupport,
+from tests._history_maintenance_fixtures import (
+    _HistoryMaintenanceRouteTestsSupport,
     )
 else:
     from _history_maintenance_fixtures import (

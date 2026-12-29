@@ -12,10 +12,9 @@ from support_backend import rag_pipeline
 from support_backend.dashboard_rag import MarkdownEditConflictError, markdown_edit_revision
 from support_backend.rag_pipeline import RagPromotionManager
 
-if __package__:
-    from tests._rag_pipeline_fixtures import (
-        _RagPromotionPipelineTestsSupport,
-        _corpus_mutation_exit_before_schedule,
+from tests._rag_pipeline_fixtures import (
+    _RagPromotionPipelineTestsSupport,
+    _corpus_mutation_exit_before_schedule,
     )
 else:
     from _rag_pipeline_fixtures import (

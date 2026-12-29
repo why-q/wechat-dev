@@ -7,10 +7,9 @@ import unittest
 from support_backend import SupportStore
 from support_backend.notifications import NOTIFICATION_SCRIPT
 
-if __package__:
-    from tests._notifications_fixtures import (
-        _NotificationRouteAndCSPTestsSupport,
-        _basic_auth,
+from tests._notifications_fixtures import (
+    _NotificationRouteAndCSPTestsSupport,
+    _basic_auth,
     )
 else:
     from _notifications_fixtures import (

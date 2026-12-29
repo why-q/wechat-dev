@@ -11,11 +11,10 @@ from support_backend import (
     Tier2Result,
 )
 
-if __package__:
-    from tests._step3_responder_fixtures import (
-        FakeTier2Responder,
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
-        _commit_ready_for_triage,
+from tests._step3_responder_fixtures import (
+    FakeTier2Responder,
+    _PipelineFiltersAndKnowledgeRegressionTestsSupport,
+    _commit_ready_for_triage,
     )
 else:
     from _step3_responder_fixtures import (

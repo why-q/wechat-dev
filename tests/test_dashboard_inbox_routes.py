@@ -6,9 +6,8 @@ from unittest import mock
 from urllib.parse import urlencode
 from support_backend.filters import FilterDecision, classify_message
 
-if __package__:
-    from tests._dashboard_fixtures import (
-        _DashboardRouteTestsSupport,
+from tests._dashboard_fixtures import (
+    _DashboardRouteTestsSupport,
     )
 else:
     from _dashboard_fixtures import (

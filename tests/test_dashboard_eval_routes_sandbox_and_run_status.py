@@ -8,11 +8,10 @@ from fastapi.testclient import TestClient
 from support_backend import dashboard as dashboard_module
 from support_backend.dashboard import create_dashboard_router
 
-if __package__:
-    from tests._dashboard_eval_routes_fixtures import (
-        CORPUS_DIR,
-        PUBLIC_ORIGIN,
-        _TestDashboardEvalRoutesSupport,
+from tests._dashboard_eval_routes_fixtures import (
+    CORPUS_DIR,
+    PUBLIC_ORIGIN,
+    _TestDashboardEvalRoutesSupport,
     )
 else:
     from _dashboard_eval_routes_fixtures import (

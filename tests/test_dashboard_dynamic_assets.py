@@ -10,11 +10,10 @@ from support_backend.assets_migration import migrate_runtime_assets
 from support_backend.presets import PresetCatalog
 from support_backend.templates import TemplateCatalog, render_template_markdown
 
-if __package__:
-    from tests._dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _PUBLIC_ORIGIN,
-        _basic_header,
+from tests._dashboard_dynamic_assets_fixtures import (
+    _DashboardDynamicAssetsTestsSupport,
+    _PUBLIC_ORIGIN,
+    _basic_header,
     )
 else:
     from _dashboard_dynamic_assets_fixtures import (

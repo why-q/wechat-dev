@@ -8,11 +8,10 @@ from support_backend.eval_runner import run_retrieval_eval
 from support_backend.eval_schema import EvalCase, EvidenceRef
 from support_backend.knowledge import KnowledgeError
 
-if __package__:
-    from tests._eval_runner_fixtures import (
-        _StubNode,
-        _StubRetrievedItem,
-        _StubRetriever,
+from tests._eval_runner_fixtures import (
+    _StubNode,
+    _StubRetrievedItem,
+    _StubRetriever,
     )
 else:
     from _eval_runner_fixtures import (

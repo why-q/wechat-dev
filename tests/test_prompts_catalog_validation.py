@@ -11,9 +11,8 @@ from support_backend.prompts import (
     validate_prompt_markdown,
 )
 
-if __package__:
-    from tests._prompts_catalog_fixtures import (
-        _PromptCatalogTestsSupport,
+from tests._prompts_catalog_fixtures import (
+    _PromptCatalogTestsSupport,
     )
 else:
     from _prompts_catalog_fixtures import (

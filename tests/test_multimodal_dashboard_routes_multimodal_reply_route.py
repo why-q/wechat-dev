@@ -7,16 +7,15 @@ from urllib.parse import quote, urlencode
 from support_backend import dashboard as dashboard_module
 from support_backend.dashboard import _LIBRARIAN_RESULT_NOTICES
 
-if __package__:
-    from tests._multimodal_dashboard_routes_fixtures import (
-        _BaseMultimodalRouteTestCase,
-        _FORBIDDEN_LIBRARIAN_JARGON,
-        _GIF_BYTES,
-        _JPG_BYTES,
-        _PNG_BYTES,
-        _SVG_BYTES,
-        _WEBP_BYTES,
-        _multipart_body,
+from tests._multimodal_dashboard_routes_fixtures import (
+    _BaseMultimodalRouteTestCase,
+    _FORBIDDEN_LIBRARIAN_JARGON,
+    _GIF_BYTES,
+    _JPG_BYTES,
+    _PNG_BYTES,
+    _SVG_BYTES,
+    _WEBP_BYTES,
+    _multipart_body,
     )
 else:
     from _multimodal_dashboard_routes_fixtures import (

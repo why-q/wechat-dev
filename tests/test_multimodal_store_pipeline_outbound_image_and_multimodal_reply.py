@@ -10,15 +10,14 @@ from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 from support_backend.pipeline import SupportPipeline
 
-if __package__:
-    from tests._multimodal_store_pipeline_fixtures import (
-        _FakeClock,
-        _GIF_BYTES,
-        _JPEG_BYTES,
-        _PNG_BYTES,
-        _WEBP_BYTES,
-        _image_payload,
-        _text_payload,
+from tests._multimodal_store_pipeline_fixtures import (
+    _FakeClock,
+    _GIF_BYTES,
+    _JPEG_BYTES,
+    _PNG_BYTES,
+    _WEBP_BYTES,
+    _image_payload,
+    _text_payload,
     )
 else:
     from _multimodal_store_pipeline_fixtures import (

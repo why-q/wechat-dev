@@ -6,9 +6,8 @@ import unittest
 from unittest.mock import patch
 from support_backend import SupportPipeline, SupportStore
 
-if __package__:
-    from tests._step3_responder_fixtures import (
-        _PipelineFiltersAndKnowledgeRegressionTestsSupport,
+from tests._step3_responder_fixtures import (
+    _PipelineFiltersAndKnowledgeRegressionTestsSupport,
     )
 else:
     from _step3_responder_fixtures import (

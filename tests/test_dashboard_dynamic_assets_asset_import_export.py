@@ -12,12 +12,11 @@ import httpx
 from support_backend.filter_rules import render_filter_rule_markdown
 from support_backend.templates import render_template_markdown
 
-if __package__:
-    from tests._dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _PUBLIC_ORIGIN,
-        _make_zip_bytes,
-        _multipart_body,
+from tests._dashboard_dynamic_assets_fixtures import (
+    _DashboardDynamicAssetsTestsSupport,
+    _PUBLIC_ORIGIN,
+    _make_zip_bytes,
+    _multipart_body,
     )
 else:
     from _dashboard_dynamic_assets_fixtures import (

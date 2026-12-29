@@ -16,11 +16,10 @@ from support_backend.assets_migration import SEED_STATE_FILENAME, is_category_se
 from support_backend.db import SupportStore
 from support_backend.templates import SYSTEM_TEMPLATE_SPECS
 
-if __package__:
-    from tests._runtime_dynamic_assets_fixtures import (
-        _REPO_ROOT,
-        _SEED_ASSETS_DIR,
-        _STATIC_CORPUS_DIR,
+from tests._runtime_dynamic_assets_fixtures import (
+    _REPO_ROOT,
+    _SEED_ASSETS_DIR,
+    _STATIC_CORPUS_DIR,
     )
 else:
     from _runtime_dynamic_assets_fixtures import (

@@ -18,9 +18,8 @@ from support_backend.presets import PresetCatalog, write_dynamic_preset
 from support_backend.responder import SupportResponder
 from support_backend.templates import TemplateCatalog, write_template_file
 
-if __package__:
-    from tests._runtime_dynamic_assets_fixtures import (
-        _SEED_ASSETS_DIR,
+from tests._runtime_dynamic_assets_fixtures import (
+    _SEED_ASSETS_DIR,
     )
 else:
     from _runtime_dynamic_assets_fixtures import (

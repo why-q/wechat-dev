@@ -4,11 +4,10 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 import app as wechat_app
 
-if __package__:
-    from tests._app_fixtures import (
-        _CallbackDashboardTestsSupport,
-        _message_xml,
-        _signed_query,
+from tests._app_fixtures import (
+    _CallbackDashboardTestsSupport,
+    _message_xml,
+    _signed_query,
     )
 else:
     from _app_fixtures import (

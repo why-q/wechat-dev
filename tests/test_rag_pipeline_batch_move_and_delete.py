@@ -3,11 +3,10 @@ from __future__ import annotations
 import unittest
 from urllib.parse import urlencode
 
-if __package__:
-    from tests._rag_pipeline_fixtures import (
-        _PUBLIC_ORIGIN,
-        _RagPromotionPipelineTestsSupport,
-        _basic_header,
+from tests._rag_pipeline_fixtures import (
+    _PUBLIC_ORIGIN,
+    _RagPromotionPipelineTestsSupport,
+    _basic_header,
     )
 else:
     from _rag_pipeline_fixtures import (

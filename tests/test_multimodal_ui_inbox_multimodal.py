@@ -7,13 +7,12 @@ from support_backend.dashboard_inbox import format_inbox_history_payload, render
 from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 
-if __package__:
-    from tests._multimodal_ui_fixtures import (
-        FORBIDDEN_LIBRARIAN_JARGON,
-        FRIENDLY_PLACEHOLDER,
-        RAW_WECHAT_PLACEHOLDER,
-        _ButtonNestingChecker,
-        _VisibleTextExtractor,
+from tests._multimodal_ui_fixtures import (
+    FORBIDDEN_LIBRARIAN_JARGON,
+    FRIENDLY_PLACEHOLDER,
+    RAW_WECHAT_PLACEHOLDER,
+    _ButtonNestingChecker,
+    _VisibleTextExtractor,
     )
 else:
     from _multimodal_ui_fixtures import (

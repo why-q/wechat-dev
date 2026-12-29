@@ -21,14 +21,13 @@ from support_backend.dashboard import create_dashboard_router
 from support_backend.dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT_SHA256
 from support_backend.dashboard_staff_feedback import STAFF_FEEDBACK_SCRIPT_SHA256
 
-if __package__:
-    from tests._staff_feedback_routes_fixtures import (
-        _ASGIClient,
-        _FAKE_MP4,
-        _FAKE_WEBM,
-        _PNG_1X1,
-        _basic_auth,
-        _build_multipart,
+from tests._staff_feedback_routes_fixtures import (
+    _ASGIClient,
+    _FAKE_MP4,
+    _FAKE_WEBM,
+    _PNG_1X1,
+    _basic_auth,
+    _build_multipart,
     )
 else:
     from _staff_feedback_routes_fixtures import (

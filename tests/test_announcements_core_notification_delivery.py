@@ -13,9 +13,8 @@ from support_backend.notifications import (
     should_notify_for_level,
 )
 
-if __package__:
-    from tests._announcements_core_fixtures import (
-        _AnnouncementNotificationHelperAndJsTestsSupport,
+from tests._announcements_core_fixtures import (
+    _AnnouncementNotificationHelperAndJsTestsSupport,
     )
 else:
     from _announcements_core_fixtures import (

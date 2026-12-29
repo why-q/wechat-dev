@@ -4,9 +4,8 @@ import unittest
 from support_backend.filters import FilterDecision
 from support_backend.notifications import build_announcement_target_url
 
-if __package__:
-    from tests._announcements_core_fixtures import (
-        _AnnouncementsCoreStoreTestsSupport,
+from tests._announcements_core_fixtures import (
+    _AnnouncementsCoreStoreTestsSupport,
     )
 else:
     from _announcements_core_fixtures import (

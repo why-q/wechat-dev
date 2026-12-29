@@ -13,13 +13,12 @@ from support_backend.db import (
 from support_backend.filters import classify_message
 from support_backend.schema import SCHEMA_VERSION
 
-if __package__:
-    from tests._multimodal_store_pipeline_fixtures import (
-        _FakeClock,
-        _PNG_BYTES,
-        _create_v9_sqlite,
-        _image_payload,
-        _text_payload,
+from tests._multimodal_store_pipeline_fixtures import (
+    _FakeClock,
+    _PNG_BYTES,
+    _create_v9_sqlite,
+    _image_payload,
+    _text_payload,
     )
 else:
     from _multimodal_store_pipeline_fixtures import (

@@ -21,13 +21,12 @@ from support_backend.eval_schema import (
 from support_backend.knowledge import KnowledgeError
 from support_backend.responder import SupportResponder
 
-if __package__:
-    from tests._eval_runner_fixtures import (
-        CORPUS_DIR,
-        V1_CASES_PATH,
-        _StubNode,
-        _StubRetrievedItem,
-        _StubRetriever,
+from tests._eval_runner_fixtures import (
+    CORPUS_DIR,
+    V1_CASES_PATH,
+    _StubNode,
+    _StubRetrievedItem,
+    _StubRetriever,
     )
 else:
     from _eval_runner_fixtures import (

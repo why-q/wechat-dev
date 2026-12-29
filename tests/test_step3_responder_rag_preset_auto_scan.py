@@ -18,10 +18,9 @@ from support_backend import (
 )
 from support_backend.templates import SYSTEM_TEMPLATE_MAP
 
-if __package__:
-    from tests._step3_responder_fixtures import (
-        FakeTier2Responder,
-        _commit_ready_for_triage,
+from tests._step3_responder_fixtures import (
+    FakeTier2Responder,
+    _commit_ready_for_triage,
     )
 else:
     from _step3_responder_fixtures import (

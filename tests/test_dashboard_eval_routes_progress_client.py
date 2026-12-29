@@ -3,9 +3,8 @@ from __future__ import annotations
 import base64
 import unittest
 
-if __package__:
-    from tests._dashboard_eval_routes_fixtures import (
-        _TestDashboardEvalRoutesSupport,
+from tests._dashboard_eval_routes_fixtures import (
+    _TestDashboardEvalRoutesSupport,
     )
 else:
     from _dashboard_eval_routes_fixtures import (

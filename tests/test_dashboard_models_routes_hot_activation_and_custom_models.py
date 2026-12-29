@@ -5,9 +5,8 @@ from pathlib import Path
 import stat
 import unittest
 
-if __package__:
-    from tests._dashboard_models_routes_fixtures import (
-        _TestDashboardModelsRoutesSupport,
+from tests._dashboard_models_routes_fixtures import (
+    _TestDashboardModelsRoutesSupport,
     )
 else:
     from _dashboard_models_routes_fixtures import (

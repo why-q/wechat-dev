@@ -5,11 +5,10 @@ from urllib.parse import urlencode
 from fastapi import FastAPI
 from support_backend.dashboard import create_dashboard_router
 
-if __package__:
-    from tests._step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
-        _extract_cookie,
+from tests._step5_routes_fixtures import (
+    _CookieASGIClient,
+    _Step5EndToEndRouteTestsSupport,
+    _extract_cookie,
     )
 else:
     from _step5_routes_fixtures import (

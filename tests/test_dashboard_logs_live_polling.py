@@ -4,9 +4,8 @@ import json
 import unittest
 from support_backend.dashboard_logs import LOGS_SCRIPT
 
-if __package__:
-    from tests._dashboard_logs_fixtures import (
-        _DashboardLogsRenderTestsSupport,
+from tests._dashboard_logs_fixtures import (
+    _DashboardLogsRenderTestsSupport,
     )
 else:
     from _dashboard_logs_fixtures import (

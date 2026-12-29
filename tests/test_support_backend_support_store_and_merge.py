@@ -6,9 +6,8 @@ import unittest
 from pathlib import Path
 from support_backend import SupportStore, classify_message
 
-if __package__:
-    from tests._support_backend_fixtures import (
-        FakeClock,
+from tests._support_backend_fixtures import (
+    FakeClock,
     )
 else:
     from _support_backend_fixtures import (

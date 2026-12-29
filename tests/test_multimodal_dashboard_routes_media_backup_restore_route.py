@@ -8,13 +8,12 @@ import unittest
 from urllib.parse import urlencode
 import zipfile
 
-if __package__:
-    from tests._multimodal_dashboard_routes_fixtures import (
-        _BaseMultimodalRouteTestCase,
-        _JPG_BYTES,
-        _PNG_BYTES,
-        _SVG_BYTES,
-        _multipart_body,
+from tests._multimodal_dashboard_routes_fixtures import (
+    _BaseMultimodalRouteTestCase,
+    _JPG_BYTES,
+    _PNG_BYTES,
+    _SVG_BYTES,
+    _multipart_body,
     )
 else:
     from _multimodal_dashboard_routes_fixtures import (

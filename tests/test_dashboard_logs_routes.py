@@ -11,9 +11,8 @@ from support_backend.dashboard import _THEME_SWITCH_SCRIPT
 from support_backend.dashboard_logs import LOGS_SCRIPT
 from support_backend.notifications import NOTIFICATION_SCRIPT_SHA256
 
-if __package__:
-    from tests._dashboard_logs_routes_fixtures import (
-        _DashboardLogsRoutesTestSupport,
+from tests._dashboard_logs_routes_fixtures import (
+    _DashboardLogsRoutesTestSupport,
     )
 else:
     from _dashboard_logs_routes_fixtures import (

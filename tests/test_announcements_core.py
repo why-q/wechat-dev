@@ -13,9 +13,8 @@ from support_backend.db import (
 )
 from support_backend.schema import SCHEMA_VERSION
 
-if __package__:
-    from tests._announcements_core_fixtures import (
-        _AnnouncementsCoreStoreTestsSupport,
+from tests._announcements_core_fixtures import (
+    _AnnouncementsCoreStoreTestsSupport,
     )
 else:
     from _announcements_core_fixtures import (

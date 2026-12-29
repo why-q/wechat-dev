@@ -19,14 +19,13 @@ from support_backend.obsidian_cleaner import (
     safe_obsidian_output_filename,
 )
 
-if __package__:
-    from tests._dashboard_rag_fixtures import (
-        _DashboardRagTestsSupport,
-        _HttpsASGIClient,
-        _PUBLIC_ORIGIN,
-        _basic_header,
-        _editor_revision,
-        _multipart_body,
+from tests._dashboard_rag_fixtures import (
+    _DashboardRagTestsSupport,
+    _HttpsASGIClient,
+    _PUBLIC_ORIGIN,
+    _basic_header,
+    _editor_revision,
+    _multipart_body,
     )
 else:
     from _dashboard_rag_fixtures import (

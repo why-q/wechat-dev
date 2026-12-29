@@ -14,12 +14,11 @@ from support_backend.filters import FilterDecision
 from support_backend.templates import render_template_markdown
 from tests.test_history_restore_transaction import _make_asset_backup
 
-if __package__:
-    from tests._dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _HttpsASGIClient,
-        _PUBLIC_ORIGIN,
-        _multipart_body,
+from tests._dashboard_dynamic_assets_fixtures import (
+    _DashboardDynamicAssetsTestsSupport,
+    _HttpsASGIClient,
+    _PUBLIC_ORIGIN,
+    _multipart_body,
     )
 else:
     from _dashboard_dynamic_assets_fixtures import (

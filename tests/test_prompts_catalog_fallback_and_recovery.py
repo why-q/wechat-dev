@@ -16,11 +16,10 @@ from support_backend.prompts import (
     write_prompt_file,
 )
 
-if __package__:
-    from tests._prompts_catalog_fixtures import (
-        SEED_PROMPTS_DIR,
-        _PromptCatalogTestsSupport,
-        _copy_seed_dir,
+from tests._prompts_catalog_fixtures import (
+    SEED_PROMPTS_DIR,
+    _PromptCatalogTestsSupport,
+    _copy_seed_dir,
     )
 else:
     from _prompts_catalog_fixtures import (

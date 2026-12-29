@@ -7,10 +7,9 @@ from urllib.parse import urlencode
 from support_backend.auth import PERM_VIEW_WORKBENCH
 from support_backend.filters import classify_message
 
-if __package__:
-    from tests._ignore_action_fixtures import (
-        _IgnoreDashboardRouteTestsSupport,
-        _basic_auth,
+from tests._ignore_action_fixtures import (
+    _IgnoreDashboardRouteTestsSupport,
+    _basic_auth,
     )
 else:
     from _ignore_action_fixtures import (

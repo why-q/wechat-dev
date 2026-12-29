@@ -8,12 +8,11 @@ import unittest
 from urllib.parse import urlencode
 from support_backend.dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT_SHA256
 
-if __package__:
-    from tests._announcements_routes_fixtures import (
-        _ASGIClient,
-        _AnnouncementsRoutesTestsSupport,
-        _extract_cookie_pairs,
-        _extract_visible_text,
+from tests._announcements_routes_fixtures import (
+    _ASGIClient,
+    _AnnouncementsRoutesTestsSupport,
+    _extract_cookie_pairs,
+    _extract_visible_text,
     )
 else:
     from _announcements_routes_fixtures import (

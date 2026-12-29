@@ -30,12 +30,11 @@ from support_backend.presets import PresetCatalog
 from support_backend.prompts import write_prompt_file
 from support_backend.responder import SupportResponder
 
-if __package__:
-    from tests._runtime_prompts_policies_fixtures import (
-        _REPO_ROOT,
-        _SEED_ASSETS_DIR,
-        _STATIC_CORPUS_DIR,
-        _write_minimal_index,
+from tests._runtime_prompts_policies_fixtures import (
+    _REPO_ROOT,
+    _SEED_ASSETS_DIR,
+    _STATIC_CORPUS_DIR,
+    _write_minimal_index,
     )
 else:
     from _runtime_prompts_policies_fixtures import (

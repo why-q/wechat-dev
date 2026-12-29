@@ -8,9 +8,8 @@ from support_backend.dashboard_announcements import (
     ANNOUNCEMENT_TITLE_MAX_LEN,
 )
 
-if __package__:
-    from tests._announcements_routes_fixtures import (
-        _AnnouncementsRoutesTestsSupport,
+from tests._announcements_routes_fixtures import (
+    _AnnouncementsRoutesTestsSupport,
     )
 else:
     from _announcements_routes_fixtures import (

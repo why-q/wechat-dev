@@ -19,11 +19,10 @@ from support_backend.filters import FilterDecision
 from support_backend.templates import render_template_markdown
 from tests.test_history_restore_transaction import _make_asset_backup
 
-if __package__:
-    from tests._dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _PUBLIC_ORIGIN,
-        _make_zip_bytes,
+from tests._dashboard_dynamic_assets_fixtures import (
+    _DashboardDynamicAssetsTestsSupport,
+    _PUBLIC_ORIGIN,
+    _make_zip_bytes,
     )
 else:
     from _dashboard_dynamic_assets_fixtures import (

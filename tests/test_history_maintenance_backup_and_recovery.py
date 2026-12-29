@@ -20,9 +20,8 @@ import relay_receiver
 from support_backend import SupportPipeline, SupportStore
 from support_backend.dashboard import CLEAR_HISTORY_CONFIRM_PHRASE
 
-if __package__:
-    from tests._history_maintenance_fixtures import (
-        _HistoryMaintenanceRouteTestsSupport,
+from tests._history_maintenance_fixtures import (
+    _HistoryMaintenanceRouteTestsSupport,
     )
 else:
     from _history_maintenance_fixtures import (

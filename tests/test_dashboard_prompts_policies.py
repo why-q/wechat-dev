@@ -15,9 +15,8 @@ from support_backend.prompts import (
     render_prompt_markdown,
 )
 
-if __package__:
-    from tests._dashboard_prompts_policies_fixtures import (
-        _DashboardPromptsPoliciesTestsSupport,
+from tests._dashboard_prompts_policies_fixtures import (
+    _DashboardPromptsPoliciesTestsSupport,
     )
 else:
     from _dashboard_prompts_policies_fixtures import (

@@ -10,12 +10,11 @@ from support_backend.dashboard_announcements import (
     render_announcements_page,
 )
 
-if __package__:
-    from tests._announcements_ui_fixtures import (
-        _FORBIDDEN_JARGON,
-        _assert_csp_safe,
-        _sample_announcements,
-        _visible_text,
+from tests._announcements_ui_fixtures import (
+    _FORBIDDEN_JARGON,
+    _assert_csp_safe,
+    _sample_announcements,
+    _visible_text,
     )
 else:
     from _announcements_ui_fixtures import (

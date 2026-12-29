@@ -25,9 +25,8 @@ from support_backend.model_config import (
     ModelRegistry,
 )
 
-if __package__:
-    from tests._model_config_and_router_fixtures import (
-        _TestUnifiedModelRouterSupport,
+from tests._model_config_and_router_fixtures import (
+    _TestUnifiedModelRouterSupport,
     )
 else:
     from _model_config_and_router_fixtures import (

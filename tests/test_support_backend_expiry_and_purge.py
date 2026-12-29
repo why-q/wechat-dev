@@ -8,11 +8,10 @@ from unittest.mock import patch
 import relay_receiver
 from support_backend import SupportPipeline, SupportStore, classify_message
 
-if __package__:
-    from tests._support_backend_fixtures import (
-        FakeClock,
-        _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
-        _async_asgi_request,
+from tests._support_backend_fixtures import (
+    FakeClock,
+    _ExpiryPurgeAndDashboardAnalyticsTestsSupport,
+    _async_asgi_request,
     )
 else:
     from _support_backend_fixtures import (

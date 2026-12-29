@@ -8,12 +8,11 @@ from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 from support_backend.monitor import HttpProbeResponse, ServiceMonitor
 
-if __package__:
-    from tests._monitor_fixtures import (
-        _FakePipeline,
-        _FakeResponder,
-        _ServiceMonitorProbesTestSupport,
-        _write_sample_index,
+from tests._monitor_fixtures import (
+    _FakePipeline,
+    _FakeResponder,
+    _ServiceMonitorProbesTestSupport,
+    _write_sample_index,
     )
 else:
     from _monitor_fixtures import (

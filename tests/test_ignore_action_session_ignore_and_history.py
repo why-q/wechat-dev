@@ -4,9 +4,8 @@ import sqlite3
 import unittest
 from support_backend.filters import classify_message
 
-if __package__:
-    from tests._ignore_action_fixtures import (
-        _IgnoreDashboardRouteTestsSupport,
+from tests._ignore_action_fixtures import (
+    _IgnoreDashboardRouteTestsSupport,
     )
 else:
     from _ignore_action_fixtures import (

@@ -11,10 +11,9 @@ from fastapi import FastAPI
 from support_backend import SupportStore
 from support_backend.dashboard import create_dashboard_router
 
-if __package__:
-    from tests._step5_routes_fixtures import (
-        _CookieASGIClient,
-        _Step5EndToEndRouteTestsSupport,
+from tests._step5_routes_fixtures import (
+    _CookieASGIClient,
+    _Step5EndToEndRouteTestsSupport,
     )
 else:
     from _step5_routes_fixtures import (

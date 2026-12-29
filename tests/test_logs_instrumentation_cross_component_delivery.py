@@ -12,12 +12,11 @@ from support_backend.filters import classify_message
 from support_backend.pipeline import SupportPipeline
 from support_backend.runtime_logs import mask_reader_id
 
-if __package__:
-    from tests._logs_instrumentation_fixtures import (
-        _FakeClock,
-        _LogsInstrumentationFlowTestsSupport,
-        _async_asgi_request,
-        _dump_all_logs_text,
+from tests._logs_instrumentation_fixtures import (
+    _FakeClock,
+    _LogsInstrumentationFlowTestsSupport,
+    _async_asgi_request,
+    _dump_all_logs_text,
     )
 else:
     from _logs_instrumentation_fixtures import (

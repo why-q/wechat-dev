@@ -8,9 +8,8 @@ import tempfile
 import unittest
 from support_backend.dashboard import _LIBRARIAN_SCRIPT_SHA256, _LIBRARIAN_TABS_SCRIPT
 
-if __package__:
-    from tests._multimodal_dashboard_routes_fixtures import (
-        _BaseMultimodalRouteTestCase,
+from tests._multimodal_dashboard_routes_fixtures import (
+    _BaseMultimodalRouteTestCase,
     )
 else:
     from _multimodal_dashboard_routes_fixtures import (

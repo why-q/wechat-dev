@@ -27,12 +27,11 @@ from support_backend.shared import (
     _SSRFSafeHTTPSHandler,
 )
 
-if __package__:
-    from tests._monitor_fixtures import (
-        _FakePipeline,
-        _FakeResponder,
-        _ServiceMonitorProbesTestSupport,
-        _write_sample_index,
+from tests._monitor_fixtures import (
+    _FakePipeline,
+    _FakeResponder,
+    _ServiceMonitorProbesTestSupport,
+    _write_sample_index,
     )
 else:
     from _monitor_fixtures import (

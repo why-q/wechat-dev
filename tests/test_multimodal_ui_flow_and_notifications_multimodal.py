@@ -11,10 +11,9 @@ from support_backend.dashboard_flow import (
 )
 from support_backend.notifications import classify_inbound_notification
 
-if __package__:
-    from tests._multimodal_ui_fixtures import (
-        FRIENDLY_PLACEHOLDER,
-        RAW_WECHAT_PLACEHOLDER,
+from tests._multimodal_ui_fixtures import (
+    FRIENDLY_PLACEHOLDER,
+    RAW_WECHAT_PLACEHOLDER,
     )
 else:
     from _multimodal_ui_fixtures import (

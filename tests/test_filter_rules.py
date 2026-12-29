@@ -25,11 +25,10 @@ from support_backend.filters import (
     is_wechat_unsupported_placeholder,
 )
 
-if __package__:
-    from tests._filter_rules_fixtures import (
-        EXPECTED_SEED_IDS,
-        SEED_FILTERS_DIR,
-        V1_EVAL_CASES_PATH,
+from tests._filter_rules_fixtures import (
+    EXPECTED_SEED_IDS,
+    SEED_FILTERS_DIR,
+    V1_EVAL_CASES_PATH,
     )
 else:
     from _filter_rules_fixtures import (

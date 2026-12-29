@@ -13,10 +13,9 @@ from support_backend import (
     classify_message,
 )
 
-if __package__:
-    from tests._support_backend_fixtures import (
-        FakeClock,
-        _AsyncPipelineAndHttpTestsSupport,
+from tests._support_backend_fixtures import (
+    FakeClock,
+    _AsyncPipelineAndHttpTestsSupport,
     )
 else:
     from _support_backend_fixtures import (

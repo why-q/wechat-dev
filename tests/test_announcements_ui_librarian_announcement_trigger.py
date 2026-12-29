@@ -11,11 +11,10 @@ from support_backend.dashboard_announcements import (
 )
 from support_backend.dashboard_librarian import render_librarian_workbench
 
-if __package__:
-    from tests._announcements_ui_fixtures import (
-        _FORBIDDEN_JARGON,
-        _assert_csp_safe,
-        _visible_text,
+from tests._announcements_ui_fixtures import (
+    _FORBIDDEN_JARGON,
+    _assert_csp_safe,
+    _visible_text,
     )
 else:
     from _announcements_ui_fixtures import (

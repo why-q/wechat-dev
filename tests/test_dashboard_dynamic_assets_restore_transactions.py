@@ -14,12 +14,11 @@ from support_backend.assets_migration import is_category_seeded
 from support_backend.templates import render_template_markdown
 from tests.test_history_restore_transaction import _make_asset_backup
 
-if __package__:
-    from tests._dashboard_dynamic_assets_fixtures import (
-        _DashboardDynamicAssetsTestsSupport,
-        _PUBLIC_ORIGIN,
-        _make_zip_bytes,
-        _multipart_body,
+from tests._dashboard_dynamic_assets_fixtures import (
+    _DashboardDynamicAssetsTestsSupport,
+    _PUBLIC_ORIGIN,
+    _make_zip_bytes,
+    _multipart_body,
     )
 else:
     from _dashboard_dynamic_assets_fixtures import (

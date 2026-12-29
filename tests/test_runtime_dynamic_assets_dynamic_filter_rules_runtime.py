@@ -11,11 +11,10 @@ from support_backend.presets import PresetCatalog
 from support_backend.responder import SupportResponder
 from support_backend.templates import write_template_file
 
-if __package__:
-    from tests._runtime_dynamic_assets_fixtures import (
-        _SEED_ASSETS_DIR,
-        _StubDecisionClient,
-        _make_payload,
+from tests._runtime_dynamic_assets_fixtures import (
+    _SEED_ASSETS_DIR,
+    _StubDecisionClient,
+    _make_payload,
     )
 else:
     from _runtime_dynamic_assets_fixtures import (

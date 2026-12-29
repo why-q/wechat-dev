@@ -29,10 +29,9 @@ from support_backend.db import SupportStore
 from support_backend.knowledge import KnowledgeError, list_tier2_source_files
 from support_backend.presets import PresetCatalog, delete_dynamic_preset, split_frontmatter
 
-if __package__:
-    from tests._assets_migration_fixtures import (
-        _AssetsMigrationTestsSupport,
-        _migrate_with_seed_state_barrier,
+from tests._assets_migration_fixtures import (
+    _AssetsMigrationTestsSupport,
+    _migrate_with_seed_state_barrier,
     )
 else:
     from _assets_migration_fixtures import (

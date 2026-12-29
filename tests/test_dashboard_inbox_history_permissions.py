@@ -7,9 +7,8 @@ from support_backend.dashboard_inbox import format_inbox_history_payload
 from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 
-if __package__:
-    from tests._dashboard_inbox_fixtures import (
-        _InboxProjectionTestsSupport,
+from tests._dashboard_inbox_fixtures import (
+    _InboxProjectionTestsSupport,
     )
 else:
     from _dashboard_inbox_fixtures import (

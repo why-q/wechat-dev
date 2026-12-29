@@ -20,9 +20,8 @@ from support_backend.eval_export import (
 )
 from support_backend.schema import SCHEMA_SQL
 
-if __package__:
-    from tests._eval_export_fixtures import (
-        _ExportEvalCandidatesTestsSupport,
+from tests._eval_export_fixtures import (
+    _ExportEvalCandidatesTestsSupport,
     )
 else:
     from _eval_export_fixtures import (

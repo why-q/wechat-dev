@@ -20,10 +20,9 @@ from support_backend.filter_rules import (
     save_filter_rule_markdown,
 )
 
-if __package__:
-    from tests._runtime_dynamic_assets_fixtures import (
-        _SEED_ASSETS_DIR,
-        _STATIC_CORPUS_DIR,
+from tests._runtime_dynamic_assets_fixtures import (
+    _SEED_ASSETS_DIR,
+    _STATIC_CORPUS_DIR,
     )
 else:
     from _runtime_dynamic_assets_fixtures import (

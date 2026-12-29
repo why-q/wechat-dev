@@ -7,9 +7,8 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-if __package__:
-    from tests._step5_routes_fixtures import (
-        _Step5EndToEndRouteTestsSupport,
+from tests._step5_routes_fixtures import (
+    _Step5EndToEndRouteTestsSupport,
     )
 else:
     from _step5_routes_fixtures import (

@@ -4,12 +4,11 @@ import re
 import unittest
 from support_backend.dashboard_librarian import render_librarian_workbench
 
-if __package__:
-    from tests._multimodal_ui_fixtures import (
-        FORBIDDEN_LIBRARIAN_JARGON,
-        FRIENDLY_PLACEHOLDER,
-        RAW_WECHAT_PLACEHOLDER,
-        _VisibleTextExtractor,
+from tests._multimodal_ui_fixtures import (
+    FORBIDDEN_LIBRARIAN_JARGON,
+    FRIENDLY_PLACEHOLDER,
+    RAW_WECHAT_PLACEHOLDER,
+    _VisibleTextExtractor,
     )
 else:
     from _multimodal_ui_fixtures import (

@@ -4,9 +4,8 @@ import json
 import unittest
 from support_backend import dashboard as dashboard_module
 
-if __package__:
-    from tests._dashboard_fixtures import (
-        _DashboardRouteTestsSupport,
+from tests._dashboard_fixtures import (
+    _DashboardRouteTestsSupport,
     )
 else:
     from _dashboard_fixtures import (

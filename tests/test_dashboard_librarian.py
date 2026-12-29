@@ -4,9 +4,8 @@ import re
 import unittest
 from support_backend.dashboard_librarian import render_librarian_workbench
 
-if __package__:
-    from tests._dashboard_librarian_fixtures import (
-        _sample_analytics,
+from tests._dashboard_librarian_fixtures import (
+    _sample_analytics,
     )
 else:
     from _dashboard_librarian_fixtures import (

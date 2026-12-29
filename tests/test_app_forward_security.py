@@ -13,13 +13,12 @@ from unittest.mock import AsyncMock, patch
 from urllib.error import URLError
 import app as wechat_app
 
-if __package__:
-    from tests._app_fixtures import (
-        _ASGIClient,
-        _CallbackDashboardTestsSupport,
-        _TOKEN,
-        _message_xml,
-        _signed_query,
+from tests._app_fixtures import (
+    _ASGIClient,
+    _CallbackDashboardTestsSupport,
+    _TOKEN,
+    _message_xml,
+    _signed_query,
     )
 else:
     from _app_fixtures import (

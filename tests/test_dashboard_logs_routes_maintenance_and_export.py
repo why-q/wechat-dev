@@ -6,10 +6,9 @@ from urllib.parse import urlencode
 from support_backend.filters import FilterDecision
 from support_backend.pipeline import SupportPipeline
 
-if __package__:
-    from tests._dashboard_logs_routes_fixtures import (
-        _DashboardLogsRoutesTestSupport,
-        _PUBLIC_ORIGIN,
+from tests._dashboard_logs_routes_fixtures import (
+    _DashboardLogsRoutesTestSupport,
+    _PUBLIC_ORIGIN,
     )
 else:
     from _dashboard_logs_routes_fixtures import (

@@ -6,10 +6,9 @@ from pathlib import Path
 from unittest.mock import patch
 from support_backend.rag_pipeline import RagPromotionManager
 
-if __package__:
-    from tests._rag_pipeline_fixtures import (
-        _RagPromotionPipelineTestsSupport,
-        _tier2_index_process,
+from tests._rag_pipeline_fixtures import (
+    _RagPromotionPipelineTestsSupport,
+    _tier2_index_process,
     )
 else:
     from _rag_pipeline_fixtures import (

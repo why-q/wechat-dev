@@ -5,10 +5,9 @@ from urllib.parse import urlencode
 from fastapi import FastAPI
 from support_backend.dashboard import create_dashboard_router
 
-if __package__:
-    from tests._dashboard_fixtures import (
-        _ASGIClient,
-        _DashboardRouteTestsSupport,
+from tests._dashboard_fixtures import (
+    _ASGIClient,
+    _DashboardRouteTestsSupport,
     )
 else:
     from _dashboard_fixtures import (
