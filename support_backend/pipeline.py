@@ -3,103 +3,41 @@
 from __future__ import annotations
 
 import asyncio
-
-from collections import defaultdict, deque
-
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
-
-from concurrent.futures import Future
-
-import contextlib
-
-from contextvars import copy_context
-
-from functools import partial, wraps
-
-import inspect
-
-import json
-
-import logging
-
-import sqlite3
-
 import threading
-
-from typing import Any, Awaitable, Callable, TypeVar
+from collections.abc import Iterable
+from concurrent.futures import Future
+from typing import Any
 
 from .campus import campus_reply
-
 from .db import (
     DEFAULT_LOG_DEBUG_RETENTION_SECONDS,
     DEFAULT_LOG_MAX_ROWS,
     DEFAULT_LOG_RETENTION_SECONDS,
-    BatchSnapshot,
-    FlushOutcome,
-    IngestResult,
     SupportStore,
-    TriageTargetUnavailable,
 )
-
 from .filters import (
     DEFAULT_GRAY_ENROLL_KEYWORD,
     _ACTIVE_INCIDENT_OR_QUESTION_RE,
-    EMERGENCY_CONTACT_REPLY,
-    FEEDBACK_RECEIVED_REPLY,
-    GRAY_ENROLL_ADDED_REPLY,
-    GRAY_ENROLL_REMOVED_REPLY,
-    GREETING_REPLY,
-    classify_message,
     default_same_case_matcher,
-    HUMAN_HANDOFF_REPLY,
 )
-
-from .media import MediaValidationError, finish_pending_uploads, validate_image_bytes
-
-from .responder import WaitForSupplement
-
-from .runtime_logs import (
-    format_exception_detail,
-    log_debug,
-    log_error,
-    log_info,
-    log_warning,
-    mask_reader_id,
-)
-
-from .shared import safe_token, wechat_delivery_reason
-
 from .pipeline_support import (
-    SendTextFn,
-    FetchMediaFn,
-    SendImageFn,
     BatchFlushedHook,
     CommitHandlerHook,
+    FetchMediaFn,
     OnPurgeHook,
-    _T,
-    _RecoveryWork,
+    SendImageFn,
+    SendTextFn,
     _LOGGER,
-    DEFAULT_MAX_CONCURRENT_TRIAGE,
-    _INBOUND_REPLY_TEMPLATES,
     _ReaderReplyLockPool,
-    _safe_token,
-    _guard_staff_send,
+    DEFAULT_MAX_CONCURRENT_TRIAGE,
 )
-
 from .pipeline_maintenance import PipelineMaintenanceMixin as _PipelineMaintenanceMixin
-
 from .pipeline_ingest import PipelineIngestMixin as _PipelineIngestMixin
-
 from .pipeline_media import PipelineMediaMixin as _PipelineMediaMixin
-
 from .pipeline_scheduler import PipelineSchedulerMixin as _PipelineSchedulerMixin
-
 from .pipeline_batch_dispatch import PipelineBatchDispatchMixin as _PipelineBatchDispatchMixin
-
 from .pipeline_staff_reply import PipelineStaffReplyMixin as _PipelineStaffReplyMixin
-
 from .pipeline_staff_media import PipelineStaffMediaMixin as _PipelineStaffMediaMixin
-
 from .pipeline_outbound import PipelineOutboundMixin as _PipelineOutboundMixin
 
 class SupportPipeline(
