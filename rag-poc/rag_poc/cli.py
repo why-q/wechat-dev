@@ -37,10 +37,8 @@ CHAT_PROBE_TEXT = "Synthetic chat connectivity probe. Reply with one short word.
 EMBEDDING_PROBE_TEXT = "Synthetic embedding connectivity probe."
 ABSTENTION_TEXT = "馆藏资料中没有足够的可检索证据回答此问题。"
 
-
 class PoCError(Exception):
     """Expected user-facing PoC errors, without provider details."""
-
 
 class RagStageError(PoCError):
     """Safe operator-facing query failure with a stable stage code."""
@@ -57,11 +55,9 @@ class RagStageError(PoCError):
         self.cause_type = type(cause).__name__ if cause is not None else None
         super().__init__(f"[{code}] {public_message}")
 
-
 def _env_path(name: str, default: Path) -> Path:
     raw = (os.environ.get(name) or "").strip()
     return Path(raw) if raw else default
-
 
 def configure_nltk_data_cache(cache_dir: Path | None = None) -> None:
     if cache_dir is None:
@@ -185,16 +181,13 @@ class ApiConfig:
     embedding_api_key: str | None = None
     embedding_model: str | None = None
 
-
 def _check_model_transport(name: str, scheme: str, host: str) -> None:
     _cli_helpers.check_model_transport(name, scheme, host, error_type=PoCError)
-
 
 def _validate_api_base(name: str, value: str) -> None:
     _cli_helpers.validate_api_base(
         name, value, error_type=PoCError, check_model_transport=_check_model_transport
     )
-
 
 def load_api_config(env: Mapping[str, str], *, require_llm: bool) -> ApiConfig:
     required = [
@@ -226,7 +219,6 @@ def load_api_config(env: Mapping[str, str], *, require_llm: bool) -> ApiConfig:
         embedding_model=env["RAG_EMBEDDING_MODEL"].strip(),
     )
 
-
 def supported_corpus_files(corpus_dir: Path) -> list[Path]:
     return _cli_helpers.supported_corpus_files(
         corpus_dir,
@@ -234,7 +226,6 @@ def supported_corpus_files(corpus_dir: Path) -> list[Path]:
         supported_suffixes=SUPPORTED_SUFFIXES,
         error_type=PoCError,
     )
-
 
 def validate_chunk_settings(chunk_size: int, chunk_overlap: int) -> None:
     _cli_helpers.validate_chunk_settings(chunk_size, chunk_overlap, error_type=PoCError)
@@ -281,16 +272,13 @@ _BARE_URL_RE = re.compile(
 )
 _URL_TRAILING_PUNCT = frozenset(".,;:!?'")
 
-
 def _replace_bare_url(match: re.Match[str]) -> str:
     return _cli_helpers.replace_bare_url(match, _URL_TRAILING_PUNCT)
-
 
 def strip_model_links(answer: str) -> str:
     return _cli_helpers.strip_model_links(
         answer, bare_url_re=_BARE_URL_RE, replace_bare_url=_replace_bare_url
     )
-
 
 def _model_http_client():
     import httpcore2 as httpcore
@@ -319,7 +307,6 @@ def _model_http_client():
         event_hooks={"request": [check_request]},
     )
 
-
 def _embedding_model(
     config: ApiConfig,
     *,
@@ -340,7 +327,6 @@ def _embedding_model(
         http_client=_model_http_client(),
         **kwargs,
     )
-
 
 def _llm_model(
     config: ApiConfig,
@@ -368,12 +354,10 @@ def _llm_model(
 def _safe_provider_name(api_base: str | None) -> str:
     return _cli_helpers.safe_provider_name(api_base, safe_summary_token=_safe_summary_token)
 
-
 def _print_config_summary(config: ApiConfig) -> None:
     _cli_helpers.print_config_summary(
         config, safe_provider_name=_safe_provider_name, safe_summary_token=_safe_summary_token
     )
-
 
 def _probe_chat_endpoint(config: ApiConfig) -> None:
     _cli_helpers.probe_chat_endpoint(
@@ -383,7 +367,6 @@ def _probe_chat_endpoint(config: ApiConfig) -> None:
         chat_probe_text=CHAT_PROBE_TEXT,
     )
 
-
 def _probe_embedding_endpoint(config: ApiConfig) -> None:
     _cli_helpers.probe_embedding_endpoint(
         config,
@@ -391,7 +374,6 @@ def _probe_embedding_endpoint(config: ApiConfig) -> None:
         timeout=CONFIG_CHECK_TIMEOUT_SECONDS,
         embedding_probe_text=EMBEDDING_PROBE_TEXT,
     )
-
 
 def check_config(*, live: bool = False) -> None:
     _cli_helpers.check_config(
@@ -417,7 +399,6 @@ def _index_parent_lock(index_dir: Path):
         yield
     finally:
         os.close(fd)
-
 
 def _recover_index_backup(index_dir: Path):
     if index_dir.exists() or index_dir.is_symlink():
@@ -461,7 +442,6 @@ def _recover_index_backup(index_dir: Path):
         os.replace(backup, index_dir)
         return storage
     return None
-
 
 def build_index(
     corpus_dir: Path,
@@ -560,7 +540,6 @@ def build_index(
 
     print(f"索引已保存：{len(files)} 份文档，{len(nodes)} 个文本块；目录 {index_dir}")
 
-
 def load_index(index_dir: Path, embedding_model):
     try:
         with _index_parent_lock(index_dir):
@@ -586,7 +565,6 @@ def load_index(index_dir: Path, embedding_model):
             f"索引无法读取或不完整：{index_dir}。请检查索引文件和 embedding 模型。",
             cause=exc,
         ) from None
-
 
 class RagResponder:
     def __init__(
@@ -746,7 +724,6 @@ class RagResponder:
             ) from None
         return answer + "\n\n可核对来源：\n" + "\n".join(references)
 
-
 def query_index(
     question: str,
     index_dir: Path,
@@ -804,7 +781,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         logging.disable(prev_level)
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
