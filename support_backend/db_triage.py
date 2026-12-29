@@ -180,7 +180,25 @@ class TriageRuns:
             created_feedback_id: int | None = None
             reopened_existing = False
             ack_close_skipped = False
-            if plan.campus_issue and plan.target_staff_case_id is not None and reader_id:
+            if plan.append_to_staff_case and plan.target_staff_case_id is not None and reader_id:
+                if plan.staff_summary:
+                    # A competing batch or a case transition invalidates a first-detail plan.
+                    current = self._session_human_case_locked(account_id, reader_id, source_event_seq, now_epoch=now_val)
+                    if (current is None or current["case_id"] != plan.target_staff_case_id
+                            or not self._awaiting_handoff_detail_locked(plan.target_staff_case_id)):
+                        raise TriageTargetUnavailable(plan.target_staff_case_id)
+                    self._conn.execute(
+                        "UPDATE staff_cases SET summary = ?, needs_campus = ?, campus = ? WHERE case_id = ?",
+                        (plan.staff_summary, plan.campus_issue, plan.campus, plan.target_staff_case_id),
+                    )
+                appended = self._append_followup_to_staff_case_locked(
+                    plan.target_staff_case_id, merged_text=plan.combined_question,
+                    source_batch_id=batch_id, source_event_seq=source_event_seq,
+                    now_epoch=now_val, now_utc=now_utc,
+                )
+                created_case_id = appended.case_id if appended is not None else plan.target_staff_case_id
+                reopened_existing = bool(plan.reply_text)
+            elif plan.campus_issue and plan.target_staff_case_id is not None and reader_id:
                 case, already_appended = self._committed_campus_followup_locked(
                     plan.target_staff_case_id, account_id=account_id, reader_id=reader_id,
                     batch_id=batch_id, source_event_seq=source_event_seq,
@@ -251,14 +269,6 @@ class TriageRuns:
                         (plan.target_staff_case_id, batch_id),
                     )
                     created_case_id = plan.target_staff_case_id
-            elif plan.append_to_staff_case and plan.target_staff_case_id is not None and reader_id:
-                appended = self._append_followup_to_staff_case_locked(
-                    plan.target_staff_case_id, merged_text=plan.combined_question,
-                    source_batch_id=batch_id, source_event_seq=source_event_seq,
-                    now_epoch=now_val, now_utc=now_utc,
-                )
-                created_case_id = appended.case_id if appended is not None else plan.target_staff_case_id
-                reopened_existing = bool(plan.reply_text)
             elif plan.create_staff_todo and reader_id:
                 reopened = None
                 if plan.staff_case_kind == "staff_todo" and plan.allow_closed_case_reopen:

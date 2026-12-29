@@ -216,6 +216,24 @@ class CaseContinuity:
             ).fetchone()
             return str(row["content"]).strip() if row is not None else ""
 
+    def _awaiting_handoff_detail_locked(self, case_id: int) -> bool:
+        """Only explicit handoffs with no reader input beyond handoff commands await a topic."""
+        return self._conn.execute(
+            """SELECT 1 FROM staff_cases sc
+               JOIN inbound_events request ON request.seq = sc.source_event_seq
+               WHERE sc.case_id = ? AND sc.case_kind = 'staff_todo' AND sc.status IN ('open', 'replied')
+                 AND sc.source_batch_id IS NULL AND request.staff_case_id = sc.case_id
+                 AND request.account_id = sc.account_id AND request.reader_id = sc.reader_id
+                 AND request.filter_category = 'human_request' AND request.filter_reason = 'explicit_human_request'
+                 AND request.ignored_at_epoch IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM staff_case_messages m LEFT JOIN inbound_events ie ON ie.seq = m.event_seq
+                     WHERE m.case_id = sc.case_id AND m.sender_role = 'reader'
+                       AND (m.batch_id IS NOT NULL OR ie.filter_category IS NOT 'human_request')
+                 )""",
+            (case_id,),
+        ).fetchone() is not None
+
     def get_latest_active_staff_case(
         self,
         account_id: str,
@@ -266,8 +284,13 @@ class CaseContinuity:
             row = rows.fetchone()
             if row is None:
                 return None
+            # The first detail defines the new handoff's topic, even if an old ticket overlaps.
+            awaiting_detail = (
+                row["case_id"] == session_case_id and row["source_batch_id"] is None
+                and self._awaiting_handoff_detail_locked(session_case_id)
+            )
             best_score = 1
-            if question and (score := case_topic_scorer(question, rule_catalog=self._get_filter_rule_catalog())):
+            if question and not awaiting_detail and (score := case_topic_scorer(question, rule_catalog=self._get_filter_rule_catalog())):
                 candidate = row
                 while candidate is not None:
                     overlap = score({"summary": candidate["summary"], "latest_message": candidate["latest_message"],
@@ -279,6 +302,7 @@ class CaseContinuity:
             case_dict = self._row_to_case(row).to_dict()
             if question:
                 case_dict["matched_topic"] = best_score >= 2
+                case_dict["awaiting_handoff_detail"] = awaiting_detail
             msg_limit = max(0, min(int(recent_messages_limit), 50))
             msg_rows = self._case_messages_for_triage_locked(case_id, msg_limit) if msg_limit > 0 else []
             recent_messages = [

@@ -3,6 +3,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from support_backend import PresetCatalog, SupportResponder, SupportStore
+from support_backend.db import TriageTargetUnavailable
+from support_backend.decision_client import DecisionAnswer
 from support_backend.filters import classify_message
 from support_backend.presets import PresetDocument
 from support_backend.responder import TriagePlan
@@ -59,6 +61,116 @@ class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
             stage_path=plan.stage_path, reply_preview=plan.reply_text,
             closed_reopen_window_seconds=3600, persist_outbound=True, shadow_reasons={},
         )
+
+    async def test_first_question_after_handoff_sets_topic_then_unrelated_question_splits(self):
+        self.responder.decision_client = Mock()
+        self.responder.decision_client.evaluate.return_value = ({
+            "route": DecisionAnswer("public_qa", 0.99), "case_relation": DecisionAnswer("new_topic", 0.99),
+            "campus": DecisionAnswer("common", 0.99),
+        }, 10)
+        handoff = self.ingest("人工")
+        self.assertTrue(handoff.pending_direct_reply)
+        self.now += 45
+        text = "我想咨询一下续借问题"
+        question = self.question(text)
+        plan = await self.route(question)
+        self.assertEqual(plan.decision_route, "public_qa")
+        case, = self.store.list_staff_cases(status="open")
+        self.assertEqual((case["case_id"], case["summary"], case["latest_message"]), (handoff.staff_case_id, text, text))
+        self.assertEqual([(m["event_seq"], m["content"]) for m in case["messages"]], [
+            (handoff.seq, "人工"), (question.event_seqs[0], text),
+        ])
+        for seq in (handoff.seq, *question.event_seqs):
+            self.assertEqual(self.store.get_inbox_event_target(seq)["staff_case_id"], handoff.staff_case_id)
+
+        other = self.question("开馆时间")
+        await self.route(other)
+        other_id = self.store.get_batch(other.batch.batch_id).staff_case_id
+        self.assertNotEqual(other_id, handoff.staff_case_id)
+        self.assertEqual(self.store.get_staff_case_target(other_id)["summary"], "开馆时间")
+        self.assertEqual(self.store.get_staff_case_target(handoff.staff_case_id)["latest_message"], text)
+        self.assertEqual(self.sent, [])
+        self.knowledge.query.assert_not_called()
+
+    async def test_merged_first_detail_prefers_current_handoff_over_matching_historical_case(self):
+        old = self.case_for(self.question("静音舱门禁刷卡故障，旧单详情"))
+        self.now += 24 * 3600 + 1
+        handoff = self.ingest("转人工客服")
+        self.ingest("人工")
+        self.store.mark_staff_case_replied(handoff.staff_case_id, "请说明具体问题。")
+        self.responder.decision_client = Mock()
+        self.responder.decision_client.evaluate.return_value = ({
+            "route": DecisionAnswer("staff_action", 0.99), "case_relation": DecisionAnswer("new_topic", 0.99),
+            "campus": DecisionAnswer("onsite_east_coast", 0.99),
+        }, 10)
+        first = self.ingest("静音舱门禁刷卡故障")
+        second = self.ingest("在东海岸校区")
+        outcome = self.store.flush_batch(first.batch.batch_id)
+        self.assertEqual(outcome.event_seqs, (first.seq, second.seq))
+        await self.route(outcome)
+        context = self.responder.decision_client.evaluate.call_args.kwargs["state"]["active_staff_case"]
+        self.assertEqual(context["case_id"], handoff.staff_case_id)
+        self.assertNotIn("旧单详情", str(context))
+        case = self.store.get_staff_case_target(handoff.staff_case_id)
+        self.assertEqual((case["status"], case["summary"], case["campus"]),
+                         ("open", "静音舱门禁刷卡故障\n在东海岸校区", "east_coast"))
+        self.assertEqual(self.store.get_staff_case_target(old.case_id)["latest_message"], old.latest_message)
+        self.assertEqual(self.sent, [])
+
+    async def test_stale_first_detail_cannot_replace_topic_or_reopen_finished_handoff(self):
+        for change in ("topic", "closed", "ignored"):
+            with self.subTest(change=change):
+                handoff = self.ingest("人工", reader=change)
+                pending = self.question("校园网怎么连接？", reader=change)
+                plan = await self.responder.triage(pending)
+                if change == "topic":
+                    await self.route(self.question("怎么预约研讨室？", reader=change))
+                elif change == "closed":
+                    self.store.close_staff_case(handoff.staff_case_id)
+                else:
+                    self.store.ignore_staff_case(handoff.staff_case_id)
+                with self.assertRaises(TriageTargetUnavailable):
+                    self.commit(pending, plan)
+                if change == "topic":
+                    self.assertEqual(self.store.get_staff_case_target(handoff.staff_case_id)["summary"], "怎么预约研讨室？")
+                    await self.route(pending)
+                    self.assertNotEqual(self.store.get_batch(pending.batch.batch_id).staff_case_id, handoff.staff_case_id)
+                else:
+                    self.assertEqual(self.store.get_staff_case_target(handoff.staff_case_id)["status"], change)
+        self.assertEqual(self.sent, [])
+
+    async def test_special_routes_do_not_consume_empty_handoff(self):
+        self.responder.decision_client = Mock()
+        for route in ("emergency", "feedback"):
+            with self.subTest(route=route):
+                handoff = self.ingest("人工", reader=route)
+                self.responder.decision_client.evaluate.return_value = ({
+                    "route": DecisionAnswer(route, 0.99), "case_relation": DecisionAnswer("same_case_followup", 0.99),
+                }, 10)
+                outcome = self.question("请老师来四楼看一下情况", reader=route)
+                committed = self.commit(outcome, await self.responder.triage(outcome))
+                if route == "emergency":
+                    self.assertEqual(self.store.get_staff_case_target(committed["case_id"])["case_kind"], route)
+                else:
+                    self.assertIsNotNone(committed["feedback_id"])
+                case = self.store.get_staff_case_with_messages(handoff.staff_case_id)
+                self.assertEqual([m["content"] for m in case["messages"]], ["人工"])
+
+    def test_direct_batch_and_repeated_handoff_set_topic_only_once(self):
+        for deferred in (False, True):
+            with self.subTest(deferred=deferred):
+                self.store.defer_case_routing_to_triage = deferred
+                reader = str(deferred)
+                handoff = self.ingest("人工", reader=reader)
+                detail = self.ingest("储物柜无法识别人脸", reader=reader)
+                if deferred:
+                    self.ingest("转人工", reader=reader)
+                else:
+                    self.store.flush_batch(detail.batch.batch_id)
+                self.assertEqual(self.store.get_batch(detail.batch.batch_id).staff_case_id, handoff.staff_case_id)
+                self.ingest("开馆时间", reader=reader)
+                self.ingest("人工", reader=reader)
+                self.assertEqual(self.store.get_staff_case_target(handoff.staff_case_id)["summary"], "储物柜无法识别人脸")
 
     async def test_replied_case_blocks_greetings_exact_and_rag_until_every_case_ends(self):
         first = self.case_for(self.question("储物柜无法识别人脸"))
@@ -229,8 +341,6 @@ class SessionTakeoverTests(unittest.IsolatedAsyncioTestCase):
                     )
 
     async def test_semantic_ack_retains_emergency_case_and_followup(self):
-        from support_backend.decision_client import DecisionAnswer
-
         decision = Mock()
         self.responder.decision_client = decision
         for kind in ("emergency", "staff_todo"):

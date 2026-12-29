@@ -126,12 +126,25 @@ class ResponderTriageRouteMixin:
                 target_staff_case_id=pending["case_id"], campus_issue=True, campus=campus,
                 decision_route=decision_route, decision_duration_ms=decision_duration_ms,
             )
-        if (
+        onsite = (
             decision_route in ("staff_action", "vague_complaint", "clarify")
             and campus_choice in ("onsite_unknown", "onsite_sangpushan", "onsite_east_coast")
-            and not (active_case and rel_conf_ok and case_relation in ("same_case_followup", "same_case_ack"))
-        ):
+        )
+        if onsite:
             campus = campus_from_text(merged_text) if campus_choice == "onsite_unknown" else campus_choice.removeprefix("onsite_")
+        if active_case and active_case.get("awaiting_handoff_detail"):
+            if decision_route in ("feedback", "greeting"):
+                case_relation = ""
+            elif not (case_relation == "same_case_ack" and rel_conf_ok):
+                return TriagePlan(
+                    stage_path="decision_case_followup", clarified_already=clarified_already,
+                    combined_question=merged_text, trigger_kind="staff_case_reopened",
+                    decision_route=decision_route, decision_confidence=effective_route_conf,
+                    decision_duration_ms=decision_duration_ms, decision_error_code=decision_error_code,
+                    target_staff_case_id=active_case["case_id"], append_to_staff_case=True,
+                    staff_summary=merged_text[:120], campus_issue=onsite, campus=campus if onsite else None,
+                )
+        if onsite and not (active_case and rel_conf_ok and case_relation in ("same_case_followup", "same_case_ack")):
             plan = self._onsite_plan(
                 merged_text, campus=campus, clarified=clarified_already, has_active_case=active_case is not None,
                 confidence=campus_confidence, duration_ms=decision_duration_ms, decision_protocol=decision_protocol,

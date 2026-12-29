@@ -99,6 +99,8 @@ class BatchDispatch:
         )
         if case is None:
             return event_seqs, merged_text, "ready_for_triage", None, "no_open_case"
+        if case.get("awaiting_handoff_detail"):
+            return event_seqs, merged_text, "staff_case_appended", int(case["case_id"]), "handoff_detail"
         if self._same_case_matcher is _default_same_case_adapter:
             is_same, reason = default_same_case_matcher(
                 merged_text, case, now_epoch=now_epoch, continuation_window_seconds=0,
@@ -146,6 +148,7 @@ class BatchDispatch:
             return False
 
         if matched_case_id is not None:
+            first_detail = self._awaiting_handoff_detail_locked(matched_case_id)
             self._conn.execute(
                 """
                 UPDATE staff_cases
@@ -153,12 +156,13 @@ class BatchDispatch:
                     closed_at_utc = NULL,
                     closed_by = '',
                     resolution_note = '',
+                    summary = CASE WHEN ? THEN ? ELSE summary END,
                     latest_message = ?,
                     updated_at_epoch = ?,
                     updated_at_utc = ?
                 WHERE case_id = ?
                 """,
-                (merged_text, now_epoch, now_utc, matched_case_id),
+                (first_detail, merged_text[:120], merged_text, now_epoch, now_utc, matched_case_id),
             )
             self._conn.execute(
                 """
