@@ -1,59 +1,164 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import json
+import logging
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Awaitable, Callable
 
-from fastapi import BackgroundTasks, HTTPException, Query, Request, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
+from support_backend import ArticleArchiveStore, SupportPipeline
 from support_backend.articles import ArticleArchiveError
 from support_backend.relay_client import WeChatCredentialsMissingError, WeChatTransportError
+from support_backend.relay_event_store import RelayEventStoreCore
+from support_backend.runtime_logs import log_debug, log_error, log_info, log_warning
+from support_backend.shared import mask_reader_id, safe_token as _safe_token, wechat_delivery_reason
+
+MAX_WECHAT_ENVELOPE_BYTES = 2 * 1024 * 1024
+MAX_TEST_REPLY_CHARS = 2000
+MAX_USER_ID_CHARS = 128
+MAX_CASE_SUMMARY_CHARS = 512
+MAX_CASE_MESSAGE_CHARS = 4096
+HEADERS = {"Cache-Control": "no-store"}
+LOGGER = logging.getLogger("uvicorn.error")
 
 
 @dataclass(frozen=True)
-class RelayRouteDependencies:
-    MAX_CASE_MESSAGE_CHARS: Any
-    MAX_CASE_SUMMARY_CHARS: Any
-    MAX_TEST_REPLY_CHARS: Any
-    MAX_USER_ID_CHARS: Any
-    MAX_WECHAT_ENVELOPE_BYTES: Any
-    _CLOUD_ECHO_TEXT: Any
-    _DIRECT_CLIENT: Any
-    _DIRECT_ECHO_TEXT: Any
-    _HEADERS: Any
-    _LOGGER: Any
-    _get_article_store: Any
-    _get_store: Any
-    _get_support_pipeline: Any
-    _read_json_object: Any
-    _require_authed_pipeline: Any
-    _require_support_pipeline: Any
-    _run_direct_echo: Any
-    _safe_token: Any
-    _verify_bearer_token: Any
-    _verify_cloud_headers: Any
-    log_debug: Any
-    log_error: Any
-    log_info: Any
-    log_warning: Any
-    mask_reader_id: Any
-    wechat_delivery_reason: Any
+class RelayRouteHooks:
+    cloud_echo_text: Callable[[], str]
+    direct_echo_text: Callable[[], str]
+    send_text: Callable[[str, str], dict[str, object]]
+    _get_article_store: Callable[[FastAPI], ArticleArchiveStore]
+    _get_store: Callable[[FastAPI], RelayEventStoreCore]
+    _get_support_pipeline: Callable[[FastAPI], SupportPipeline | None]
+    _read_json_object: Callable[..., Awaitable[dict[str, Any]]]
+    _require_authed_pipeline: Callable[[Request], SupportPipeline]
+    _require_support_pipeline: Callable[[FastAPI], SupportPipeline]
+    _run_direct_echo: Callable[[int, str, str], Awaitable[None]]
+    _verify_bearer_token: Callable[..., None]
+    _verify_cloud_headers: Callable[[dict[str, Any]], None]
 
 
-async def receive_cloud_heartbeat(deps: RelayRouteDependencies, request: Request) -> Response:
+_route_hooks: RelayRouteHooks | None = None
+
+
+def configure_hooks(hooks: RelayRouteHooks) -> None:
+    global _route_hooks
+    _route_hooks = hooks
+
+
+def get_hooks() -> RelayRouteHooks:
+    if _route_hooks is None:
+        raise RuntimeError("relay route hooks were not configured")
+    return _route_hooks
+
+
+async def run_direct_echo(
+    seq: int,
+    to_user: str,
+    text: str,
+    *,
+    send_text: Callable[[str, str], dict[str, object]],
+    logger: logging.Logger,
+) -> None:
+    try:
+        result = await asyncio.to_thread(send_text, to_user, text)
+    except WeChatCredentialsMissingError:
+        logger.warning("Relay direct echo skipped: seq=%d reason=missing_credentials", seq)
+        return
+    except WeChatTransportError as exc:
+        logger.warning("Relay direct echo failed: seq=%d reason=%s", seq, str(exc) or "transport_error")
+        return
+    logger.info(
+        "Relay direct echo finished: seq=%d ok=%s errcode=%d duration_ms=%d",
+        seq,
+        str(result["ok"]).lower(),
+        result["errcode"],
+        result["duration_ms"],
+    )
+
+
+async def read_json_object(
+    request: Request,
+    *,
+    allow_empty: bool = False,
+    max_bytes: int,
+) -> dict[str, Any]:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > max_bytes:
+            limit_kib = max(1, max_bytes // 1024)
+            raise HTTPException(413, f"message exceeds {limit_kib} KiB")
+        body.extend(chunk)
+    if allow_empty and not body.strip():
+        return {}
+    try:
+        payload = json.loads(bytes(body).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        raise HTTPException(400, "invalid JSON") from None
+    if not isinstance(payload, dict):
+        raise HTTPException(422, "JSON object required")
+    return payload
+
+
+def verify_cloud_headers(
+    payload: dict[str, Any],
+    *,
+    expected_source: str,
+    expected_env: str,
+    expected_appid: str,
+    log_warning: Callable[..., None],
+    logger: logging.Logger,
+) -> None:
+    checks = (
+        ("x-wx-source", expected_source),
+        ("x-wx-env", expected_env),
+        ("x-wx-appid", expected_appid),
+    )
+    if not any(expected for _, expected in checks):
+        return
+    wx_headers = payload.get("wx_headers")
+    for header_name, expected in checks:
+        if not expected:
+            continue
+        actual = wx_headers.get(header_name, "") if isinstance(wx_headers, dict) else ""
+        if (
+            not isinstance(actual, str)
+            or not actual
+            or not hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8"))
+        ):
+            log_warning(
+                "relay",
+                "wechat.cloud_header_rejected",
+                f"云托管回调头校验未通过：{header_name}",
+                flow_stage="微信云托管 → 校验拒绝",
+                detail={"reason": "header_mismatch", "header": header_name},
+                also_stdlib=False,
+            )
+            logger.warning(
+                "Relay cloud callback rejected: reason=header_mismatch header=%s",
+                header_name,
+                extra={"_runtime_log_recorded": True},
+            )
+            raise HTTPException(403, "invalid cloud push source")
+
+
+async def receive_cloud_heartbeat(deps: RelayRouteHooks, request: Request) -> Response:
     deps._verify_bearer_token(request, scope="ingest")
     store = deps._require_support_pipeline(request.app).store
     await asyncio.to_thread(store.record_cloud_heartbeat)
-    return Response(status_code=204, headers=deps._HEADERS)
+    return Response(status_code=204, headers=HEADERS)
 
 
 async def receive_forwarded_wechat(
-    deps: RelayRouteDependencies, request: Request, background_tasks: BackgroundTasks
+    deps: RelayRouteHooks, request: Request, background_tasks: BackgroundTasks
 ) -> JSONResponse:
     deps._verify_bearer_token(request, scope="ingest")
-    payload = await deps._read_json_object(request, max_bytes=deps.MAX_WECHAT_ENVELOPE_BYTES)
+    payload = await deps._read_json_object(request, max_bytes=MAX_WECHAT_ENVELOPE_BYTES)
     deps._verify_cloud_headers(payload)
 
     msg_type = payload.get("msg_type")
@@ -82,19 +187,19 @@ async def receive_forwarded_wechat(
             existing = await asyncio.to_thread(pipeline.store.find_inbound_message, payload)
             if existing is not None:
                 log_seq = existing["seq"]
-                deps.log_debug(
+                log_debug(
                     "filter", "filter.duplicate", f"检测到重复消息并跳过处理（seq={log_seq}）",
                     flow_stage="入站 → 重复消息去重", seq=log_seq,
                     batch_id=existing["batch_id"], case_id=existing["staff_case_id"],
                     detail={"category": existing["filter_category"], "reason": existing["filter_reason"],
-                            "reader_hash": deps.mask_reader_id(existing["reader_id"])},
+                            "reader_hash": mask_reader_id(existing["reader_id"])},
                     store=support_store_ref,
                 )
 
     wx_headers = payload.get("wx_headers")
     wx_source = ""
     if isinstance(wx_headers, dict) and isinstance(wx_headers.get("x-wx-source"), str):
-        wx_source = deps._safe_token(wx_headers["x-wx-source"])
+        wx_source = _safe_token(wx_headers["x-wx-source"])
     transport = payload.get("transport") if isinstance(payload.get("transport"), str) else "unknown"
     from_user = payload.get("from_user") if isinstance(payload.get("from_user"), str) else ""
     content_raw = payload.get("content") if isinstance(payload.get("content"), str) else ""
@@ -102,10 +207,10 @@ async def receive_forwarded_wechat(
     raw_msg_id = payload.get("msg_id")
     has_msg_id = bool(isinstance(raw_msg_id, str) and raw_msg_id.strip()) or (type(raw_msg_id) is int)
     wx_header_keys = sorted(str(k) for k in wx_headers.keys()) if isinstance(wx_headers, dict) else []
-    safe_msg_type = deps._safe_token(msg_type) or "unknown"
-    safe_transport = deps._safe_token(transport) or "unknown"
+    safe_msg_type = _safe_token(msg_type) or "unknown"
+    safe_transport = _safe_token(transport) or "unknown"
 
-    deps.log_info(
+    log_info(
         "relay",
         "wechat.inbound",
         f"接收微信回调（seq={log_seq}，type={safe_msg_type}，duplicate={str(duplicate).lower()}）",
@@ -117,27 +222,27 @@ async def receive_forwarded_wechat(
             "duplicate": duplicate,
             "relay_seq": relay_seq,
             "wx_source": wx_source or "-",
-            "reader_hash": deps.mask_reader_id(from_user),
+            "reader_hash": mask_reader_id(from_user),
             "text_len": len(content_raw),
         },
         store=support_store_ref,
         also_stdlib=False,
     )
-    deps.log_debug(
+    log_debug(
         "relay",
         "wechat.inbound.detail",
         f"微信回调元信息详情（seq={log_seq}）",
         seq=log_seq,
         detail={
             "relay_seq": relay_seq,
-            "event": deps._safe_token(event_raw),
+            "event": _safe_token(event_raw),
             "has_msg_id": has_msg_id,
             "wx_header_keys": wx_header_keys,
             "client_ip": client_ip,
         },
         store=support_store_ref,
     )
-    deps._LOGGER.info(
+    LOGGER.info(
         "Relay event accepted: seq=%d relay_seq=%d msg_type=%s transport=%s duplicate=%s wx_source=%s",
         log_seq,
         relay_seq,
@@ -148,8 +253,8 @@ async def receive_forwarded_wechat(
         extra={"_runtime_log_recorded": True},
     )
 
-    if not duplicate and msg_type == "text" and deps._DIRECT_ECHO_TEXT and from_user:
-        background_tasks.add_task(deps._run_direct_echo, log_seq, from_user, deps._DIRECT_ECHO_TEXT)
+    if not duplicate and msg_type == "text" and deps.direct_echo_text() and from_user:
+        background_tasks.add_task(deps._run_direct_echo, log_seq, from_user, deps.direct_echo_text())
 
     response_payload: dict[str, Any] = {
         "ok": True,
@@ -157,28 +262,28 @@ async def receive_forwarded_wechat(
         "duplicate": duplicate,
         "seq": relay_seq,
     }
-    if not duplicate and msg_type == "text" and deps._CLOUD_ECHO_TEXT:
-        response_payload["cloud_test_reply"] = deps._CLOUD_ECHO_TEXT
-    return JSONResponse(response_payload, headers=deps._HEADERS)
+    if not duplicate and msg_type == "text" and deps.cloud_echo_text():
+        response_payload["cloud_test_reply"] = deps.cloud_echo_text()
+    return JSONResponse(response_payload, headers=HEADERS)
 
 
 async def list_forwarded_events(
-    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=20, ge=1, le=100)
+    deps: RelayRouteHooks, request: Request, limit: int = Query(default=20, ge=1, le=100)
 ) -> JSONResponse:
     deps._verify_bearer_token(request, scope="admin")
     store = deps._get_store(request.app)
     events = await asyncio.to_thread(store.recent_events, limit=limit)
-    return JSONResponse({"count": len(events), "events": events}, headers=deps._HEADERS)
+    return JSONResponse({"count": len(events), "events": events}, headers=HEADERS)
 
 
-async def send_test_reply(deps: RelayRouteDependencies, request: Request) -> JSONResponse:
+async def send_test_reply(deps: RelayRouteHooks, request: Request) -> JSONResponse:
     deps._verify_bearer_token(request, scope="admin")
     payload = await deps._read_json_object(request)
 
     text = payload.get("text")
     if not isinstance(text, str) or not text.strip():
         raise HTTPException(422, "text must be a non-empty string")
-    if len(text) > deps.MAX_TEST_REPLY_CHARS:
+    if len(text) > MAX_TEST_REPLY_CHARS:
         raise HTTPException(413, "text is too long")
 
     seq = payload.get("seq")
@@ -196,40 +301,40 @@ async def send_test_reply(deps: RelayRouteDependencies, request: Request) -> JSO
         resolved_seq = seq
     elif isinstance(to_user, str) and to_user.strip():
         target_user = to_user.strip()
-        if len(target_user) > deps.MAX_USER_ID_CHARS:
-            raise HTTPException(422, f"to_user must be at most {deps.MAX_USER_ID_CHARS} characters")
+        if len(target_user) > MAX_USER_ID_CHARS:
+            raise HTTPException(422, f"to_user must be at most {MAX_USER_ID_CHARS} characters")
     else:
         raise HTTPException(422, "either seq or to_user is required")
 
     pipeline = deps._get_support_pipeline(request.app)
     support_store_ref = pipeline.store if pipeline is not None else None
     try:
-        result = await asyncio.to_thread(deps._DIRECT_CLIENT.send_text, target_user, text)
+        result = await asyncio.to_thread(deps.send_text, target_user, text)
     except WeChatCredentialsMissingError:
-        deps.log_error(
+        log_error(
             "outbound",
             "send_test.credentials_missing",
             "测试发送失败：微信直连凭据未配置",
             flow_stage="测试发送 → 凭据缺失",
             seq=resolved_seq,
-            detail={"reader_hash": deps.mask_reader_id(target_user), "text_len": len(text)},
+            detail={"reader_hash": mask_reader_id(target_user), "text_len": len(text)},
             store=support_store_ref,
             also_stdlib=False,
         )
         raise HTTPException(503, "WeChat API credentials are not configured") from None
     except WeChatTransportError as exc:
         reason = str(exc) or "transport_error"
-        deps.log_error(
+        log_error(
             "outbound",
             "send_test.transport_error",
             f"测试发送传输异常：{reason}",
             flow_stage="测试发送 → 传输异常",
             seq=resolved_seq,
-            detail={"reason": reason, "reader_hash": deps.mask_reader_id(target_user), "text_len": len(text)},
+            detail={"reason": reason, "reader_hash": mask_reader_id(target_user), "text_len": len(text)},
             store=support_store_ref,
             also_stdlib=False,
         )
-        deps._LOGGER.warning(
+        LOGGER.warning(
             "Relay send-test transport error: seq=%s reason=%s",
             resolved_seq if resolved_seq is not None else "-",
             reason,
@@ -238,7 +343,7 @@ async def send_test_reply(deps: RelayRouteDependencies, request: Request) -> JSO
         raise HTTPException(502, {"code": "wechat_api_transport_error", "reason": str(exc)}) from None
 
     if result["ok"]:
-        deps.log_info(
+        log_info(
             "outbound",
             "send_test.sent",
             "手动测试发送微信消息成功",
@@ -249,14 +354,14 @@ async def send_test_reply(deps: RelayRouteDependencies, request: Request) -> JSO
                 "ok": True,
                 "errcode": result["errcode"],
                 "mode": result.get("mode", "direct_https"),
-                "reader_hash": deps.mask_reader_id(target_user),
+                "reader_hash": mask_reader_id(target_user),
                 "text_len": len(text),
             },
             store=support_store_ref,
             also_stdlib=False,
         )
     else:
-        deps.log_warning(
+        log_warning(
             "outbound",
             "send_test.rejected",
             f"手动测试发送被微信接口拒收（errcode={result['errcode']}）",
@@ -266,15 +371,15 @@ async def send_test_reply(deps: RelayRouteDependencies, request: Request) -> JSO
             detail={
                 "ok": False,
                 "errcode": result["errcode"],
-                "reason": deps.wechat_delivery_reason(ok=False, errcode=result["errcode"]),
+                "reason": wechat_delivery_reason(ok=False, errcode=result["errcode"]),
                 "mode": result.get("mode", "direct_https"),
-                "reader_hash": deps.mask_reader_id(target_user),
+                "reader_hash": mask_reader_id(target_user),
                 "text_len": len(text),
             },
             store=support_store_ref,
             also_stdlib=False,
         )
-    deps._LOGGER.info(
+    LOGGER.info(
         "Relay send-test finished: seq=%s ok=%s errcode=%d duration_ms=%d",
         resolved_seq if resolved_seq is not None else "-",
         str(result["ok"]).lower(),
@@ -282,10 +387,10 @@ async def send_test_reply(deps: RelayRouteDependencies, request: Request) -> JSO
         result["duration_ms"],
         extra={"_runtime_log_recorded": True},
     )
-    return JSONResponse({"seq": resolved_seq, **result}, headers=deps._HEADERS)
+    return JSONResponse({"seq": resolved_seq, **result}, headers=HEADERS)
 
 
-async def support_overview(deps: RelayRouteDependencies, request: Request) -> JSONResponse:
+async def support_overview(deps: RelayRouteHooks, request: Request) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     responder = getattr(request.app.state, "support_responder", None)
     active_readers, metrics = await asyncio.to_thread(
@@ -305,12 +410,12 @@ async def support_overview(deps: RelayRouteDependencies, request: Request) -> JS
             "tier2_ready": bool(responder is not None and responder.knowledge_responder is not None),
             **metrics,
         },
-        headers=deps._HEADERS,
+        headers=HEADERS,
     )
 
 
 async def list_support_allowlist(
-    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=200, ge=1, le=200)
+    deps: RelayRouteHooks, request: Request, limit: int = Query(default=200, ge=1, le=200)
 ) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     entries = await asyncio.to_thread(pipeline.store.list_allowlist, limit=limit)
@@ -323,11 +428,11 @@ async def list_support_allowlist(
             "gray_enroll_enabled": bool(pipeline.gray_enroll_keyword),
             "entries": entries,
         },
-        headers=deps._HEADERS,
+        headers=HEADERS,
     )
 
 
-async def remove_support_allowlist(deps: RelayRouteDependencies, request: Request) -> JSONResponse:
+async def remove_support_allowlist(deps: RelayRouteHooks, request: Request) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     payload = await deps._read_json_object(request)
     reader_id = payload.get("reader_id")
@@ -338,47 +443,47 @@ async def remove_support_allowlist(deps: RelayRouteDependencies, request: Reques
     removed = await asyncio.to_thread(
         pipeline.store.remove_allowlist, reader_id.strip(), account_id=account_id
     )
-    return JSONResponse({"removed": removed}, headers=deps._HEADERS)
+    return JSONResponse({"removed": removed}, headers=HEADERS)
 
 
-async def clear_support_allowlist(deps: RelayRouteDependencies, request: Request) -> JSONResponse:
+async def clear_support_allowlist(deps: RelayRouteHooks, request: Request) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     removed = await asyncio.to_thread(pipeline.store.clear_allowlist)
-    return JSONResponse({"removed": removed}, headers=deps._HEADERS)
+    return JSONResponse({"removed": removed}, headers=HEADERS)
 
 
 async def list_support_events(
-    deps: RelayRouteDependencies,
+    deps: RelayRouteHooks,
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
     category: str | None = Query(default=None),
 ) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     events = await asyncio.to_thread(pipeline.store.list_events, limit=limit, category=category)
-    return JSONResponse({"count": len(events), "events": events}, headers=deps._HEADERS)
+    return JSONResponse({"count": len(events), "events": events}, headers=HEADERS)
 
 
 async def list_support_batches(
-    deps: RelayRouteDependencies,
+    deps: RelayRouteHooks,
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
     status: str | None = Query(default=None),
 ) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     batches = await asyncio.to_thread(pipeline.store.list_batches, limit=limit, status=status)
-    return JSONResponse({"count": len(batches), "batches": batches}, headers=deps._HEADERS)
+    return JSONResponse({"count": len(batches), "batches": batches}, headers=HEADERS)
 
 
 async def list_support_feedbacks(
-    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=20, ge=1, le=200)
+    deps: RelayRouteHooks, request: Request, limit: int = Query(default=20, ge=1, le=200)
 ) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     feedbacks = await asyncio.to_thread(pipeline.store.list_feedbacks, limit=limit)
-    return JSONResponse({"count": len(feedbacks), "feedbacks": feedbacks}, headers=deps._HEADERS)
+    return JSONResponse({"count": len(feedbacks), "feedbacks": feedbacks}, headers=HEADERS)
 
 
 async def list_support_cases(
-    deps: RelayRouteDependencies,
+    deps: RelayRouteHooks,
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
     status: str | None = Query(default=None),
@@ -403,10 +508,10 @@ async def list_support_cases(
     if has_more:
         last = cases[-1]
         next_cursor = f"{last['updated_at_epoch']}:{last['case_id']}"
-    return JSONResponse({"count": len(cases), "cases": cases, "next_cursor": next_cursor}, headers=deps._HEADERS)
+    return JSONResponse({"count": len(cases), "cases": cases, "next_cursor": next_cursor}, headers=HEADERS)
 
 
-async def create_support_case(deps: RelayRouteDependencies, request: Request) -> JSONResponse:
+async def create_support_case(deps: RelayRouteHooks, request: Request) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     payload = await deps._read_json_object(request)
     reader_id = payload.get("reader_id")
@@ -418,22 +523,22 @@ async def create_support_case(deps: RelayRouteDependencies, request: Request) ->
         raise HTTPException(422, "summary must be a non-empty string")
     cleaned_reader_id = reader_id.strip()
     cleaned_summary = summary.strip()
-    if len(cleaned_reader_id) > deps.MAX_USER_ID_CHARS:
-        raise HTTPException(422, f"reader_id must be at most {deps.MAX_USER_ID_CHARS} characters")
-    if len(cleaned_summary) > deps.MAX_CASE_SUMMARY_CHARS:
-        raise HTTPException(422, f"summary must be at most {deps.MAX_CASE_SUMMARY_CHARS} characters")
+    if len(cleaned_reader_id) > MAX_USER_ID_CHARS:
+        raise HTTPException(422, f"reader_id must be at most {MAX_USER_ID_CHARS} characters")
+    if len(cleaned_summary) > MAX_CASE_SUMMARY_CHARS:
+        raise HTTPException(422, f"summary must be at most {MAX_CASE_SUMMARY_CHARS} characters")
     latest_message = (
         payload.get("latest_message").strip()
         if isinstance(payload.get("latest_message"), str)
         else ""
     )
-    if len(latest_message) > deps.MAX_CASE_MESSAGE_CHARS:
+    if len(latest_message) > MAX_CASE_MESSAGE_CHARS:
         raise HTTPException(
-            422, f"latest_message must be at most {deps.MAX_CASE_MESSAGE_CHARS} characters"
+            422, f"latest_message must be at most {MAX_CASE_MESSAGE_CHARS} characters"
         )
     cleaned_account_id = account_id.strip() or "default"
-    if len(cleaned_account_id) > deps.MAX_USER_ID_CHARS:
-        raise HTTPException(422, f"account_id must be at most {deps.MAX_USER_ID_CHARS} characters")
+    if len(cleaned_account_id) > MAX_USER_ID_CHARS:
+        raise HTTPException(422, f"account_id must be at most {MAX_USER_ID_CHARS} characters")
     created = await asyncio.to_thread(
         pipeline.store.create_staff_case,
         account_id=cleaned_account_id,
@@ -441,10 +546,10 @@ async def create_support_case(deps: RelayRouteDependencies, request: Request) ->
         summary=cleaned_summary,
         latest_message=latest_message,
     )
-    return JSONResponse({"case": created.to_dict()}, headers=deps._HEADERS)
+    return JSONResponse({"case": created.to_dict()}, headers=HEADERS)
 
 
-async def close_support_case(deps: RelayRouteDependencies, request: Request, case_id: int) -> JSONResponse:
+async def close_support_case(deps: RelayRouteHooks, request: Request, case_id: int) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     if case_id < 1 or case_id > (2**63 - 1):
         raise HTTPException(404, "staff case not found")
@@ -455,18 +560,18 @@ async def close_support_case(deps: RelayRouteDependencies, request: Request, cas
     )
     if closed is None:
         raise HTTPException(404, "staff case not found")
-    return JSONResponse({"case": closed.to_dict()}, headers=deps._HEADERS)
+    return JSONResponse({"case": closed.to_dict()}, headers=HEADERS)
 
 
 async def list_support_replies(
-    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=20, ge=1, le=200)
+    deps: RelayRouteHooks, request: Request, limit: int = Query(default=20, ge=1, le=200)
 ) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     replies = await asyncio.to_thread(pipeline.store.list_outbound_replies, limit=limit)
-    return JSONResponse({"count": len(replies), "replies": replies}, headers=deps._HEADERS)
+    return JSONResponse({"count": len(replies), "replies": replies}, headers=HEADERS)
 
 
-async def flush_due_support_batches(deps: RelayRouteDependencies, request: Request) -> JSONResponse:
+async def flush_due_support_batches(deps: RelayRouteHooks, request: Request) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     outcomes = await pipeline.flush_due_now()
     return JSONResponse(
@@ -474,11 +579,11 @@ async def flush_due_support_batches(deps: RelayRouteDependencies, request: Reque
             "flushed_count": len(outcomes),
             "outcomes": [item.to_dict() for item in outcomes],
         },
-        headers=deps._HEADERS,
+        headers=HEADERS,
     )
 
 
-async def purge_expired_support_events(deps: RelayRouteDependencies, request: Request) -> JSONResponse:
+async def purge_expired_support_events(deps: RelayRouteHooks, request: Request) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     deleted = await pipeline.purge_expired_now()
     if getattr(pipeline, "on_purge", None) is None:
@@ -486,23 +591,23 @@ async def purge_expired_support_events(deps: RelayRouteDependencies, request: Re
             deps._get_store(request.app).purge_expired, now_epoch=pipeline.store.now(),
         )
         if purged_relay > 0:
-            deps._LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
+            LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
     return JSONResponse(
         {"ok": True, "purged_events": deleted},
-        headers=deps._HEADERS,
+        headers=HEADERS,
     )
 
 
 async def list_support_triage_runs(
-    deps: RelayRouteDependencies, request: Request, limit: int = Query(default=20, ge=1, le=200)
+    deps: RelayRouteHooks, request: Request, limit: int = Query(default=20, ge=1, le=200)
 ) -> JSONResponse:
     pipeline = deps._require_authed_pipeline(request)
     runs = await asyncio.to_thread(pipeline.store.list_triage_runs, limit=limit)
-    return JSONResponse({"count": len(runs), "runs": runs}, headers=deps._HEADERS)
+    return JSONResponse({"count": len(runs), "runs": runs}, headers=HEADERS)
 
 
 async def list_archived_articles(
-    deps: RelayRouteDependencies,
+    deps: RelayRouteHooks,
     request: Request,
     limit: int = Query(default=50, ge=1, le=500),
     include_empty: bool = Query(default=True),
@@ -516,12 +621,12 @@ async def list_archived_articles(
             include_empty=include_empty,
         )
     except ArticleArchiveError:
-        deps._LOGGER.warning("Relay articles list failed: reason=article_manifest_corrupt")
-        raise HTTPException(503, "article manifest corrupt", headers=deps._HEADERS) from None
-    return JSONResponse(result, headers=deps._HEADERS)
+        LOGGER.warning("Relay articles list failed: reason=article_manifest_corrupt")
+        raise HTTPException(503, "article manifest corrupt", headers=HEADERS) from None
+    return JSONResponse(result, headers=HEADERS)
 
 
-async def list_support_presets(deps: RelayRouteDependencies, request: Request) -> JSONResponse:
+async def list_support_presets(deps: RelayRouteHooks, request: Request) -> JSONResponse:
     deps._require_authed_pipeline(request)
     responder = getattr(request.app.state, "support_responder", None)
     presets = (
@@ -537,4 +642,4 @@ async def list_support_presets(deps: RelayRouteDependencies, request: Request) -
         if responder is not None
         else []
     )
-    return JSONResponse({"count": len(presets), "presets": presets}, headers=deps._HEADERS)
+    return JSONResponse({"count": len(presets), "presets": presets}, headers=HEADERS)

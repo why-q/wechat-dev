@@ -1,126 +1,168 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import traceback
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import FastAPI
 
+from support_backend import (
+    ArticleArchiveStore,
+    PresetCatalog,
+    ServiceMonitor,
+    SupportPipeline,
+    SupportResponder,
+    SupportStore,
+)
+from support_backend.asset_restore import recover_asset_restore
+from support_backend.assets_migration import migrate_runtime_assets, resolve_active_presets_dirs
+from support_backend.filter_rules import FilterRuleCatalog
+from support_backend.knowledge import Tier2KnowledgeResponder, recover_tier2_index
+from support_backend.llm_client import UnifiedModelRouter
+from support_backend.media import MediaStore, StaffFeedbackMediaStore, recover_pending_uploads
+from support_backend.model_config import ModelRegistry
+from support_backend.policies import PolicyCatalog
+from support_backend.prompts import PromptCatalog
+from support_backend.rag_pipeline import RagPromotionManager
+from support_backend.relay_client import WeChatDirectClient
+from support_backend.relay_event_store import RelayEventStoreCore
+from support_backend.runtime_logs import (
+    attach_log_store,
+    detach_log_store,
+    format_exception_detail,
+    install_stdlib_log_handler,
+    log_info,
+    log_warning,
+    uninstall_stdlib_log_handler,
+)
+from support_backend.templates import TemplateCatalog
+
+
+LOGGER = logging.getLogger("uvicorn.error")
+
 
 @dataclass(frozen=True)
-class RelayLifecycleDependencies:
+class RelayPathSettings:
     module_file: str
-    ArticleArchiveStore: Any
-    FilterRuleCatalog: Any
-    MediaStore: Any
-    ModelRegistry: Any
-    PolicyCatalog: Any
-    PresetCatalog: Any
-    PromptCatalog: Any
-    RagPromotionManager: Any
-    RelayEventStore: Any
-    ServiceMonitor: Any
-    StaffFeedbackMediaStore: Any
-    SupportPipeline: Any
-    SupportResponder: Any
-    SupportStore: Any
-    TemplateCatalog: Any
-    Tier2KnowledgeResponder: Any
-    UnifiedModelRouter: Any
-    _APP_ID: Any
-    _APP_SECRET: Any
-    _CLOUD_ECHO_TEXT: Any
-    _CLOUD_EXPECTED_APPID: Any
-    _CLOUD_EXPECTED_ENV: Any
-    _CLOUD_EXPECTED_SOURCE: Any
-    _DIRECT_CLIENT: Any
-    _DIRECT_ECHO_TEXT: Any
-    _LOGGER: Any
-    _LOG_PATH: Any
-    _SUPPORT_AUTO_LEARN_ENABLED: Any
-    _SUPPORT_AUTO_REPLY_ENABLED: Any
-    _SUPPORT_CASE_RELATION_MIN_CONFIDENCE: Any
-    _SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS: Any
-    _SUPPORT_CORPUS_DIR_RAW: Any
-    _SUPPORT_DB_PATH_RAW: Any
-    _SUPPORT_GRAY_ENROLL_KEYWORD: Any
-    _SUPPORT_IMMEDIATE_MAX_PREEMPTS: Any
-    _SUPPORT_INDEX_DIR_RAW: Any
-    _SUPPORT_LEARN_AUTO_MIN_CONFIDENCE: Any
-    _SUPPORT_LEARN_AUTO_MIN_READERS: Any
-    _SUPPORT_LOG_DEBUG_RETENTION_DAYS: Any
-    _SUPPORT_LOG_MAX_ROWS: Any
-    _SUPPORT_LOG_RETENTION_DAYS: Any
-    _SUPPORT_LONG_ANSWER_CHARS: Any
-    _SUPPORT_MAX_WAIT_SECONDS: Any
-    _SUPPORT_MERGE_ENABLED: Any
-    _SUPPORT_MONITOR_ENABLED: Any
-    _SUPPORT_MONITOR_INTERVAL_SECONDS: Any
-    _SUPPORT_MONITOR_RETENTION_DAYS: Any
-    _SUPPORT_PRESET_MIN_CONFIDENCE: Any
-    _SUPPORT_QUIET_SECONDS: Any
-    _SUPPORT_RAG_PRESET_SCAN_ENABLED: Any
-    _SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS: Any
-    _SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE: Any
-    _SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE: Any
-    _SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE: Any
-    _SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE: Any
-    _SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE: Any
-    _SUPPORT_TIER2_ENABLED: Any
-    _SUPPORT_TIER2_MIN_SCORE: Any
-    _SUPPORT_TIER2_TOP_K: Any
-    _build_support_pipeline_kwargs: Any
-    _build_support_store_kwargs: Any
-    _clear_application_state: Any
-    _effective_admin_token: Any
-    _effective_ingest_token: Any
-    _resolve_articles_dir: Any
-    _resolve_media_dir: Any
-    _resolve_staff_feedback_media_dir: Any
-    attach_log_store: Any
-    detach_log_store: Any
-    format_exception_detail: Any
-    install_stdlib_log_handler: Any
-    log_info: Any
-    log_warning: Any
-    migrate_runtime_assets: Any
-    recover_asset_restore: Any
-    recover_pending_uploads: Any
-    recover_tier2_index: Any
-    resolve_active_presets_dirs: Any
-    uninstall_stdlib_log_handler: Any
+    log_path: Path
+    support_db_path_raw: str
+    corpus_dir_raw: str
+    index_dir_raw: str
 
+
+@dataclass(frozen=True)
+class RelaySupportSettings:
+    auto_learn_enabled: bool
+    auto_reply_enabled: bool
+    case_relation_min_confidence: float
+    closed_reopen_window_seconds: float
+    gray_enroll_keyword: str
+    immediate_max_preempts: int | None
+    learn_auto_min_confidence: float
+    learn_auto_min_readers: int
+    log_debug_retention_days: int
+    log_max_rows: int
+    log_retention_days: int
+    long_answer_chars: int
+    max_wait_seconds: float
+    merge_enabled: bool
+    monitor_enabled: bool
+    monitor_interval_seconds: float
+    monitor_retention_days: int
+    preset_min_confidence: float
+    quiet_seconds: float
+    rag_preset_scan_enabled: bool
+    replied_continuity_window_seconds: float
+    route_clarify_min_confidence: float
+    route_direct_min_confidence: float
+    route_emergency_min_confidence: float
+    route_feedback_min_confidence: float
+    route_preset_min_confidence: float
+    tier2_enabled: bool
+    tier2_min_score: float
+    tier2_top_k: int
+
+
+@dataclass(frozen=True)
+class RelayLifecycleFlags:
+    auth_configured: bool
+    direct_credentials_configured: bool
+    cloud_header_checks: bool
+    direct_echo_enabled: bool
+    cloud_echo_enabled: bool
+
+
+@dataclass(frozen=True)
+class RelayLifecycleSettings:
+    paths: RelayPathSettings
+    support: RelaySupportSettings
+    flags: RelayLifecycleFlags
+
+
+@dataclass(frozen=True)
+class RelayLifecycleHooks:
+    relay_event_store_cls: type[RelayEventStoreCore]
+    direct_client: WeChatDirectClient = field(repr=False)
+    build_support_pipeline_kwargs: Callable[..., dict[str, Any]]
+    build_support_store_kwargs: Callable[..., dict[str, Any]]
+    resolve_articles_dir: Callable[[Path | None], Path]
+    resolve_media_dir: Callable[[Path | None], Path]
+    resolve_staff_feedback_media_dir: Callable[[Path | None], Path]
+
+
+def clear_application_state(application: FastAPI) -> None:
+    application.state.service_monitor = None
+    application.state.support_responder = None
+    application.state.support_pipeline = None
+    application.state.model_router = None
+    application.state.model_registry = None
+    application.state.article_store = None
+    application.state.media_store = None
+    application.state.relay_store = None
+    application.state.rag_promotion_manager = None
+    application.state.eval_workspace = None
+    application.state.eval_dir = None
+    application.state.templates_dir = None
+    application.state.filters_dir = None
+    application.state.prompts_dir = None
+    application.state.policies_dir = None
+    application.state.seed_assets_dir = None
 
 
 @asynccontextmanager
-async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
-    if not deps._effective_ingest_token() and not deps._effective_admin_token():
+async def lifespan(
+    application: FastAPI,
+    settings: RelayLifecycleSettings,
+    hooks: RelayLifecycleHooks,
+):
+    if not settings.flags.auth_configured:
         raise RuntimeError(
             "RELAY_AUTH_TOKEN (or RELAY_INGEST_TOKEN / RELAY_ADMIN_TOKEN) must be set before starting the relay receiver"
         )
-    support_store: deps.SupportStore | None = None
-    pipeline: deps.SupportPipeline | None = None
-    service_monitor: deps.ServiceMonitor | None = None
+    support_store: SupportStore | None = None
+    pipeline: SupportPipeline | None = None
+    service_monitor: ServiceMonitor | None = None
     try:
         db_path = (
-            Path(deps._SUPPORT_DB_PATH_RAW)
-            if deps._SUPPORT_DB_PATH_RAW
-            else (deps._LOG_PATH.parent / "library-support.db")
+            Path(settings.paths.support_db_path_raw)
+            if settings.paths.support_db_path_raw
+            else (settings.paths.log_path.parent / "library-support.db")
         )
-        media_store = deps.MediaStore(deps._resolve_media_dir(db_path))
+        media_store = MediaStore(hooks.resolve_media_dir(db_path))
         application.state.media_store = media_store
-        staff_feedback_media_store = deps.StaffFeedbackMediaStore(
-            deps._resolve_staff_feedback_media_dir(db_path)
+        staff_feedback_media_store = StaffFeedbackMediaStore(
+            hooks.resolve_staff_feedback_media_dir(db_path)
         )
         application.state.staff_feedback_media_store = staff_feedback_media_store
-        max_wait_seconds = max(deps._SUPPORT_MAX_WAIT_SECONDS, deps._SUPPORT_QUIET_SECONDS)
-        support_store = deps.SupportStore(
+        max_wait_seconds = max(settings.support.max_wait_seconds, settings.support.quiet_seconds)
+        support_store = SupportStore(
             db_path,
-            **deps._build_support_store_kwargs(
+            **hooks.build_support_store_kwargs(
                 max_wait_seconds=max_wait_seconds,
                 media_store=media_store,
                 staff_feedback_media_store=staff_feedback_media_store,
@@ -140,21 +182,21 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
 
         for root, load_names in ((reader_root, reader_names), (feedback_root, feedback_names)):
             try:
-                await asyncio.to_thread(deps.recover_pending_uploads, root, shared_names if shared_root else load_names)
+                await asyncio.to_thread(recover_pending_uploads, root, shared_names if shared_root else load_names)
             except OSError as exc:
-                deps.log_warning(
+                log_warning(
                     "storage", "media.upload_recovery_failed",
                     "未完成的附件上传清理失败，将在下次启动重试",
                     detail={"errno": exc.errno}, store=support_store,
                 )
         relay_store = await asyncio.to_thread(
-            deps.RelayEventStore, deps._LOG_PATH, recover_epoch=recover_epoch,
+            hooks.relay_event_store_cls, settings.paths.log_path, recover_epoch=recover_epoch,
             restore_epoch=support_store.maintenance_epoch,
         )
         application.state.relay_store = relay_store
-        deps.attach_log_store(support_store)
-        deps.install_stdlib_log_handler()
-        corpus_dir = Path(deps._SUPPORT_CORPUS_DIR_RAW)
+        attach_log_store(support_store)
+        install_stdlib_log_handler()
+        corpus_dir = Path(settings.paths.corpus_dir_raw)
         dynamic_corpus_raw = os.environ.get("SUPPORT_DYNAMIC_CORPUS_DIR", "").strip()
         dynamic_corpus_dir = (
             Path(dynamic_corpus_raw)
@@ -201,7 +243,7 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
         seed_assets_dir = (
             Path(seed_assets_raw)
             if seed_assets_raw
-            else (Path(deps.module_file).resolve().parent / "data" / "seed-assets")
+            else (Path(settings.paths.module_file).resolve().parent / "data" / "seed-assets")
         )
         eval_dir_raw = os.environ.get("SUPPORT_EVAL_DIR", "").strip()
         eval_dir = (
@@ -210,7 +252,7 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
             else (db_path.parent / "eval")
         )
         await asyncio.to_thread(
-            deps.recover_asset_restore, db_path, support_store.maintenance_epoch, {
+            recover_asset_restore, db_path, support_store.maintenance_epoch, {
                 "corpus": dynamic_corpus_dir,
                 "presets": dynamic_presets_dir,
                 "templates": templates_dir,
@@ -222,7 +264,7 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
         )
 
         try:
-            migration_report = deps.migrate_runtime_assets(
+            migration_report = migrate_runtime_assets(
                 runtime_root=db_path.parent,
                 static_corpus_dir=corpus_dir,
                 dynamic_corpus_dir=dynamic_corpus_dir,
@@ -239,7 +281,7 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
             for category, info in migration_report["categories"].items():
                 errors = info["errors"]
                 if errors:
-                    deps.log_warning(
+                    log_warning(
                         "system",
                         "assets.migration_failed",
                         f"运行时资产迁移不完整（{category}，{len(errors)} 个文件失败）",
@@ -254,7 +296,7 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
                 elif info["seeded_now"]:
                     seeded_now.append(category)
             if seeded_now:
-                deps.log_info(
+                log_info(
                     "system",
                     "assets.migrated",
                     f"运行时动态资产初始化完成（seeded={','.join(seeded_now)}）",
@@ -264,38 +306,38 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
                     also_stdlib=False,
                 )
         except Exception as exc:
-            deps.log_warning(
+            log_warning(
                 "system",
                 "assets.migration_failed",
                 f"运行时动态资产迁移跳过（{type(exc).__name__}）",
                 flow_stage="系统启动 → 动态资产迁移异常",
-                detail=deps.format_exception_detail(exc),
+                detail=format_exception_detail(exc),
                 store=support_store,
                 also_stdlib=False,
             )
-            deps._LOGGER.warning(
+            LOGGER.warning(
                 "Runtime asset migration skipped: reason=%s",
                 type(exc).__name__,
                 extra={"_runtime_log_recorded": True},
             )
 
-        active_static_presets, active_dynamic_presets = deps.resolve_active_presets_dirs(
+        active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
             corpus_dir, dynamic_presets_dir
         )
-        preset_catalog = deps.PresetCatalog.from_corpus_dirs(
+        preset_catalog = PresetCatalog.from_corpus_dirs(
             active_static_presets, active_dynamic_presets
         )
         try:
             fallback_template_overrides = support_store.get_builtin_template_overrides()
         except Exception:
             fallback_template_overrides = {}
-        template_catalog = deps.TemplateCatalog.from_dir(
+        template_catalog = TemplateCatalog.from_dir(
             templates_dir,
             fallback_overrides=fallback_template_overrides,
         )
-        filter_rule_catalog = deps.FilterRuleCatalog.from_dir(filters_dir)
-        prompt_catalog = deps.PromptCatalog.from_dir(prompts_dir)
-        policy_catalog = deps.PolicyCatalog.from_dir(policies_dir)
+        filter_rule_catalog = FilterRuleCatalog.from_dir(filters_dir)
+        prompt_catalog = PromptCatalog.from_dir(prompts_dir)
+        policy_catalog = PolicyCatalog.from_dir(policies_dir)
 
         models_config_raw = os.environ.get("SUPPORT_MODELS_CONFIG_PATH", "").strip()
         models_config_path = (
@@ -303,30 +345,30 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
             if models_config_raw
             else (db_path.parent / "models.json")
         )
-        model_registry = deps.ModelRegistry(models_config_path)
-        model_router = deps.UnifiedModelRouter(model_registry)
+        model_registry = ModelRegistry(models_config_path)
+        model_router = UnifiedModelRouter(model_registry)
         application.state.model_registry = model_registry
         application.state.model_router = model_router
 
-        knowledge_responder: deps.Tier2KnowledgeResponder | None = None
-        baseline_index_dir = Path(deps._SUPPORT_INDEX_DIR_RAW)
+        knowledge_responder: Tier2KnowledgeResponder | None = None
+        baseline_index_dir = Path(settings.paths.index_dir_raw)
         try:
-            deps.recover_tier2_index(runtime_index_dir, allow_legacy_backup=True)
-            deps.recover_tier2_index(baseline_index_dir)
+            recover_tier2_index(runtime_index_dir, allow_legacy_backup=True)
+            recover_tier2_index(baseline_index_dir)
         except OSError as exc:
-            deps._LOGGER.warning("Tier 2 index recovery failed: reason=%s", type(exc).__name__)
+            LOGGER.warning("Tier 2 index recovery failed: reason=%s", type(exc).__name__)
         index_dir = (
             runtime_index_dir
             if (runtime_index_dir / "docstore.json").is_file()
             else baseline_index_dir
         )
-        if deps._SUPPORT_TIER2_ENABLED and index_dir.is_dir() and any(index_dir.iterdir()):
+        if settings.support.tier2_enabled and index_dir.is_dir() and any(index_dir.iterdir()):
             try:
-                knowledge_responder = deps.Tier2KnowledgeResponder(
+                knowledge_responder = Tier2KnowledgeResponder(
                     index_dir=index_dir,
-                    top_k=deps._SUPPORT_TIER2_TOP_K,
-                    min_score=deps._SUPPORT_TIER2_MIN_SCORE,
-                    long_threshold=deps._SUPPORT_LONG_ANSWER_CHARS,
+                    top_k=settings.support.tier2_top_k,
+                    min_score=settings.support.tier2_min_score,
+                    long_threshold=settings.support.long_answer_chars,
                     model_router=model_router,
                     prompt_catalog_getter=lambda: prompt_catalog,
                     policy_catalog_getter=lambda: policy_catalog,
@@ -335,7 +377,7 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
                 frames = traceback.extract_tb(exc.__traceback__)
                 loc = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "-"
                 reason = getattr(exc, "code", type(exc).__name__)
-                deps.log_warning(
+                log_warning(
                     "tier2",
                     "tier2.init_skipped",
                     f"Tier 2 知识库初始化跳过（reason={reason}）",
@@ -344,32 +386,32 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
                     store=support_store,
                     also_stdlib=False,
                 )
-                deps._LOGGER.warning(
+                LOGGER.warning(
                     "Tier 2 knowledge initialization skipped: reason=%s loc=%s",
                     reason,
                     loc,
                     extra={"_runtime_log_recorded": True},
                 )
 
-        responder = deps.SupportResponder(
+        responder = SupportResponder(
             store=support_store,
             preset_catalog=preset_catalog,
             decision_client=None,
             model_router=model_router,
             knowledge_responder=knowledge_responder,
             clarify_generator=knowledge_responder.generate_clarify_question if knowledge_responder is not None else None,
-            preset_min_confidence=deps._SUPPORT_PRESET_MIN_CONFIDENCE,
-            case_relation_min_confidence=deps._SUPPORT_CASE_RELATION_MIN_CONFIDENCE,
-            route_direct_min_confidence=deps._SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE,
-            route_feedback_min_confidence=deps._SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE,
-            route_preset_min_confidence=deps._SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE,
-            route_clarify_min_confidence=deps._SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE,
-            route_emergency_min_confidence=deps._SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE,
-            replied_continuity_window_seconds=deps._SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS,
-            closed_reopen_window_seconds=deps._SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS,
-            tier2_top_k=deps._SUPPORT_TIER2_TOP_K,
-            tier2_min_score=deps._SUPPORT_TIER2_MIN_SCORE,
-            tier2_long_threshold=deps._SUPPORT_LONG_ANSWER_CHARS,
+            preset_min_confidence=settings.support.preset_min_confidence,
+            case_relation_min_confidence=settings.support.case_relation_min_confidence,
+            route_direct_min_confidence=settings.support.route_direct_min_confidence,
+            route_feedback_min_confidence=settings.support.route_feedback_min_confidence,
+            route_preset_min_confidence=settings.support.route_preset_min_confidence,
+            route_clarify_min_confidence=settings.support.route_clarify_min_confidence,
+            route_emergency_min_confidence=settings.support.route_emergency_min_confidence,
+            replied_continuity_window_seconds=settings.support.replied_continuity_window_seconds,
+            closed_reopen_window_seconds=settings.support.closed_reopen_window_seconds,
+            tier2_top_k=settings.support.tier2_top_k,
+            tier2_min_score=settings.support.tier2_min_score,
+            tier2_long_threshold=settings.support.long_answer_chars,
             corpus_dir=corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,
             dynamic_presets_dir=dynamic_presets_dir,
@@ -383,13 +425,13 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
             prompt_catalog=prompt_catalog,
             policy_catalog=policy_catalog,
             runtime_index_dir=runtime_index_dir,
-            baseline_index_dir=baseline_index_dir if deps._SUPPORT_INDEX_DIR_RAW else None,
-            tier2_enabled=deps._SUPPORT_TIER2_ENABLED,
-            auto_learn_enabled=deps._SUPPORT_AUTO_LEARN_ENABLED,
-            learn_auto_min_confidence=deps._SUPPORT_LEARN_AUTO_MIN_CONFIDENCE,
-            learn_auto_min_readers=deps._SUPPORT_LEARN_AUTO_MIN_READERS,
-            gray_enroll_keyword=deps._SUPPORT_GRAY_ENROLL_KEYWORD,
-            rag_preset_scan_enabled=deps._SUPPORT_RAG_PRESET_SCAN_ENABLED,
+            baseline_index_dir=baseline_index_dir if settings.paths.index_dir_raw else None,
+            tier2_enabled=settings.support.tier2_enabled,
+            auto_learn_enabled=settings.support.auto_learn_enabled,
+            learn_auto_min_confidence=settings.support.learn_auto_min_confidence,
+            learn_auto_min_readers=settings.support.learn_auto_min_readers,
+            gray_enroll_keyword=settings.support.gray_enroll_keyword,
+            rag_preset_scan_enabled=settings.support.rag_preset_scan_enabled,
         )
 
         support_store.set_filter_rules_getter(responder.get_filter_rule_catalog)
@@ -405,13 +447,13 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
                     relay_store.purge_expired, now_epoch=support_store.now(),
                 )
                 if purged_relay > 0:
-                    deps._LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
+                    LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
             except Exception as exc:
-                deps._LOGGER.warning("Relay event log compaction failed: reason=%s", type(exc).__name__)
+                LOGGER.warning("Relay event log compaction failed: reason=%s", type(exc).__name__)
 
-        pipeline = deps.SupportPipeline(
+        pipeline = SupportPipeline(
             support_store,
-            **deps._build_support_pipeline_kwargs(
+            **hooks.build_support_pipeline_kwargs(
                 triage_fn=responder.triage,
                 on_purge=_compact_relay_log,
             ),
@@ -421,12 +463,12 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
         )
         application.state.support_responder = responder
         application.state.support_pipeline = pipeline
-        articles_dir = deps._resolve_articles_dir(db_path)
-        application.state.article_store = deps.ArticleArchiveStore(
+        articles_dir = hooks.resolve_articles_dir(db_path)
+        application.state.article_store = ArticleArchiveStore(
             articles_dir,
             policy_catalog_getter=responder.get_policy_catalog,
         )
-        application.state.rag_promotion_manager = deps.RagPromotionManager(
+        application.state.rag_promotion_manager = RagPromotionManager(
             corpus_dir=corpus_dir,
             dynamic_corpus_dir=dynamic_corpus_dir,
             runtime_index_dir=runtime_index_dir,
@@ -434,24 +476,24 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
             reload_index_fn=responder.reload_knowledge_index,
             db_path=db_path,
         )
-        if deps._SUPPORT_TIER2_ENABLED:
+        if settings.support.tier2_enabled:
             application.state.rag_promotion_manager.resume_pending_index_rebuild()
         application.state.eval_dir = eval_dir
-        service_monitor = deps.ServiceMonitor(
+        service_monitor = ServiceMonitor(
             support_store,
             pipeline=pipeline,
             responder=responder,
             model_registry=model_registry,
             index_dir=index_dir,
-            relay_log_path=deps._LOG_PATH,
+            relay_log_path=settings.paths.log_path,
             wechat_token_getter=(
-                (lambda force_refresh=False: deps._DIRECT_CLIENT._get_access_token(force_refresh=force_refresh))
-                if (deps._APP_ID and deps._APP_SECRET)
+                (lambda force_refresh=False: hooks.direct_client._get_access_token(force_refresh=force_refresh))
+                if (settings.flags.direct_credentials_configured)
                 else None
             ),
-            interval_seconds=deps._SUPPORT_MONITOR_INTERVAL_SECONDS,
-            retention_days=deps._SUPPORT_MONITOR_RETENTION_DAYS,
-            enabled=deps._SUPPORT_MONITOR_ENABLED,
+            interval_seconds=settings.support.monitor_interval_seconds,
+            retention_days=settings.support.monitor_retention_days,
+            enabled=settings.support.monitor_enabled,
         )
         application.state.service_monitor = service_monitor
         await asyncio.to_thread(relay_store.recover_pending, pipeline)
@@ -460,66 +502,66 @@ async def lifespan(application: FastAPI, deps: RelayLifecycleDependencies):
         effective_allowlist_count = len(
             support_store.active_static_readers(pipeline.auto_reply_allowlist) | support_store.allowlist_reader_ids()
         )
-        deps.log_info(
+        log_info(
             "system",
             "system.ready",
             f"中继与客服后端服务就绪（presets={len(preset_catalog.presets)}，decision={responder.has_decision_router}，tier2={knowledge_responder is not None}）",
             flow_stage="系统启动 → 服务就绪",
             detail={
-                "merge_enabled": deps._SUPPORT_MERGE_ENABLED,
-                "max_preempts": deps._SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+                "merge_enabled": settings.support.merge_enabled,
+                "max_preempts": settings.support.immediate_max_preempts,
                 "presets": len(preset_catalog.presets),
                 "decision_ready": responder.has_decision_router,
                 "tier2_ready": knowledge_responder is not None,
-                "has_direct_creds": bool(deps._APP_ID and deps._APP_SECRET),
-                "auto_reply": deps._SUPPORT_AUTO_REPLY_ENABLED,
+                "has_direct_creds": bool(settings.flags.direct_credentials_configured),
+                "auto_reply": settings.support.auto_reply_enabled,
                 "allowlist_count": effective_allowlist_count,
                 "gray_enroll": bool(pipeline.gray_enroll_keyword),
-                "monitor_enabled": deps._SUPPORT_MONITOR_ENABLED,
-                "monitor_interval_s": deps._SUPPORT_MONITOR_INTERVAL_SECONDS,
-                "cloud_header_checks": bool(deps._CLOUD_EXPECTED_SOURCE or deps._CLOUD_EXPECTED_ENV or deps._CLOUD_EXPECTED_APPID),
-                "log_retention_days": deps._SUPPORT_LOG_RETENTION_DAYS,
-                "log_debug_retention_days": deps._SUPPORT_LOG_DEBUG_RETENTION_DAYS,
-                "log_max_rows": deps._SUPPORT_LOG_MAX_ROWS,
+                "monitor_enabled": settings.support.monitor_enabled,
+                "monitor_interval_s": settings.support.monitor_interval_seconds,
+                "cloud_header_checks": bool(settings.flags.cloud_header_checks),
+                "log_retention_days": settings.support.log_retention_days,
+                "log_debug_retention_days": settings.support.log_debug_retention_days,
+                "log_max_rows": settings.support.log_max_rows,
             },
             store=support_store,
             also_stdlib=False,
         )
-        deps._LOGGER.info(
+        LOGGER.info(
             "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%s presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s monitor_enabled=%s monitor_interval=%.0fs cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
-            deps._LOG_PATH,
+            settings.paths.log_path,
             db_path,
             articles_dir,
-            str(deps._SUPPORT_MERGE_ENABLED).lower(),
-            deps._SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+            str(settings.support.merge_enabled).lower(),
+            settings.support.immediate_max_preempts,
             len(preset_catalog.presets),
             str(responder.has_decision_router).lower(),
             str(knowledge_responder is not None).lower(),
-            str(bool(deps._APP_ID and deps._APP_SECRET)).lower(),
-            str(deps._SUPPORT_AUTO_REPLY_ENABLED).lower(),
+            str(bool(settings.flags.direct_credentials_configured)).lower(),
+            str(settings.support.auto_reply_enabled).lower(),
             effective_allowlist_count,
             str(bool(pipeline.gray_enroll_keyword)).lower(),
-            str(deps._SUPPORT_MONITOR_ENABLED).lower(),
-            deps._SUPPORT_MONITOR_INTERVAL_SECONDS,
-            str(bool(deps._CLOUD_EXPECTED_SOURCE or deps._CLOUD_EXPECTED_ENV or deps._CLOUD_EXPECTED_APPID)).lower(),
-            str(bool(deps._DIRECT_ECHO_TEXT)).lower(),
-            str(bool(deps._CLOUD_ECHO_TEXT)).lower(),
+            str(settings.support.monitor_enabled).lower(),
+            settings.support.monitor_interval_seconds,
+            str(bool(settings.flags.cloud_header_checks)).lower(),
+            str(bool(settings.flags.direct_echo_enabled)).lower(),
+            str(bool(settings.flags.cloud_echo_enabled)).lower(),
             extra={"_runtime_log_recorded": True},
         )
         yield
     finally:
         async with AsyncExitStack() as cleanup:
-            cleanup.callback(deps._clear_application_state, application)
+            cleanup.callback(clear_application_state, application)
             if support_store is not None:
                 cleanup.callback(support_store.close)
-                cleanup.callback(deps.detach_log_store, support_store)
-                cleanup.callback(deps.uninstall_stdlib_log_handler)
+                cleanup.callback(detach_log_store, support_store)
+                cleanup.callback(uninstall_stdlib_log_handler)
             if pipeline is not None:
                 cleanup.push_async_callback(pipeline.stop)
             if service_monitor is not None:
                 cleanup.push_async_callback(service_monitor.stop)
             if support_store is not None:
-                deps.log_info(
+                log_info(
                     "system",
                     "system.shutdown",
                     "中继与客服后端服务正在停止",

@@ -2,52 +2,33 @@ from __future__ import annotations
 
 import hmac
 import inspect
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 
-@dataclass(frozen=True)
-class RelayRuntimeDependencies:
-    ArticleArchiveStore: Any
-    RelayEventStore: Any
-    SupportPipeline: Any
-    SupportStore: Any
-    _ADMIN_TOKEN: Any
-    _AUTH_TOKEN: Any
-    _DIRECT_CLIENT: Any
-    _INGEST_TOKEN: Any
-    _LOG_PATH: Any
-    _SUPPORT_ARTICLES_DIR_RAW: Any
-    _SUPPORT_AUTO_REPLY_ALLOWLIST: Any
-    _SUPPORT_AUTO_REPLY_ENABLED: Any
-    _SUPPORT_AUTO_REPLY_SHADOW_LEVEL: Any
-    _SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS: Any
-    _SUPPORT_DB_PATH_RAW: Any
-    _SUPPORT_GRAY_ENROLL_KEYWORD: Any
-    _SUPPORT_IMMEDIATE_MAX_PREEMPTS: Any
-    _SUPPORT_LOG_DEBUG_RETENTION_DAYS: Any
-    _SUPPORT_LOG_MAX_ROWS: Any
-    _SUPPORT_LOG_RETENTION_DAYS: Any
-    _SUPPORT_MAX_CONCURRENT_TRIAGE: Any
-    _SUPPORT_MEDIA_DIR_RAW: Any
-    _SUPPORT_MERGE_ENABLED: Any
-    _SUPPORT_QUIET_SECONDS: Any
-    _SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW: Any
+def effective_ingest_token(ingest_token: str, auth_token: str) -> str:
+    return ingest_token.strip() or auth_token
 
 
-def _effective_ingest_token(deps: RelayRuntimeDependencies):
-    return deps._INGEST_TOKEN.strip() or deps._AUTH_TOKEN
+def effective_admin_token(admin_token: str, auth_token: str) -> str:
+    return admin_token.strip() or auth_token
 
 
-def _effective_admin_token(deps: RelayRuntimeDependencies):
-    return deps._ADMIN_TOKEN.strip() or deps._AUTH_TOKEN
-
-
-def _verify_bearer_token(deps: RelayRuntimeDependencies, request, *, scope):
-    expected = _effective_ingest_token(deps) if scope == "ingest" else _effective_admin_token(deps)
+def verify_bearer_token(
+    request: Request,
+    *,
+    scope: str,
+    auth_token: str,
+    ingest_token: str,
+    admin_token: str,
+) -> None:
+    expected = (
+        effective_ingest_token(ingest_token, auth_token)
+        if scope == "ingest"
+        else effective_admin_token(admin_token, auth_token)
+    )
     if not expected:
         raise HTTPException(503, "relay authentication is not configured")
     scheme, separator, supplied = request.headers.get("authorization", "").partition(" ")
@@ -64,69 +45,79 @@ def _verify_bearer_token(deps: RelayRuntimeDependencies, request, *, scope):
         )
 
 
-def _get_store(deps: RelayRuntimeDependencies, application):
+def get_store(application: FastAPI, *, store_cls: type[Any], log_path: Path) -> Any:
     store = getattr(application.state, "relay_store", None)
     if store is None:
-        store = deps.RelayEventStore(deps._LOG_PATH)
+        store = store_cls(log_path)
         application.state.relay_store = store
     return store
 
 
-def _resolve_articles_dir(deps: RelayRuntimeDependencies, db_path):
-    if deps._SUPPORT_ARTICLES_DIR_RAW:
-        return Path(deps._SUPPORT_ARTICLES_DIR_RAW)
+def resolve_articles_dir(
+    *, configured_dir: str, db_path: Path | None, support_db_path: str, log_path: Path
+) -> Path:
+    if configured_dir:
+        return Path(configured_dir)
     if db_path is not None:
         return db_path.parent / "articles"
-    if deps._SUPPORT_DB_PATH_RAW:
-        return Path(deps._SUPPORT_DB_PATH_RAW).parent / "articles"
-    return deps._LOG_PATH.parent / "articles"
+    if support_db_path:
+        return Path(support_db_path).parent / "articles"
+    return log_path.parent / "articles"
 
 
-def _resolve_media_dir(deps: RelayRuntimeDependencies, db_path):
-    if deps._SUPPORT_MEDIA_DIR_RAW:
-        return Path(deps._SUPPORT_MEDIA_DIR_RAW)
+def resolve_media_dir(
+    *, configured_dir: str, db_path: Path | None, support_db_path: str, log_path: Path
+) -> Path:
+    if configured_dir:
+        return Path(configured_dir)
     if db_path is not None:
         return db_path.parent / "media"
-    if deps._SUPPORT_DB_PATH_RAW:
-        return Path(deps._SUPPORT_DB_PATH_RAW).parent / "media"
-    return deps._LOG_PATH.parent / "media"
+    if support_db_path:
+        return Path(support_db_path).parent / "media"
+    return log_path.parent / "media"
 
 
-def _resolve_staff_feedback_media_dir(deps: RelayRuntimeDependencies, db_path):
-    if deps._SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW:
-        return Path(deps._SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW)
+def resolve_staff_feedback_media_dir(
+    *, configured_dir: str, db_path: Path | None, support_db_path: str, log_path: Path
+) -> Path:
+    if configured_dir:
+        return Path(configured_dir)
     if db_path is not None:
         return db_path.parent / "staff-feedback-media"
-    if deps._SUPPORT_DB_PATH_RAW:
-        return Path(deps._SUPPORT_DB_PATH_RAW).parent / "staff-feedback-media"
-    return deps._LOG_PATH.parent / "staff-feedback-media"
+    if support_db_path:
+        return Path(support_db_path).parent / "staff-feedback-media"
+    return log_path.parent / "staff-feedback-media"
 
 
-def _accepted_init_params(deps: RelayRuntimeDependencies, cls):
+def accepted_init_params(cls: type[Any]) -> tuple[frozenset[str], bool]:
     params = inspect.signature(cls.__init__).parameters
-    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    has_var_kw = any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in params.values())
     return frozenset(params.keys()), has_var_kw
 
 
-def _build_support_store_kwargs(
-    deps: RelayRuntimeDependencies,
+def build_support_store_kwargs(
     *,
-    max_wait_seconds,
-    media_store,
-    staff_feedback_media_store,
-    store_cls,
-):
-    target_cls = deps.SupportStore if store_cls is None else store_cls
+    default_store_cls: type[Any],
+    store_cls: type[Any] | None,
+    quiet_seconds: float,
+    max_wait_seconds: float,
+    merge_enabled: bool,
+    max_preempts: int | None,
+    context_media_window_seconds: float,
+    media_store: Any,
+    staff_feedback_media_store: Any = None,
+) -> dict[str, Any]:
+    target_cls = default_store_cls if store_cls is None else store_cls
     kwargs: dict[str, Any] = {
-        "quiet_seconds": deps._SUPPORT_QUIET_SECONDS,
+        "quiet_seconds": quiet_seconds,
         "max_wait_seconds": max_wait_seconds,
-        "merge_enabled": deps._SUPPORT_MERGE_ENABLED,
-        "max_preempts": deps._SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+        "merge_enabled": merge_enabled,
+        "max_preempts": max_preempts,
         "defer_case_routing_to_triage": True,
     }
-    accepted, has_var_kw = _accepted_init_params(deps, target_cls)
+    accepted, has_var_kw = accepted_init_params(target_cls)
     if has_var_kw or "context_media_window_seconds" in accepted:
-        kwargs["context_media_window_seconds"] = deps._SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS
+        kwargs["context_media_window_seconds"] = context_media_window_seconds
     if has_var_kw or "media_store" in accepted:
         kwargs["media_store"] = media_store
     if staff_feedback_media_store is not None and (
@@ -136,56 +127,85 @@ def _build_support_store_kwargs(
     return kwargs
 
 
-def _build_support_pipeline_kwargs(deps: RelayRuntimeDependencies, *, triage_fn, on_purge, pipeline_cls):
-    target_cls = deps.SupportPipeline if pipeline_cls is None else pipeline_cls
+def build_support_pipeline_kwargs(
+    *,
+    default_pipeline_cls: type[Any],
+    pipeline_cls: type[Any] | None,
+    direct_client: Any,
+    auto_reply_enabled: bool,
+    auto_reply_allowlist: Any,
+    gray_enroll_keyword: str,
+    triage_fn: Any,
+    on_purge: Any,
+    max_concurrent_triage: int,
+    log_retention_days: int,
+    log_debug_retention_days: int,
+    log_max_rows: int,
+    auto_reply_shadow_level: str,
+) -> dict[str, Any]:
+    target_cls = default_pipeline_cls if pipeline_cls is None else pipeline_cls
     kwargs: dict[str, Any] = {
-        "send_text_fn": deps._DIRECT_CLIENT.send_text,
-        "auto_reply_enabled": deps._SUPPORT_AUTO_REPLY_ENABLED,
-        "auto_reply_allowlist": deps._SUPPORT_AUTO_REPLY_ALLOWLIST,
-        "gray_enroll_keyword": deps._SUPPORT_GRAY_ENROLL_KEYWORD,
+        "send_text_fn": direct_client.send_text,
+        "auto_reply_enabled": auto_reply_enabled,
+        "auto_reply_allowlist": auto_reply_allowlist,
+        "gray_enroll_keyword": gray_enroll_keyword,
         "triage_fn": triage_fn,
         "on_purge": on_purge,
-        "max_concurrent_triage": deps._SUPPORT_MAX_CONCURRENT_TRIAGE,
-        "log_retention_seconds": deps._SUPPORT_LOG_RETENTION_DAYS * 86400.0,
-        "log_debug_retention_seconds": deps._SUPPORT_LOG_DEBUG_RETENTION_DAYS * 86400.0,
-        "log_max_rows": deps._SUPPORT_LOG_MAX_ROWS,
+        "max_concurrent_triage": max_concurrent_triage,
+        "log_retention_seconds": log_retention_days * 86400.0,
+        "log_debug_retention_seconds": log_debug_retention_days * 86400.0,
+        "log_max_rows": log_max_rows,
     }
-    accepted, has_var_kw = _accepted_init_params(deps, target_cls)
+    accepted, has_var_kw = accepted_init_params(target_cls)
     if has_var_kw or "auto_reply_shadow_level" in accepted:
-        kwargs["auto_reply_shadow_level"] = deps._SUPPORT_AUTO_REPLY_SHADOW_LEVEL
+        kwargs["auto_reply_shadow_level"] = auto_reply_shadow_level
     if has_var_kw or "fetch_media_fn" in accepted:
-        kwargs["fetch_media_fn"] = deps._DIRECT_CLIENT.download_media
+        kwargs["fetch_media_fn"] = direct_client.download_media
     if has_var_kw or "send_image_fn" in accepted:
-        kwargs["send_image_fn"] = deps._DIRECT_CLIENT.send_image
+        kwargs["send_image_fn"] = direct_client.send_image
     return kwargs
 
 
-def _get_article_store(deps: RelayRuntimeDependencies, application):
+def get_article_store(
+    application: FastAPI,
+    *,
+    store_cls: type[Any],
+    articles_dir: Path,
+    policy_catalog_getter: Any,
+) -> Any:
     store = getattr(application.state, "article_store", None)
-    if isinstance(store, deps.ArticleArchiveStore):
+    if isinstance(store, store_cls):
         return store
-    responder = getattr(application.state, "support_responder", None)
-    policy_getter = getattr(responder, "get_policy_catalog", None) if responder is not None else None
-    store = deps.ArticleArchiveStore(
-        _resolve_articles_dir(deps, None),
-        policy_catalog_getter=policy_getter if callable(policy_getter) else None,
-    )
+    store = store_cls(articles_dir, policy_catalog_getter=policy_catalog_getter)
     application.state.article_store = store
     return store
 
 
-def _get_support_pipeline(deps: RelayRuntimeDependencies, application):
+def get_support_pipeline(application: FastAPI, *, pipeline_cls: type[Any]) -> Any | None:
     pipeline = getattr(application.state, "support_pipeline", None)
-    return pipeline if isinstance(pipeline, deps.SupportPipeline) else None
+    return pipeline if isinstance(pipeline, pipeline_cls) else None
 
 
-def _require_support_pipeline(deps: RelayRuntimeDependencies, application):
-    pipeline = _get_support_pipeline(deps, application)
+def require_support_pipeline(application: FastAPI, *, pipeline_cls: type[Any]) -> Any:
+    pipeline = get_support_pipeline(application, pipeline_cls=pipeline_cls)
     if pipeline is None:
         raise HTTPException(503, "support pipeline is not initialized")
     return pipeline
 
 
-def _require_authed_pipeline(deps: RelayRuntimeDependencies, request):
-    _verify_bearer_token(deps, request, scope="admin")
-    return _require_support_pipeline(deps, request.app)
+def require_authed_pipeline(
+    request: Request,
+    *,
+    pipeline_cls: type[Any],
+    auth_token: str,
+    ingest_token: str,
+    admin_token: str,
+) -> Any:
+    verify_bearer_token(
+        request,
+        scope="admin",
+        auth_token=auth_token,
+        ingest_token=ingest_token,
+        admin_token=admin_token,
+    )
+    return require_support_pipeline(request.app, pipeline_cls=pipeline_cls)

@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
-import hmac
 import http.client
-import json
 import logging
 import os
 import re
@@ -19,7 +16,7 @@ from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import Request as URLRequest, urlopen
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from support_backend import (
@@ -40,52 +37,23 @@ from support_backend import (
     DEFAULT_ROUTE_FEEDBACK_MIN_CONFIDENCE,
     DEFAULT_ROUTE_PRESET_MIN_CONFIDENCE,
     DEFAULT_TOP_K,
-    PresetCatalog,
-    ServiceMonitor,
     SupportPipeline,
-    SupportResponder,
     SupportStore,
-    Tier2KnowledgeResponder,
 )
 
-from support_backend.asset_restore import recover_asset_restore
-from support_backend.assets_migration import (
-    migrate_runtime_assets,
-    resolve_active_presets_dirs,
-)
 from support_backend.dashboard import router as _dashboard_router
-from support_backend.filter_rules import FilterRuleCatalog
-from support_backend.knowledge import recover_tier2_index
 from support_backend.learned_rules import DEFAULT_LEARN_AUTO_MIN_READERS
-from support_backend.llm_client import UnifiedModelRouter
 from support_backend.media import (
     DEFAULT_CONTEXT_MEDIA_WINDOW_SECONDS,
     MAX_IMAGE_BYTES,
     MediaStore,
     StaffFeedbackMediaStore,
     is_allowed_wechat_pic_url,
-    recover_pending_uploads,
     validate_image_bytes,
 )
-from support_backend.model_config import ModelRegistry
 from support_backend.relay_event_store import RelayEventStoreCore as _RelayEventStoreCore
 from support_backend.relay_history_store import RelayEventHistoryMixin as _RelayEventHistoryMixin
-from support_backend.policies import PolicyCatalog
-from support_backend.prompts import PromptCatalog
-from support_backend.rag_pipeline import RagPromotionManager
-from support_backend.templates import TemplateCatalog
-from support_backend.runtime_logs import (
-    attach_log_store,
-    detach_log_store,
-    format_exception_detail,
-    install_stdlib_log_handler,
-    log_debug,
-    log_error,
-    log_info,
-    log_warning,
-    mask_reader_id,
-    uninstall_stdlib_log_handler,
-)
+from support_backend.runtime_logs import format_exception_detail, log_error, log_warning
 
 from support_backend.shared import (
     atomic_write_text as _atomic_write_text,
@@ -95,31 +63,34 @@ from support_backend.shared import (
     env_float as _env_float,
     env_int as _env_int,
     parse_allowlist as _parse_allowlist,
-    safe_token as _safe_token,
     truncate_utf8 as _truncate_utf8,
     wechat_delivery_reason,
 )
 
 
+import support_backend.relay_client as _relay_client
 from support_backend.relay_client import (
     RelayClientDependencies as _RelayClientDependencies,
     RelayClientSettings as _RelayClientSettings,
-    WeChatCredentialsMissingError,
     WeChatDirectClient as _WeChatDirectClientCore,
-    WeChatTransportError,
 )
 
 
 import support_backend.relay_routes as _relay_routes
-from support_backend.relay_routes import RelayRouteDependencies as _RelayRouteDependencies
+from support_backend.relay_routes import RelayRouteHooks as _RelayRouteHooks
 
 
 import support_backend.relay_lifecycle as _relay_lifecycle
-from support_backend.relay_lifecycle import RelayLifecycleDependencies as _RelayLifecycleDependencies
+from support_backend.relay_lifecycle import (
+    RelayLifecycleFlags as _RelayLifecycleFlags,
+    RelayLifecycleHooks as _RelayLifecycleHooks,
+    RelayLifecycleSettings as _RelayLifecycleSettings,
+    RelayPathSettings as _RelayPathSettings,
+    RelaySupportSettings as _RelaySupportSettings,
+)
 
 
 import support_backend.relay_runtime as _relay_runtime
-from support_backend.relay_runtime import RelayRuntimeDependencies as _RelayRuntimeDependencies
 
 
 _AUTH_TOKEN = os.environ.get("RELAY_AUTH_TOKEN", "")
@@ -214,18 +185,18 @@ _CLOUD_ECHO_TEXT = os.environ.get("RELAY_CLOUD_ECHO_TEXT", "").strip()
 
 MAX_BODY_BYTES = 512 * 1024
 # A 256 KiB callback can expand twice each in raw_body and parsed fields, plus headers.
-MAX_WECHAT_ENVELOPE_BYTES = 2 * 1024 * 1024
+MAX_WECHAT_ENVELOPE_BYTES = _relay_routes.MAX_WECHAT_ENVELOPE_BYTES
 MAX_UPSTREAM_RESPONSE_BYTES = 1 * 1024 * 1024
-MAX_TEST_REPLY_CHARS = 2000
-MAX_USER_ID_CHARS = 128
-MAX_CASE_SUMMARY_CHARS = 512
-MAX_CASE_MESSAGE_CHARS = 4096
+MAX_TEST_REPLY_CHARS = _relay_routes.MAX_TEST_REPLY_CHARS
+MAX_USER_ID_CHARS = _relay_routes.MAX_USER_ID_CHARS
+MAX_CASE_SUMMARY_CHARS = _relay_routes.MAX_CASE_SUMMARY_CHARS
+MAX_CASE_MESSAGE_CHARS = _relay_routes.MAX_CASE_MESSAGE_CHARS
 _MAX_RECENT_EVENTS = 200
 _HTTP_TIMEOUT_SECONDS = 5
 _MEDIA_HTTP_TIMEOUT_SECONDS = 15
 _PIC_URL_HTTP_TIMEOUT_SECONDS = 10
 _ACCESS_TOKEN_REFRESH_MARGIN_SECONDS = 60
-_HEADERS = {"Cache-Control": "no-store"}
+_HEADERS = _relay_routes.HEADERS
 _LOGGER = logging.getLogger("uvicorn.error")
 
 _MULTIPART_MIME_TO_EXT: dict[str, str] = {
@@ -239,14 +210,12 @@ _SAFE_MIME_RE = re.compile(r"^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+$")
 
 
 def _sanitize_multipart_filename(filename: str, *, mime_type: str) -> str:
-    ext = _MULTIPART_MIME_TO_EXT.get((mime_type or "").strip().lower(), ".png")
-    raw = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
-    stem = raw.rsplit(".", 1)[0] if "." in raw else raw
-    ascii_stem = "".join(ch for ch in stem if ch.isascii())
-    cleaned = _SAFE_FILENAME_RE.sub("_", ascii_stem).strip("_-")[:64].strip("_-")
-    if not cleaned:
-        cleaned = "reply"
-    return f"{cleaned}{ext}"
+    return _relay_client.sanitize_multipart_filename(
+        filename,
+        mime_type=mime_type,
+        mime_to_ext=_MULTIPART_MIME_TO_EXT,
+        safe_filename_re=_SAFE_FILENAME_RE,
+    )
 
 
 def _build_multipart_image_body(
@@ -256,23 +225,16 @@ def _build_multipart_image_body(
     mime_type: str,
     field_name: str = "media",
 ) -> tuple[bytes, str]:
-    raw_mime = (mime_type or "").strip().lower()
-    safe_mime = raw_mime if _SAFE_MIME_RE.match(raw_mime) else "application/octet-stream"
-    safe_filename = _sanitize_multipart_filename(filename, mime_type=safe_mime)
-    raw_field = "".join(ch for ch in str(field_name or "") if ch.isascii())
-    safe_field = _SAFE_FILENAME_RE.sub("_", raw_field).strip("_-") or "media"
-    payload = bytes(image_bytes)
-    boundary = f"----WeChatRelayBoundary{uuid.uuid4().hex}"
-    while boundary.encode("ascii") in payload:
-        boundary = f"----WeChatRelayBoundary{uuid.uuid4().hex}"
-    header = (
-        f"--{boundary}\r\n"
-        f'Content-Disposition: form-data; name="{safe_field}"; filename="{safe_filename}"\r\n'
-        f"Content-Type: {safe_mime}\r\n"
-        f"\r\n"
-    ).encode("ascii")
-    trailer = f"\r\n--{boundary}--\r\n".encode("ascii")
-    return header + payload + trailer, f"multipart/form-data; boundary={boundary}"
+    return _relay_client.build_multipart_image_body(
+        image_bytes,
+        filename=filename,
+        mime_type=mime_type,
+        field_name=field_name,
+        mime_to_ext=_MULTIPART_MIME_TO_EXT,
+        safe_filename_re=_SAFE_FILENAME_RE,
+        safe_mime_re=_SAFE_MIME_RE,
+        uuid4=uuid.uuid4,
+    )
 
 
 
@@ -287,20 +249,14 @@ def _request_json(
     *,
     max_bytes: int = MAX_UPSTREAM_RESPONSE_BYTES,
 ) -> dict[str, object]:
-    headers = {"Accept": "application/json"}
-    data = None
-    if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        headers["Content-Type"] = "application/json; charset=utf-8"
-    req = URLRequest(url, data=data, headers=headers)
-    with urlopen(req, timeout=_HTTP_TIMEOUT_SECONDS) as response:
-        raw = response.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise ValueError(f"WeChat API response exceeded {max_bytes} bytes")
-        result = json.loads(raw.decode("utf-8"))
-    if not isinstance(result, dict):
-        raise ValueError("WeChat API returned a non-object response")
-    return result
+    return _relay_client.request_json(
+        url,
+        payload,
+        max_bytes=max_bytes,
+        http_timeout_seconds=_HTTP_TIMEOUT_SECONDS,
+        url_request=URLRequest,
+        urlopen=urlopen,
+    )
 
 
 _RETRYABLE_TOKEN_ERRCODES = frozenset({40001, 40014, 42001})
@@ -387,66 +343,57 @@ class RelayEventStore(_RelayEventStoreCore, _RelayEventHistoryMixin):
         )
 
 
-def _relay_runtime_dependencies() -> _RelayRuntimeDependencies:
-    return _RelayRuntimeDependencies(
-        ArticleArchiveStore=ArticleArchiveStore,
-        RelayEventStore=RelayEventStore,
-        SupportPipeline=SupportPipeline,
-        SupportStore=SupportStore,
-        _ADMIN_TOKEN=_ADMIN_TOKEN,
-        _AUTH_TOKEN=_AUTH_TOKEN,
-        _DIRECT_CLIENT=_DIRECT_CLIENT,
-        _INGEST_TOKEN=_INGEST_TOKEN,
-        _LOG_PATH=_LOG_PATH,
-        _SUPPORT_ARTICLES_DIR_RAW=_SUPPORT_ARTICLES_DIR_RAW,
-        _SUPPORT_AUTO_REPLY_ALLOWLIST=_SUPPORT_AUTO_REPLY_ALLOWLIST,
-        _SUPPORT_AUTO_REPLY_ENABLED=_SUPPORT_AUTO_REPLY_ENABLED,
-        _SUPPORT_AUTO_REPLY_SHADOW_LEVEL=_SUPPORT_AUTO_REPLY_SHADOW_LEVEL,
-        _SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS=_SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS,
-        _SUPPORT_DB_PATH_RAW=_SUPPORT_DB_PATH_RAW,
-        _SUPPORT_GRAY_ENROLL_KEYWORD=_SUPPORT_GRAY_ENROLL_KEYWORD,
-        _SUPPORT_IMMEDIATE_MAX_PREEMPTS=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
-        _SUPPORT_LOG_DEBUG_RETENTION_DAYS=_SUPPORT_LOG_DEBUG_RETENTION_DAYS,
-        _SUPPORT_LOG_MAX_ROWS=_SUPPORT_LOG_MAX_ROWS,
-        _SUPPORT_LOG_RETENTION_DAYS=_SUPPORT_LOG_RETENTION_DAYS,
-        _SUPPORT_MAX_CONCURRENT_TRIAGE=_SUPPORT_MAX_CONCURRENT_TRIAGE,
-        _SUPPORT_MEDIA_DIR_RAW=_SUPPORT_MEDIA_DIR_RAW,
-        _SUPPORT_MERGE_ENABLED=_SUPPORT_MERGE_ENABLED,
-        _SUPPORT_QUIET_SECONDS=_SUPPORT_QUIET_SECONDS,
-        _SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW=_SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW,
-    )
-
-
 def _effective_ingest_token() -> str:
-    return _relay_runtime._effective_ingest_token(_relay_runtime_dependencies())
+    return _relay_runtime.effective_ingest_token(_INGEST_TOKEN, _AUTH_TOKEN)
 
 
 def _effective_admin_token() -> str:
-    return _relay_runtime._effective_admin_token(_relay_runtime_dependencies())
+    return _relay_runtime.effective_admin_token(_ADMIN_TOKEN, _AUTH_TOKEN)
 
 
 def _verify_bearer_token(request: Request, *, scope: str = "admin") -> None:
-    return _relay_runtime._verify_bearer_token(_relay_runtime_dependencies(), request=request, scope=scope)
+    _relay_runtime.verify_bearer_token(
+        request,
+        scope=scope,
+        auth_token=_AUTH_TOKEN,
+        ingest_token=_INGEST_TOKEN,
+        admin_token=_ADMIN_TOKEN,
+    )
 
 
 def _get_store(application: FastAPI) -> RelayEventStore:
-    return _relay_runtime._get_store(_relay_runtime_dependencies(), application=application)
+    return _relay_runtime.get_store(application, store_cls=RelayEventStore, log_path=_LOG_PATH)
 
 
 def _resolve_articles_dir(db_path: Path | None = None) -> Path:
-    return _relay_runtime._resolve_articles_dir(_relay_runtime_dependencies(), db_path=db_path)
+    return _relay_runtime.resolve_articles_dir(
+        configured_dir=_SUPPORT_ARTICLES_DIR_RAW,
+        db_path=db_path,
+        support_db_path=_SUPPORT_DB_PATH_RAW,
+        log_path=_LOG_PATH,
+    )
 
 
 def _resolve_media_dir(db_path: Path | None = None) -> Path:
-    return _relay_runtime._resolve_media_dir(_relay_runtime_dependencies(), db_path=db_path)
+    return _relay_runtime.resolve_media_dir(
+        configured_dir=_SUPPORT_MEDIA_DIR_RAW,
+        db_path=db_path,
+        support_db_path=_SUPPORT_DB_PATH_RAW,
+        log_path=_LOG_PATH,
+    )
 
 
 def _resolve_staff_feedback_media_dir(db_path: Path | None = None) -> Path:
-    return _relay_runtime._resolve_staff_feedback_media_dir(_relay_runtime_dependencies(), db_path=db_path)
+    return _relay_runtime.resolve_staff_feedback_media_dir(
+        configured_dir=_SUPPORT_STAFF_FEEDBACK_MEDIA_DIR_RAW,
+        db_path=db_path,
+        support_db_path=_SUPPORT_DB_PATH_RAW,
+        log_path=_LOG_PATH,
+    )
 
 
 def _accepted_init_params(cls: type[Any]) -> tuple[frozenset[str], bool]:
-    return _relay_runtime._accepted_init_params(_relay_runtime_dependencies(), cls=cls)
+    return _relay_runtime.accepted_init_params(cls)
 
 
 def _build_support_store_kwargs(
@@ -456,12 +403,16 @@ def _build_support_store_kwargs(
     staff_feedback_media_store: StaffFeedbackMediaStore | None = None,
     store_cls: type[Any] | None = None,
 ) -> dict[str, Any]:
-    return _relay_runtime._build_support_store_kwargs(
-        _relay_runtime_dependencies(),
+    return _relay_runtime.build_support_store_kwargs(
+        default_store_cls=SupportStore,
+        store_cls=store_cls,
+        quiet_seconds=_SUPPORT_QUIET_SECONDS,
         max_wait_seconds=max_wait_seconds,
+        merge_enabled=_SUPPORT_MERGE_ENABLED,
+        max_preempts=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+        context_media_window_seconds=_SUPPORT_CONTEXT_MEDIA_WINDOW_SECONDS,
         media_store=media_store,
         staff_feedback_media_store=staff_feedback_media_store,
-        store_cls=store_cls,
     )
 
 
@@ -471,45 +422,59 @@ def _build_support_pipeline_kwargs(
     on_purge: Any,
     pipeline_cls: type[Any] | None = None,
 ) -> dict[str, Any]:
-    return _relay_runtime._build_support_pipeline_kwargs(
-        _relay_runtime_dependencies(),
+    return _relay_runtime.build_support_pipeline_kwargs(
+        default_pipeline_cls=SupportPipeline,
+        pipeline_cls=pipeline_cls,
+        direct_client=_DIRECT_CLIENT,
+        auto_reply_enabled=_SUPPORT_AUTO_REPLY_ENABLED,
+        auto_reply_allowlist=_SUPPORT_AUTO_REPLY_ALLOWLIST,
+        gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
         triage_fn=triage_fn,
         on_purge=on_purge,
-        pipeline_cls=pipeline_cls,
+        max_concurrent_triage=_SUPPORT_MAX_CONCURRENT_TRIAGE,
+        log_retention_days=_SUPPORT_LOG_RETENTION_DAYS,
+        log_debug_retention_days=_SUPPORT_LOG_DEBUG_RETENTION_DAYS,
+        log_max_rows=_SUPPORT_LOG_MAX_ROWS,
+        auto_reply_shadow_level=_SUPPORT_AUTO_REPLY_SHADOW_LEVEL,
     )
 
 
 def _get_article_store(application: FastAPI) -> ArticleArchiveStore:
-    return _relay_runtime._get_article_store(_relay_runtime_dependencies(), application=application)
+    responder = getattr(application.state, "support_responder", None)
+    policy_getter = getattr(responder, "get_policy_catalog", None) if responder is not None else None
+    return _relay_runtime.get_article_store(
+        application,
+        store_cls=ArticleArchiveStore,
+        articles_dir=_resolve_articles_dir(),
+        policy_catalog_getter=policy_getter if callable(policy_getter) else None,
+    )
 
 
 def _get_support_pipeline(application: FastAPI) -> SupportPipeline | None:
-    return _relay_runtime._get_support_pipeline(_relay_runtime_dependencies(), application=application)
+    return _relay_runtime.get_support_pipeline(application, pipeline_cls=SupportPipeline)
 
 
 def _require_support_pipeline(application: FastAPI) -> SupportPipeline:
-    return _relay_runtime._require_support_pipeline(_relay_runtime_dependencies(), application=application)
+    return _relay_runtime.require_support_pipeline(application, pipeline_cls=SupportPipeline)
 
 
 def _require_authed_pipeline(request: Request) -> SupportPipeline:
-    return _relay_runtime._require_authed_pipeline(_relay_runtime_dependencies(), request=request)
+    return _relay_runtime.require_authed_pipeline(
+        request,
+        pipeline_cls=SupportPipeline,
+        auth_token=_AUTH_TOKEN,
+        ingest_token=_INGEST_TOKEN,
+        admin_token=_ADMIN_TOKEN,
+    )
 
 
 async def _run_direct_echo(seq: int, to_user: str, text: str) -> None:
-    try:
-        result = await asyncio.to_thread(_DIRECT_CLIENT.send_text, to_user, text)
-    except WeChatCredentialsMissingError:
-        _LOGGER.warning("Relay direct echo skipped: seq=%d reason=missing_credentials", seq)
-        return
-    except WeChatTransportError as exc:
-        _LOGGER.warning("Relay direct echo failed: seq=%d reason=%s", seq, str(exc) or "transport_error")
-        return
-    _LOGGER.info(
-        "Relay direct echo finished: seq=%d ok=%s errcode=%d duration_ms=%d",
+    await _relay_routes.run_direct_echo(
         seq,
-        str(result["ok"]).lower(),
-        result["errcode"],
-        result["duration_ms"],
+        to_user,
+        text,
+        send_text=_DIRECT_CLIENT.send_text,
+        logger=_LOGGER,
     )
 
 
@@ -519,131 +484,89 @@ async def _read_json_object(
     allow_empty: bool = False,
     max_bytes: int = MAX_BODY_BYTES,
 ) -> dict[str, Any]:
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > max_bytes:
-            limit_kib = max(1, max_bytes // 1024)
-            raise HTTPException(413, f"message exceeds {limit_kib} KiB")
-        body.extend(chunk)
-    if allow_empty and not body.strip():
-        return {}
-    try:
-        payload = json.loads(bytes(body).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        raise HTTPException(400, "invalid JSON") from None
-    if not isinstance(payload, dict):
-        raise HTTPException(422, "JSON object required")
-    return payload
+    return await _relay_routes.read_json_object(
+        request,
+        allow_empty=allow_empty,
+        max_bytes=max_bytes,
+    )
 
 
-def _relay_lifecycle_dependencies() -> _RelayLifecycleDependencies:
-    return _RelayLifecycleDependencies(
-        module_file=__file__,
-        ArticleArchiveStore=ArticleArchiveStore,
-        FilterRuleCatalog=FilterRuleCatalog,
-        MediaStore=MediaStore,
-        ModelRegistry=ModelRegistry,
-        PolicyCatalog=PolicyCatalog,
-        PresetCatalog=PresetCatalog,
-        PromptCatalog=PromptCatalog,
-        RagPromotionManager=RagPromotionManager,
-        RelayEventStore=RelayEventStore,
-        ServiceMonitor=ServiceMonitor,
-        StaffFeedbackMediaStore=StaffFeedbackMediaStore,
-        SupportPipeline=SupportPipeline,
-        SupportResponder=SupportResponder,
-        SupportStore=SupportStore,
-        TemplateCatalog=TemplateCatalog,
-        Tier2KnowledgeResponder=Tier2KnowledgeResponder,
-        UnifiedModelRouter=UnifiedModelRouter,
-        _APP_ID=_APP_ID,
-        _APP_SECRET=_APP_SECRET,
-        _CLOUD_ECHO_TEXT=_CLOUD_ECHO_TEXT,
-        _CLOUD_EXPECTED_APPID=_CLOUD_EXPECTED_APPID,
-        _CLOUD_EXPECTED_ENV=_CLOUD_EXPECTED_ENV,
-        _CLOUD_EXPECTED_SOURCE=_CLOUD_EXPECTED_SOURCE,
-        _DIRECT_CLIENT=_DIRECT_CLIENT,
-        _DIRECT_ECHO_TEXT=_DIRECT_ECHO_TEXT,
-        _LOGGER=_LOGGER,
-        _LOG_PATH=_LOG_PATH,
-        _SUPPORT_AUTO_LEARN_ENABLED=_SUPPORT_AUTO_LEARN_ENABLED,
-        _SUPPORT_AUTO_REPLY_ENABLED=_SUPPORT_AUTO_REPLY_ENABLED,
-        _SUPPORT_CASE_RELATION_MIN_CONFIDENCE=_SUPPORT_CASE_RELATION_MIN_CONFIDENCE,
-        _SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=_SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS,
-        _SUPPORT_CORPUS_DIR_RAW=_SUPPORT_CORPUS_DIR_RAW,
-        _SUPPORT_DB_PATH_RAW=_SUPPORT_DB_PATH_RAW,
-        _SUPPORT_GRAY_ENROLL_KEYWORD=_SUPPORT_GRAY_ENROLL_KEYWORD,
-        _SUPPORT_IMMEDIATE_MAX_PREEMPTS=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
-        _SUPPORT_INDEX_DIR_RAW=_SUPPORT_INDEX_DIR_RAW,
-        _SUPPORT_LEARN_AUTO_MIN_CONFIDENCE=_SUPPORT_LEARN_AUTO_MIN_CONFIDENCE,
-        _SUPPORT_LEARN_AUTO_MIN_READERS=_SUPPORT_LEARN_AUTO_MIN_READERS,
-        _SUPPORT_LOG_DEBUG_RETENTION_DAYS=_SUPPORT_LOG_DEBUG_RETENTION_DAYS,
-        _SUPPORT_LOG_MAX_ROWS=_SUPPORT_LOG_MAX_ROWS,
-        _SUPPORT_LOG_RETENTION_DAYS=_SUPPORT_LOG_RETENTION_DAYS,
-        _SUPPORT_LONG_ANSWER_CHARS=_SUPPORT_LONG_ANSWER_CHARS,
-        _SUPPORT_MAX_WAIT_SECONDS=_SUPPORT_MAX_WAIT_SECONDS,
-        _SUPPORT_MERGE_ENABLED=_SUPPORT_MERGE_ENABLED,
-        _SUPPORT_MONITOR_ENABLED=_SUPPORT_MONITOR_ENABLED,
-        _SUPPORT_MONITOR_INTERVAL_SECONDS=_SUPPORT_MONITOR_INTERVAL_SECONDS,
-        _SUPPORT_MONITOR_RETENTION_DAYS=_SUPPORT_MONITOR_RETENTION_DAYS,
-        _SUPPORT_PRESET_MIN_CONFIDENCE=_SUPPORT_PRESET_MIN_CONFIDENCE,
-        _SUPPORT_QUIET_SECONDS=_SUPPORT_QUIET_SECONDS,
-        _SUPPORT_RAG_PRESET_SCAN_ENABLED=_SUPPORT_RAG_PRESET_SCAN_ENABLED,
-        _SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=_SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS,
-        _SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE=_SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE,
-        _SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE=_SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE,
-        _SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE=_SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE,
-        _SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE=_SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE,
-        _SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE=_SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE,
-        _SUPPORT_TIER2_ENABLED=_SUPPORT_TIER2_ENABLED,
-        _SUPPORT_TIER2_MIN_SCORE=_SUPPORT_TIER2_MIN_SCORE,
-        _SUPPORT_TIER2_TOP_K=_SUPPORT_TIER2_TOP_K,
-        _build_support_pipeline_kwargs=_build_support_pipeline_kwargs,
-        _build_support_store_kwargs=_build_support_store_kwargs,
-        _clear_application_state=_clear_application_state,
-        _effective_admin_token=_effective_admin_token,
-        _effective_ingest_token=_effective_ingest_token,
-        _resolve_articles_dir=_resolve_articles_dir,
-        _resolve_media_dir=_resolve_media_dir,
-        _resolve_staff_feedback_media_dir=_resolve_staff_feedback_media_dir,
-        attach_log_store=attach_log_store,
-        detach_log_store=detach_log_store,
-        format_exception_detail=format_exception_detail,
-        install_stdlib_log_handler=install_stdlib_log_handler,
-        log_info=log_info,
-        log_warning=log_warning,
-        migrate_runtime_assets=migrate_runtime_assets,
-        recover_asset_restore=recover_asset_restore,
-        recover_pending_uploads=recover_pending_uploads,
-        recover_tier2_index=recover_tier2_index,
-        resolve_active_presets_dirs=resolve_active_presets_dirs,
-        uninstall_stdlib_log_handler=uninstall_stdlib_log_handler,
+def _relay_lifecycle_settings() -> _RelayLifecycleSettings:
+    return _RelayLifecycleSettings(
+        paths=_RelayPathSettings(
+            module_file=__file__,
+            log_path=_LOG_PATH,
+            support_db_path_raw=_SUPPORT_DB_PATH_RAW,
+            corpus_dir_raw=_SUPPORT_CORPUS_DIR_RAW,
+            index_dir_raw=_SUPPORT_INDEX_DIR_RAW,
+        ),
+        support=_RelaySupportSettings(
+            auto_learn_enabled=_SUPPORT_AUTO_LEARN_ENABLED,
+            auto_reply_enabled=_SUPPORT_AUTO_REPLY_ENABLED,
+            case_relation_min_confidence=_SUPPORT_CASE_RELATION_MIN_CONFIDENCE,
+            closed_reopen_window_seconds=_SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS,
+            gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
+            immediate_max_preempts=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+            learn_auto_min_confidence=_SUPPORT_LEARN_AUTO_MIN_CONFIDENCE,
+            learn_auto_min_readers=_SUPPORT_LEARN_AUTO_MIN_READERS,
+            log_debug_retention_days=_SUPPORT_LOG_DEBUG_RETENTION_DAYS,
+            log_max_rows=_SUPPORT_LOG_MAX_ROWS,
+            log_retention_days=_SUPPORT_LOG_RETENTION_DAYS,
+            long_answer_chars=_SUPPORT_LONG_ANSWER_CHARS,
+            max_wait_seconds=_SUPPORT_MAX_WAIT_SECONDS,
+            merge_enabled=_SUPPORT_MERGE_ENABLED,
+            monitor_enabled=_SUPPORT_MONITOR_ENABLED,
+            monitor_interval_seconds=_SUPPORT_MONITOR_INTERVAL_SECONDS,
+            monitor_retention_days=_SUPPORT_MONITOR_RETENTION_DAYS,
+            preset_min_confidence=_SUPPORT_PRESET_MIN_CONFIDENCE,
+            quiet_seconds=_SUPPORT_QUIET_SECONDS,
+            rag_preset_scan_enabled=_SUPPORT_RAG_PRESET_SCAN_ENABLED,
+            replied_continuity_window_seconds=_SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS,
+            route_clarify_min_confidence=_SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE,
+            route_direct_min_confidence=_SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE,
+            route_emergency_min_confidence=_SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE,
+            route_feedback_min_confidence=_SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE,
+            route_preset_min_confidence=_SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE,
+            tier2_enabled=_SUPPORT_TIER2_ENABLED,
+            tier2_min_score=_SUPPORT_TIER2_MIN_SCORE,
+            tier2_top_k=_SUPPORT_TIER2_TOP_K,
+        ),
+        flags=_RelayLifecycleFlags(
+            auth_configured=bool(_effective_ingest_token() or _effective_admin_token()),
+            direct_credentials_configured=bool(_APP_ID and _APP_SECRET),
+            cloud_header_checks=bool(
+                _CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID
+            ),
+            direct_echo_enabled=bool(_DIRECT_ECHO_TEXT),
+            cloud_echo_enabled=bool(_CLOUD_ECHO_TEXT),
+        ),
+    )
+
+
+def _relay_lifecycle_hooks() -> _RelayLifecycleHooks:
+    return _RelayLifecycleHooks(
+        relay_event_store_cls=RelayEventStore,
+        direct_client=_DIRECT_CLIENT,
+        build_support_pipeline_kwargs=_build_support_pipeline_kwargs,
+        build_support_store_kwargs=_build_support_store_kwargs,
+        resolve_articles_dir=_resolve_articles_dir,
+        resolve_media_dir=_resolve_media_dir,
+        resolve_staff_feedback_media_dir=_resolve_staff_feedback_media_dir,
     )
 
 
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
-    async with _relay_lifecycle.lifespan(application, _relay_lifecycle_dependencies()):
+    async with _relay_lifecycle.lifespan(
+        application,
+        _relay_lifecycle_settings(),
+        _relay_lifecycle_hooks(),
+    ):
         yield
 
 
 def _clear_application_state(application: FastAPI) -> None:
-    application.state.service_monitor = None
-    application.state.support_responder = None
-    application.state.support_pipeline = None
-    application.state.model_router = None
-    application.state.model_registry = None
-    application.state.article_store = None
-    application.state.media_store = None
-    application.state.relay_store = None
-    application.state.rag_promotion_manager = None
-    application.state.eval_workspace = None
-    application.state.eval_dir = None
-    application.state.templates_dir = None
-    application.state.filters_dir = None
-    application.state.prompts_dir = None
-    application.state.policies_dir = None
-    application.state.seed_assets_dir = None
+    _relay_lifecycle.clear_application_state(application)
 
 
 app = FastAPI(
@@ -686,73 +609,37 @@ async def health() -> PlainTextResponse:
 
 
 def _verify_cloud_headers(payload: dict[str, Any]) -> None:
-    checks = (
-        ("x-wx-source", _CLOUD_EXPECTED_SOURCE),
-        ("x-wx-env", _CLOUD_EXPECTED_ENV),
-        ("x-wx-appid", _CLOUD_EXPECTED_APPID),
-    )
-    if not any(expected for _, expected in checks):
-        return
-    wx_headers = payload.get("wx_headers")
-    for header_name, expected in checks:
-        if not expected:
-            continue
-        actual = wx_headers.get(header_name, "") if isinstance(wx_headers, dict) else ""
-        if (
-            not isinstance(actual, str)
-            or not actual
-            or not hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8"))
-        ):
-            log_warning(
-                "relay",
-                "wechat.cloud_header_rejected",
-                f"云托管回调头校验未通过：{header_name}",
-                flow_stage="微信云托管 → 校验拒绝",
-                detail={"reason": "header_mismatch", "header": header_name},
-                also_stdlib=False,
-            )
-            _LOGGER.warning(
-                "Relay cloud callback rejected: reason=header_mismatch header=%s",
-                header_name,
-                extra={"_runtime_log_recorded": True},
-            )
-            raise HTTPException(403, "invalid cloud push source")
-
-
-def _relay_route_dependencies() -> _RelayRouteDependencies:
-    return _RelayRouteDependencies(
-        MAX_CASE_MESSAGE_CHARS=MAX_CASE_MESSAGE_CHARS,
-        MAX_CASE_SUMMARY_CHARS=MAX_CASE_SUMMARY_CHARS,
-        MAX_TEST_REPLY_CHARS=MAX_TEST_REPLY_CHARS,
-        MAX_USER_ID_CHARS=MAX_USER_ID_CHARS,
-        MAX_WECHAT_ENVELOPE_BYTES=MAX_WECHAT_ENVELOPE_BYTES,
-        _CLOUD_ECHO_TEXT=_CLOUD_ECHO_TEXT,
-        _DIRECT_CLIENT=_DIRECT_CLIENT,
-        _DIRECT_ECHO_TEXT=_DIRECT_ECHO_TEXT,
-        _HEADERS=_HEADERS,
-        _LOGGER=_LOGGER,
-        _get_article_store=_get_article_store,
-        _get_store=_get_store,
-        _get_support_pipeline=_get_support_pipeline,
-        _read_json_object=_read_json_object,
-        _require_authed_pipeline=_require_authed_pipeline,
-        _require_support_pipeline=_require_support_pipeline,
-        _run_direct_echo=_run_direct_echo,
-        _safe_token=_safe_token,
-        _verify_bearer_token=_verify_bearer_token,
-        _verify_cloud_headers=_verify_cloud_headers,
-        log_debug=log_debug,
-        log_error=log_error,
-        log_info=log_info,
+    _relay_routes.verify_cloud_headers(
+        payload,
+        expected_source=_CLOUD_EXPECTED_SOURCE,
+        expected_env=_CLOUD_EXPECTED_ENV,
+        expected_appid=_CLOUD_EXPECTED_APPID,
         log_warning=log_warning,
-        mask_reader_id=mask_reader_id,
-        wechat_delivery_reason=wechat_delivery_reason,
+        logger=_LOGGER,
     )
+
+
+_relay_routes.configure_hooks(
+    _RelayRouteHooks(
+        cloud_echo_text=lambda: _CLOUD_ECHO_TEXT,
+        direct_echo_text=lambda: _DIRECT_ECHO_TEXT,
+        send_text=lambda to_user, text: _DIRECT_CLIENT.send_text(to_user, text),
+        _get_article_store=lambda application: _get_article_store(application),
+        _get_store=lambda application: _get_store(application),
+        _get_support_pipeline=lambda application: _get_support_pipeline(application),
+        _read_json_object=lambda request, **kwargs: _read_json_object(request, **kwargs),
+        _require_authed_pipeline=lambda request: _require_authed_pipeline(request),
+        _require_support_pipeline=lambda application: _require_support_pipeline(application),
+        _run_direct_echo=lambda seq, to_user, text: _run_direct_echo(seq, to_user, text),
+        _verify_bearer_token=lambda request, **kwargs: _verify_bearer_token(request, **kwargs),
+        _verify_cloud_headers=lambda payload: _verify_cloud_headers(payload),
+    )
+)
 
 
 @app.post("/relay/heartbeat", status_code=204, response_class=Response)
 async def receive_cloud_heartbeat(request: Request) -> Response:
-    return await _relay_routes.receive_cloud_heartbeat(_relay_route_dependencies(), request)
+    return await _relay_routes.receive_cloud_heartbeat(_relay_routes.get_hooks(), request)
 
 
 @app.post("/relay/wechat", response_class=JSONResponse)
@@ -760,7 +647,7 @@ async def receive_forwarded_wechat(
     request: Request, background_tasks: BackgroundTasks
 ) -> JSONResponse:
     return await _relay_routes.receive_forwarded_wechat(
-        _relay_route_dependencies(), request, background_tasks
+        _relay_routes.get_hooks(), request, background_tasks
     )
 
 
@@ -769,17 +656,17 @@ async def list_forwarded_events(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
 ) -> JSONResponse:
-    return await _relay_routes.list_forwarded_events(_relay_route_dependencies(), request, limit)
+    return await _relay_routes.list_forwarded_events(_relay_routes.get_hooks(), request, limit)
 
 
 @app.post("/relay/send-test", response_class=JSONResponse)
 async def send_test_reply(request: Request) -> JSONResponse:
-    return await _relay_routes.send_test_reply(_relay_route_dependencies(), request)
+    return await _relay_routes.send_test_reply(_relay_routes.get_hooks(), request)
 
 
 @app.get("/relay/support/overview", response_class=JSONResponse)
 async def support_overview(request: Request) -> JSONResponse:
-    return await _relay_routes.support_overview(_relay_route_dependencies(), request)
+    return await _relay_routes.support_overview(_relay_routes.get_hooks(), request)
 
 
 @app.get("/relay/support/allowlist", response_class=JSONResponse)
@@ -787,17 +674,17 @@ async def list_support_allowlist(
     request: Request,
     limit: int = Query(default=200, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_allowlist(_relay_route_dependencies(), request, limit)
+    return await _relay_routes.list_support_allowlist(_relay_routes.get_hooks(), request, limit)
 
 
 @app.post("/relay/support/allowlist/remove", response_class=JSONResponse)
 async def remove_support_allowlist(request: Request) -> JSONResponse:
-    return await _relay_routes.remove_support_allowlist(_relay_route_dependencies(), request)
+    return await _relay_routes.remove_support_allowlist(_relay_routes.get_hooks(), request)
 
 
 @app.post("/relay/support/allowlist/clear", response_class=JSONResponse)
 async def clear_support_allowlist(request: Request) -> JSONResponse:
-    return await _relay_routes.clear_support_allowlist(_relay_route_dependencies(), request)
+    return await _relay_routes.clear_support_allowlist(_relay_routes.get_hooks(), request)
 
 
 @app.get("/relay/support/events", response_class=JSONResponse)
@@ -807,7 +694,7 @@ async def list_support_events(
     category: str | None = Query(default=None),
 ) -> JSONResponse:
     return await _relay_routes.list_support_events(
-        _relay_route_dependencies(), request, limit, category
+        _relay_routes.get_hooks(), request, limit, category
     )
 
 
@@ -818,7 +705,7 @@ async def list_support_batches(
     status: str | None = Query(default=None),
 ) -> JSONResponse:
     return await _relay_routes.list_support_batches(
-        _relay_route_dependencies(), request, limit, status
+        _relay_routes.get_hooks(), request, limit, status
     )
 
 
@@ -827,7 +714,7 @@ async def list_support_feedbacks(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_feedbacks(_relay_route_dependencies(), request, limit)
+    return await _relay_routes.list_support_feedbacks(_relay_routes.get_hooks(), request, limit)
 
 
 @app.get("/relay/support/cases", response_class=JSONResponse)
@@ -838,18 +725,18 @@ async def list_support_cases(
     cursor: str | None = Query(default=None, max_length=80),
 ) -> JSONResponse:
     return await _relay_routes.list_support_cases(
-        _relay_route_dependencies(), request, limit, status, cursor
+        _relay_routes.get_hooks(), request, limit, status, cursor
     )
 
 
 @app.post("/relay/support/cases", response_class=JSONResponse)
 async def create_support_case(request: Request) -> JSONResponse:
-    return await _relay_routes.create_support_case(_relay_route_dependencies(), request)
+    return await _relay_routes.create_support_case(_relay_routes.get_hooks(), request)
 
 
 @app.post("/relay/support/cases/{case_id}/close", response_class=JSONResponse)
 async def close_support_case(request: Request, case_id: int) -> JSONResponse:
-    return await _relay_routes.close_support_case(_relay_route_dependencies(), request, case_id)
+    return await _relay_routes.close_support_case(_relay_routes.get_hooks(), request, case_id)
 
 
 @app.get("/relay/support/replies", response_class=JSONResponse)
@@ -857,17 +744,17 @@ async def list_support_replies(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_replies(_relay_route_dependencies(), request, limit)
+    return await _relay_routes.list_support_replies(_relay_routes.get_hooks(), request, limit)
 
 
 @app.post("/relay/support/flush-due", response_class=JSONResponse)
 async def flush_due_support_batches(request: Request) -> JSONResponse:
-    return await _relay_routes.flush_due_support_batches(_relay_route_dependencies(), request)
+    return await _relay_routes.flush_due_support_batches(_relay_routes.get_hooks(), request)
 
 
 @app.post("/relay/support/purge-expired", response_class=JSONResponse)
 async def purge_expired_support_events(request: Request) -> JSONResponse:
-    return await _relay_routes.purge_expired_support_events(_relay_route_dependencies(), request)
+    return await _relay_routes.purge_expired_support_events(_relay_routes.get_hooks(), request)
 
 
 @app.get("/relay/support/triage-runs", response_class=JSONResponse)
@@ -875,7 +762,7 @@ async def list_support_triage_runs(
     request: Request,
     limit: int = Query(default=20, ge=1, le=200),
 ) -> JSONResponse:
-    return await _relay_routes.list_support_triage_runs(_relay_route_dependencies(), request, limit)
+    return await _relay_routes.list_support_triage_runs(_relay_routes.get_hooks(), request, limit)
 
 
 @app.get("/relay/articles", response_class=JSONResponse)
@@ -885,10 +772,10 @@ async def list_archived_articles(
     include_empty: bool = Query(default=True),
 ) -> JSONResponse:
     return await _relay_routes.list_archived_articles(
-        _relay_route_dependencies(), request, limit, include_empty
+        _relay_routes.get_hooks(), request, limit, include_empty
     )
 
 
 @app.get("/relay/support/presets", response_class=JSONResponse)
 async def list_support_presets(request: Request) -> JSONResponse:
-    return await _relay_routes.list_support_presets(_relay_route_dependencies(), request)
+    return await _relay_routes.list_support_presets(_relay_routes.get_hooks(), request)

@@ -39,6 +39,79 @@ class RelayClientDependencies:
     truncate_utf8: Callable[..., bytes]
 
 
+def sanitize_multipart_filename(
+    filename: str, *, mime_type: str, mime_to_ext: dict[str, str], safe_filename_re: Any
+) -> str:
+    ext = mime_to_ext.get((mime_type or "").strip().lower(), ".png")
+    raw = str(filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    stem = raw.rsplit(".", 1)[0] if "." in raw else raw
+    ascii_stem = "".join(ch for ch in stem if ch.isascii())
+    cleaned = safe_filename_re.sub("_", ascii_stem).strip("_-")[:64].strip("_-")
+    if not cleaned:
+        cleaned = "reply"
+    return f"{cleaned}{ext}"
+
+
+def build_multipart_image_body(
+    image_bytes: bytes,
+    *,
+    filename: str,
+    mime_type: str,
+    field_name: str,
+    mime_to_ext: dict[str, str],
+    safe_filename_re: Any,
+    safe_mime_re: Any,
+    uuid4: Callable[[], Any],
+) -> tuple[bytes, str]:
+    raw_mime = (mime_type or "").strip().lower()
+    safe_mime = raw_mime if safe_mime_re.match(raw_mime) else "application/octet-stream"
+    safe_filename = sanitize_multipart_filename(
+        filename,
+        mime_type=safe_mime,
+        mime_to_ext=mime_to_ext,
+        safe_filename_re=safe_filename_re,
+    )
+    raw_field = "".join(ch for ch in str(field_name or "") if ch.isascii())
+    safe_field = safe_filename_re.sub("_", raw_field).strip("_-") or "media"
+    payload = bytes(image_bytes)
+    boundary = f"----WeChatRelayBoundary{uuid4().hex}"
+    while boundary.encode("ascii") in payload:
+        boundary = f"----WeChatRelayBoundary{uuid4().hex}"
+    header = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{safe_field}"; filename="{safe_filename}"\r\n'
+        f"Content-Type: {safe_mime}\r\n"
+        f"\r\n"
+    ).encode("ascii")
+    trailer = f"\r\n--{boundary}--\r\n".encode("ascii")
+    return header + payload + trailer, f"multipart/form-data; boundary={boundary}"
+
+
+def request_json(
+    url: str,
+    payload: dict[str, object] | None = None,
+    *,
+    max_bytes: int,
+    http_timeout_seconds: float,
+    url_request: Callable[..., Any],
+    urlopen: Callable[..., Any],
+) -> dict[str, object]:
+    headers = {"Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = url_request(url, data=data, headers=headers)
+    with urlopen(req, timeout=http_timeout_seconds) as response:
+        raw = response.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"WeChat API response exceeded {max_bytes} bytes")
+        result = json.loads(raw.decode("utf-8"))
+    if not isinstance(result, dict):
+        raise ValueError("WeChat API returned a non-object response")
+    return result
+
+
 class WeChatCredentialsMissingError(RuntimeError):
     """Raised when direct WeChat API credentials are unavailable."""
 
