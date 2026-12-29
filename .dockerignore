@@ -1,6 +1,9 @@
 # Only send the cloud callback's build inputs to the builder.
 **
 !app.py
+!cloud_support.py
+!cloud_queue.py
+!cloud_forward.py
 !rag-poc/pyproject.toml
 !rag-poc/uv.lock
 !rag-poc/rag_poc/*.py

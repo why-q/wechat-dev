@@ -1,32 +1,22 @@
 """WeChat callback with citation-grounded LlamaIndex replies."""
 
 import asyncio
-import hashlib
-import heapq
 import hmac
 import json
 import logging
-import math
 import os
-import re
 import sqlite3
 import threading
 import time
-import xml.etree.ElementTree as ET
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from ipaddress import IPv6Address, ip_address
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request as URLRequest, build_opener, urlopen
+from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 
-from defusedxml import ElementTree as SafeET
-from defusedxml.common import DefusedXmlException
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 

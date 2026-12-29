@@ -19,7 +19,7 @@ RUN python -m pip install --no-cache-dir --disable-pip-version-check uv==0.10.12
     && uv sync --project /app/rag-poc --locked --no-dev \
     && rm -rf /root/.cache /tmp/*
 
-COPY app.py /app/app.py
+COPY app.py cloud_support.py cloud_queue.py cloud_forward.py /app/
 COPY rag-poc/rag_poc /app/rag-poc/rag_poc
 COPY rag-poc/corpus /app/rag-poc/corpus
 
