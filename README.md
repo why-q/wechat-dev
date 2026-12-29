@@ -1,14 +1,24 @@
 # 汕头大学图书馆公众号 AI 客服系统
 
-这是汕头大学图书馆微信公众号/服务号的 AI 自动客服、工单协同与运维评测系统，采用**「微信云托管极简转发 + 自建服务器全栈处理」**两段式架构：
+系统接收图书馆公众号私信，优先用固定答案或公开馆藏服务资料回答常见问题。需要人工处理的咨询转为工单，馆员可在工作台回复读者、转派和结案。
 
-- **微信云托管入口（[app.py](app.py) / [Dockerfile](Dockerfile)）**：只接收微信 `/wechat` 推送（含 `CheckContainerPath` 探测），把消息通过 HTTPS 同步转发到自建后端，不跑大模型也不存读者数据。
-- **自建服务器全栈（[relay_receiver.py](relay_receiver.py) + [support_backend/](support_backend/)）**：仓库中的 `wechat-relay.service` 与 Nginx 配置样例指向 `wechat-dev.997881.xyz`，由该服务代码承载前置过滤、SQLite WAL（`SCHEMA_VERSION=24`）、即时抢占/防抖调度、Tier 1 别名/自学习词库/多协议决策路由、Tier 2 仅 `0.*` 公开语料 RAG 引用、直连微信 `custom/send` 回发，以及含 RBAC、多图直复、模板双审、6 类动态 Markdown 资产库、模型热配、分层评测、服务监控、四级日志、分流航图、公告板与馆员问题反馈的后台。
+[馆员使用指南](docs/librarian-guide.md) · [管理员指南](docs/dashboard.md) · [部署配置](#环境变量与部署) · [版本发布](https://github.com/why-q/wechat-dev/releases)
 
-> [!NOTE]
-> 旧单机回滚服务（`wechat-dev-test.service`）与离线 PoC CLI（[rag-poc/README.md](rag-poc/README.md)）仅保留作应急回滚与参考，不参与日常流量。
+## 本机试用
+
+安装 Python 3.11 或更高版本和 [uv](https://docs.astral.sh/uv/)，在项目根目录执行：
+
+```bash
+uv run --project rag-poc --locked python docs/dashboard-demo/serve.py
+```
+
+打开 `http://127.0.0.1:8765/`，用 `desk`（流通部）、`tech`（技术部）或 `admin`（管理员）登录。本机演示密码均为 `demo1234`。演示站使用虚构数据，不向微信发消息，不调用外部模型。按 `Ctrl+C` 停止，重启后恢复示例。请勿导入真实读者资料或密钥。
 
 ## 核心架构
+
+- **微信云托管**：[app.py](app.py) 在转发模式下接收 `/wechat` 推送，通过 HTTPS 转交自建服务器。云端不做模型推理。
+- **自建服务器**：[relay_receiver.py](relay_receiver.py) 和 [support_backend/](support_backend/) 负责分诊、存储、检索、微信回发和馆员工作台。只有 `0.*` 公开资料参与向量检索，`1.*` 用于固定答案，`9.*` 作为背景资料。
+- **备用工具**：[旧单机服务](wechat-dev-test.service) 仅供回滚，[离线 PoC](rag-poc/README.md) 仅供参考。部署自建服务时仍需使用 `rag-poc/` 的依赖和种子语料。
 
 ```mermaid
 flowchart LR
@@ -38,14 +48,16 @@ flowchart LR
 | [app.py](app.py) | 微信云托管转发入口（含 3 次明确拒收后的静态维护提示） |
 | [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 主服务：Token 鉴权、`x-wx-*` 校验、原始回调日志（`relay-events.jsonl`，`0600`，默认保留 30 天）与 `/relay/*` 接口 |
 | [support_backend/](support_backend/) | 核心业务模块：存储（`schema.py`/`db.py`）、过滤与调度（`filters.py`/`pipeline.py`）、问答与检索（`presets.py`/`decision_client.py`/`knowledge.py`/`responder.py`）、自学习与多模态（`learned_rules.py`/`media.py`）、动态 Markdown 资产迁移与热加载（`assets_migration.py`/`templates.py`/`filter_rules.py`/`prompts.py`/`policies.py`/`articles.py`/`obsidian_cleaner.py`/`rag_pipeline.py`）、模型路由（`model_config.py`/`llm_client.py`）、评测（`eval_*.py`）、监控日志与通知（`monitor.py`/`runtime_logs.py`/`notifications.py`）与后台页面（`dashboard*.py`） |
-| [rag-poc/](rag-poc/) | 只读初始种子语料（`corpus/`：`0.*` 5 份、`1.*` 3 份、`9.*` 3 份）、`uv.lock` 虚拟环境与离线 PoC CLI |
-| [data/](data/) | 脱敏真实样本（[Questions.md](data/Questions.md)）、评测报告目录（`eval/reports/`）与启动种子资产（`seed-assets/`：31 份 Markdown 文件，包括 8 条过滤规则、4 项策略、8 个系统提示词、`BASE.md` 和 10 个模板；`eval/cases.jsonl` 含 68 道只读基线题） |
+| [rag-poc/](rag-poc/) | [种子语料](rag-poc/corpus/)、中继与云托管共用的依赖锁文件 `uv.lock`、离线 PoC CLI |
+| [data/](data/) | [脱敏问题样本](data/Questions.md)、[启动资产](data/seed-assets/)（过滤规则、策略、提示词、馆内常识、模板）和 [68 道只读基线题](data/seed-assets/eval/cases.jsonl)。评测报告在运行时生成。 |
 | [deploy/](deploy/) | Nginx 反代配置（[nginx-wechat-dev-test.conf](deploy/nginx-wechat-dev-test.conf)）与环境变量模板（[wechat-relay.env.example](deploy/wechat-relay.env.example)） |
-| [docs/](docs/) | 馆员指南、技术文档和[演示资源](docs/dashboard-demo/)。查看当前界面请用[隔离演示站](docs/dashboard.md#本机截图演示站)，静态 HTML 只保留历史快照。后台仍使用其中的样式和字体。 |
+| [docs/](docs/) | 馆员指南、技术文档和[演示工具](docs/dashboard-demo/)。正式后台也使用该目录中的样式和字体。 |
 
 ## 环境变量与部署
 
 ### 1. 微信云托管
+
+从仓库根目录使用 [Dockerfile](Dockerfile) 构建镜像。构建上下文只包含回调入口、依赖清单与锁文件、离线问答模块和 Markdown 种子语料。请在云托管控制台配置密钥，不要将密钥写入镜像。
 
 升级前先限制 `/wechat` 只接受微信托管网关的流量，关闭容器公网直连。来源请求头只能用于筛选，不能证明身份。若入口对公网开放，请配置 `WECHAT_TOKEN` 使用签名回调。设置了该令牌时，服务始终校验签名。
 
@@ -60,6 +72,8 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 未配置公众号凭据时，云托管推送模式的维护回复默认使用[微信开放接口服务](https://developers.weixin.qq.com/miniprogram/dev/wxcloudservice/wxcloudrun/src/guide/weixin/open.html)。请先在云托管控制台启用该服务、配置所需接口权限并重新构建服务版本。该模式按微信要求使用 HTTP 访问容器内代理，可通过响应头 `x-openapi-seqid` 核实链路。不要在普通公网主机启用此模式。带公众号凭据的直连调用使用 HTTPS。
 
 ### 2. 自建服务器（`/etc/wechat-relay.env`，权限 `0600`）
+
+在项目根目录执行 `uv sync --project rag-poc --locked`，为中继服务安装锁定的依赖。部署前将配置样例中的域名、证书路径和项目目录替换为实际值。升级已有服务前先[备份完整状态目录](docs/observability.md#容量预警与离线归档)。
 
 新部署分别生成 `RELAY_INGEST_TOKEN` 和 `RELAY_ADMIN_TOKEN`。前者只接收回调，后者能读取读者消息和执行管理操作。旧部署迁移时，先在中继设置独立管理令牌并更新管理客户端，再切换回调令牌，最后移除共享的 `RELAY_AUTH_TOKEN`。
 
@@ -142,4 +156,3 @@ rag-poc/.venv/bin/python -m support_backend eval --layer deterministic --split a
 - [服务监控与结构化运行日志](docs/observability.md)：8 项内置依赖监控与四级脱敏日志检索/导出
 - [待办与暂缓事项清单](docs/backlog.md)：语料补齐、值班出站告警、阈值校准等后续计划
 - [项目背景与演进记录](BACKGROUND.md)、[离线 PoC 参考](rag-poc/README.md)
-- 本地进度和历史材料位于主工作区的 `.history/`，不随仓库克隆。当前进度记在 `.history/PROGRESS.jsonl`，旧动作流水归档为 `.history/PROGRESS.legacy.jsonl`。

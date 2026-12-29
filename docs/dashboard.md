@@ -16,6 +16,8 @@
 
 服务器管理员可用 `sudo cat /etc/wechat-demo/password` 查看演示密码。`sudo systemctl restart wechat-demo` 会清空本次演示的修改、上传文件和登录状态，不影响正式站。公网演示不连接微信或外部模型。
 
+旧版 `/demo` 和 `/demo/` 下的链接在[主站 Nginx 示例](../deploy/nginx-wechat-dev-test.conf)中跳转到演示站首页，不再读取静态 HTML。启用跳转前，先按 [演示站服务配置](../wechat-demo.service) 将代码部署到 `/srv/wechat-demo`，设置独立密码，再配置 [8443 端口反向代理](../deploy/nginx-wechat-demo.conf)。不提供公网演示时，请移除主站的演示跳转规则。
+
 ## 1. 认证与细粒度 RBAC
 
 - **登录入口（`/dashboard/login`）**：名单账号点「MySTU 登录」，不填写工作台密码。使用独立密码账号或环境变量账号时，填写工作台账号和密码，再点「登录工作台」。启用单点登录时，两个入口同页显示；未启用时仅显示密码表单。已绑定汕大账号的独立密码账号可走任一入口，两种方式使用同一账号和权限。
@@ -152,14 +154,13 @@
 
 - **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`236px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
 - **后台运行时样式与字体**：服务端后台加载 [dashboard.css](dashboard-demo/dashboard.css) 与 `fonts/` 中自托管的 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）。`wechat-relay.service` 将两者只读挂载到 `/srv/wechat-relay/`，后台通过 `/dashboard/static/dashboard.css` 和 `/dashboard/static/fonts/{name}` 提供。动态读者文本强制使用无衬线字体，避免缺字混排。
-- **静态演示页范围**：`index.html` 与 `librarian.html` 标注快照 `2026-11-27 16:20`，`eval.html` 是带示例数据的 DEMO，页面数据标记为 `2026-11-30`。这些 HTML 页面各自内嵌样式，不是服务端渲染后台，也不会随后台界面自动更新。仓库 Nginx 示例配置将 `/demo/` 单独映射到 `/var/www/wechat-dashboard-demo/`；只在需要维护静态演示时同步 HTML。后台实际使用 `dashboard.css` 和 `fonts/`，这两项需与当前界面保持一致。
-- 更新 `eval.html` 的内联脚本时，一并更新 Nginx `/demo/` 的 `script-src` SHA-256 校验值。该页只演示本地交互，浏览器禁止表单外发。
+- **演示与截图**：请用[本机演示站](#本机截图演示站)查看当前界面。需要静态截图时，按下方命令在本机生成，不要将快照发布到公网。
 - **维护命令**：
   ```bash
   # 新增标题文案后重建字体子集
   uv run --with fonttools --with brotli python docs/dashboard-demo/fonts/build_font_subset.py
 
   # 渲染静态快照与无头浏览器截图回归
-  uv run python docs/dashboard-demo/render_snapshots.py .tmp/snapshots
+  uv run --project rag-poc --frozen python docs/dashboard-demo/render_snapshots.py .tmp/snapshots
   docs/dashboard-demo/shoot.sh .tmp/snapshots 1440 900
   ```

@@ -2162,7 +2162,7 @@ eval(src);
         text = conf_path.read_text(encoding="utf-8")
         self.assertNotIn("https://$host", text)
         self.assertIn("return 308 https://wechat-dev.997881.xyz$request_uri;", text)
-        self.assertIn("return 308 https://wechat-dev.997881.xyz/demo/;", text)
+        self.assertIn("return 302 https://wechat-dev.997881.xyz:8443/;", text)
         self.assertIn("listen 80 default_server;", text)
         self.assertIn("listen 443 ssl default_server;", text)
         self.assertIn("server_name _;", text)
