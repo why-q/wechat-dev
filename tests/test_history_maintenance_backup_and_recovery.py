@@ -239,7 +239,7 @@ import relay_receiver
 from support_backend import SupportPipeline, SupportStore
 from support_backend.dashboard import create_dashboard_router
 from tests.test_dashboard import _ASGIClient, _basic_auth
-from tests.test_history_maintenance import HistoryMaintenanceRouteTests
+from tests._history_maintenance_fixtures import _HistoryMaintenanceRouteTestsSupport
 
 root, archive, boundary = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 app = FastAPI()
@@ -289,7 +289,7 @@ with SupportStore(root / "support.sqlite") as store:
     store.restore_from_sqlite = intercept_restore
     relay.publish_history_restore = intercept_publish
     os.replace = intercept_rename
-    body, content_type = HistoryMaintenanceRouteTests._multipart_body(
+    body, content_type = _HistoryMaintenanceRouteTestsSupport._multipart_body(
         {"confirm": "yes"}, ("backup_file", "history.zip", archive.read_bytes())
     )
     response = _ASGIClient(app).request("POST", "/dashboard/admin/history/restore", headers={
