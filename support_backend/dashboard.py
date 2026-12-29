@@ -7,6 +7,7 @@ from .dashboard_page_support import (
     _MAX_REPLY_MULTIPART_BYTES,
     _MAX_STAFF_FEEDBACK_MULTIPART_BYTES,
     _find_stylesheet_path,
+    _load_stylesheet,
     _font_candidates,
 )
 from .db import DEFAULT_FEEDBACK_EXPORT_LIMIT

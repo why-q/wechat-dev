@@ -3,10 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 import unittest
 
+from support_backend.dashboard import _load_stylesheet
+
 class AnnouncementsCssCraftTests(unittest.TestCase):
     def test_dashboard_css_follows_reading_room_craft_rules(self) -> None:
         css_path = Path(__file__).resolve().parents[1] / "docs" / "dashboard-demo" / "dashboard.css"
-        css_text = css_path.read_text(encoding="utf-8")
+        css_text = _load_stylesheet(css_path).decode('utf-8')
 
         self.assertNotIn("pinned-board-strip", css_text)
         self.assertIn("html.theme-switching .ann-bell-btn", css_text)

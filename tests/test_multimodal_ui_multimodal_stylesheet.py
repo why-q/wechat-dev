@@ -3,10 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 import unittest
 
+from support_backend.dashboard import _load_stylesheet
+
 class MultimodalStylesheetTests(unittest.TestCase):
     def test_dashboard_css_contains_all_multimodal_selectors_and_themes(self) -> None:
         css_path = Path(__file__).resolve().parent.parent / "docs" / "dashboard-demo" / "dashboard.css"
-        css = css_path.read_text(encoding="utf-8")
+        css = _load_stylesheet(css_path).decode('utf-8')
 
         required_selectors = (
             ".msg-link-card",
