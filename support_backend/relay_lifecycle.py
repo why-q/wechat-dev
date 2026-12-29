@@ -22,7 +22,8 @@ from support_backend import (
 from support_backend.asset_restore import recover_asset_restore
 from support_backend.assets_migration import resolve_active_presets_dirs
 from support_backend.filter_rules import FilterRuleCatalog
-from support_backend.knowledge import Tier2KnowledgeResponder, recover_tier2_index
+from support_backend.knowledge import Tier2KnowledgeResponder
+from support_backend.knowledge_index import recover_tier2_index
 from support_backend.llm_client import UnifiedModelRouter
 from support_backend.media import MediaStore, StaffFeedbackMediaStore, recover_pending_uploads
 from support_backend.model_config import ModelRegistry

@@ -22,8 +22,6 @@ from tests._logs_instrumentation_fixtures import (
 class LogsInstrumentationFlowTestsCrossComponentDelivery(_LogsInstrumentationFlowTestsSupport):
     def test_relay_wechat_inbound_logs_share_sqlite_seq_after_store_divergence(self) -> None:
         """`wechat.inbound` and downstream logs must share SQLite `inbound_events.seq` even when JSONL resets."""
-        from support_backend.filters import classify_message
-
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             log_path = root / "relay-events.jsonl"

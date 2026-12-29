@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from support_backend import SupportStore, dashboard_backup, dashboard_rag
+from support_backend import SupportStore, dashboard_backup, dashboard_rag, dashboard_rag_archive
 
 
 _SQLITE_HEADER = b"SQLite format 3\x00"
@@ -64,7 +64,7 @@ def _directory_limits(*, directory_bytes: int, entries: int):
             _MAX_BACKUP_ZIP_ENTRIES=entries,
         ),
         patch.multiple(
-            dashboard_rag,
+            dashboard_rag_archive,
             _MAX_ZIP_IMPORT_DIRECTORY_BYTES=directory_bytes,
             _MAX_ZIP_IMPORT_ENTRIES=entries,
         ),

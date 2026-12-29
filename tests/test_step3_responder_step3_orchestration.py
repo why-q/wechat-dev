@@ -79,7 +79,6 @@ class Step3OrchestrationTests(unittest.TestCase):
 
         class TimeoutDecisionClient:
             def evaluate(self, *, state, questions):
-                from support_backend import DecisionClientError
                 raise DecisionClientError("timeout")
 
         def tier2_handler(q: str, ctx: str, allow_clarify: bool) -> Tier2Result:
@@ -270,8 +269,6 @@ class Step3OrchestrationTests(unittest.TestCase):
         asyncio.run(run_http())
 
     def test_joint_systemone_case_relation_new_topic_ack_and_timeout_during_takeover(self):
-        from support_backend.decision_client import DecisionAnswer, DecisionClientError
-
         async def scenario():
             store = SupportStore(
                 self.db_path,

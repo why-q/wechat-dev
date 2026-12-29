@@ -217,8 +217,6 @@ class InboxProjectionTestsHandoffAndSensitiveCases(_InboxProjectionTestsSupport)
                 store.close()
 
     def test_explicit_handoff_history_includes_answered_previous_topic(self):
-        from support_backend.dashboard_inbox import format_inbox_history_payload
-
         now = [1_800_000_000.0]
         with tempfile.TemporaryDirectory() as temp:
             store = SupportStore(Path(temp) / "handoff_history.db", clock=lambda: now[0], merge_enabled=False)

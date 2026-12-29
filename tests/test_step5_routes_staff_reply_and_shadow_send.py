@@ -17,7 +17,6 @@ from tests._step5_routes_fixtures import (
 
 class Step5EndToEndRouteTestsStaffReplyAndShadowSend(_Step5EndToEndRouteTestsSupport):
     def test_concurrent_staff_replies_serialized_per_reader_against_quota(self):
-        import threading
         from support_backend.pipeline import _ReaderReplyLockPool
 
         # Seed reader A with an inbox message, an open staff case, and 4 prior sent replies (1 slot left of 5)

@@ -365,7 +365,6 @@ class TestScorecardMarkdown(unittest.TestCase):
                 )
 
     def test_e2e_and_retrieval_backoff_retry_and_exact_error_codes(self) -> None:
-        from support_backend.decision_client import DecisionClientError
         from support_backend.llm_client import ModelRouterError
 
         case = EvalCase(

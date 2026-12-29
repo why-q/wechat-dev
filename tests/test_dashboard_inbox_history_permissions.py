@@ -13,8 +13,6 @@ from tests._dashboard_inbox_fixtures import (
 
 class InboxProjectionTestsHistoryPermissions(_InboxProjectionTestsSupport):
     def test_inbox_history_excludes_shadow_replies_until_promoted(self):
-        from support_backend.dashboard_inbox import format_inbox_history_payload
-
         now = [1_800_000_000.0]
         reader = "o_secret_shadow_hist_reader"
         with tempfile.TemporaryDirectory() as temp:
@@ -198,7 +196,6 @@ class InboxProjectionTestsHistoryPermissions(_InboxProjectionTestsSupport):
             PERM_VIEW_WORKBENCH,
         )
         from support_backend.dashboard import _LIBRARIAN_TABS_SCRIPT, create_dashboard_router
-        from support_backend.dashboard_inbox import format_inbox_history_payload
 
         def _req(
             app: FastAPI,

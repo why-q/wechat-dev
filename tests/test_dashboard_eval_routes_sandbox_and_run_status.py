@@ -130,9 +130,7 @@ class TestDashboardEvalRoutesSandboxAndRunStatus(_TestDashboardEvalRoutesSupport
         self.assertIn("任务未自动重跑", page.text)
 
     def test_eval_validation_skipped_off_cases_tab_sandbox_prefill_index_refresh_and_msg_sanitization(self) -> None:
-        from types import SimpleNamespace
         from unittest import mock
-        from support_backend import dashboard as dashboard_module
 
         # 1) validate_eval_cases is ONLY called on tab=cases, skipped on runs/sandbox/candidates and POST sandbox
         with mock.patch.object(dashboard_module, "validate_eval_cases") as mocked_val:

@@ -15,8 +15,6 @@ class InboxProjectionTestsHistoryChains(_InboxProjectionTestsSupport):
     def test_inbox_history_new_topic_only_returns_single_message_and_isolates_prior_topics(self):
         import json
 
-        from support_backend.dashboard_inbox import format_inbox_history_payload
-
         now = [1_800_000_000.0]
         secret_reader = "o_secret_history_reader_99"
         secret_account = "gh_secret_acct_99"
@@ -300,8 +298,6 @@ class InboxProjectionTestsHistoryChains(_InboxProjectionTestsSupport):
                 store.close()
 
     def test_inbox_history_clarification_chain_and_merged_batch(self):
-        from support_backend.dashboard_inbox import format_inbox_history_payload
-
         now = [1_800_000_000.0]
         reader = "o_secret_clarify_reader"
         with tempfile.TemporaryDirectory() as temp:

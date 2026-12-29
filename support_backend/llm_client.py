@@ -6,14 +6,13 @@ from contextlib import AbstractContextManager
 import time
 from typing import Any, Callable, Mapping, Sequence
 
-from .decision_client import DecisionAnswer, DecisionClientError, SystemOneClient
+from .decision_client import DecisionAnswer
 from .llm_client_decision import _ModelDecisionMethods
 from .llm_client_requests import _ModelRequestMethods
 from .llm_client_support import (
     DEFAULT_BACKOFF_BASE_SECONDS,
     DEFAULT_BACKOFF_MAX_SECONDS,
     DEFAULT_TRANSIENT_RETRIES,
-    RETRYABLE_TRANSIENT_CODES,
     ChatCallResult,
     ChatCallerFn,
     EmbeddingCallerFn,
@@ -32,7 +31,6 @@ from .llm_client_support import (
     _is_param_compatibility_error,
     _open_openai_client,
     _parse_chat_decision_json,
-    _parse_retry_after_seconds,
     _provider_concurrency_key,
     _safe_exc_code,
     build_reasoning_kwargs,
@@ -40,18 +38,13 @@ from .llm_client_support import (
 from .model_config import (
     CHAT_COMPATIBLE_PROTOCOLS,
     DEFAULT_PROVIDER_MAX_CONCURRENCY,
-    PROTOCOL_OPENAI_CHAT,
-    PROTOCOL_OPENAI_RESPONSES,
     SLOT_RAG_EMBEDDING,
     SLOT_TIER1_DECISION,
     VALID_PROTOCOLS,
     ModelRegistry,
     ResolvedModel,
-    normalize_openai_base_url,
 )
-from .prompts import render_prompt_placeholders
-from .runtime_logs import log_debug, log_error, log_info, log_warning
-from .shared import build_ssrf_safe_httpx_client, extract_json_object, normalized_url_origin
+from .runtime_logs import log_warning
 
 
 class UnifiedModelRouter(_ModelRequestMethods, _ModelDecisionMethods):

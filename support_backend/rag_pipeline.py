@@ -23,7 +23,6 @@ from .rag_pipeline_support import (
     VALID_PROMOTE_TARGETS,
     safe_promoted_filename,
 )
-from .shared import atomic_write_text
 
 
 class RagPromotionManager(_RagPromotionRebuildMixin, _RagPromotionPromotionMixin, _RagPromotionCorpusMixin):

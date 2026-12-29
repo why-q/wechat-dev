@@ -16,7 +16,6 @@ class DashboardRouteTestsFocusInboxScript(_DashboardRouteTestsSupport):
         import re as _re
         import shutil
         import subprocess
-        from unittest import mock
 
         from support_backend.dashboard import (
             _ADMIN_ALLOWLIST_SCRIPT,
@@ -332,9 +331,6 @@ class DashboardRouteTestsFocusInboxScript(_DashboardRouteTestsSupport):
             self.assertEqual(r_sb.status_code, 200)
 
         # 9) JS syntax check (node --check) + behavioral Node tests for updated scripts
-        import shutil
-        import subprocess
-
         node_bin = shutil.which("node")
         self.assertIsNotNone(node_bin, "node is required to validate inline dashboard JS")
         for label, src in (

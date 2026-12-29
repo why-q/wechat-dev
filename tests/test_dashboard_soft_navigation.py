@@ -38,7 +38,6 @@ class DashboardRouteTestsSoftNavigation(_DashboardRouteTestsSupport):
         self.assertIn(".view-swap-loading", css_res.text)
         self.assertIn(".view-swap-enter", css_res.text)
 
-        import json
         import shutil
         import subprocess
 

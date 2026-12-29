@@ -69,8 +69,6 @@ class Step5EndToEndRouteTestsPresetPublishAndReview(_Step5EndToEndRouteTestsSupp
 
         # 2) Concurrent publish + reject while slow LLM audit runs OUTSIDE preset_publish_lock:
         # reject completes during audit without deadlocking, and publish aborts with conflict!
-        import threading
-
         d2 = self.store.create_preset_draft(
             source_question="并发锁测试问题",
             staff_reply="静音舱可通过预约系统提前一天预约，每次两小时。",
@@ -308,7 +306,6 @@ class Step5EndToEndRouteTestsPresetPublishAndReview(_Step5EndToEndRouteTestsSupp
         self.assertEqual(self.store.list_preset_drafts(limit=50), [])
 
     def test_concurrent_cross_draft_publish_and_direct_edit_collision_never_corrupts_catalog(self):
-        import threading
         from unittest import mock
 
         admin_cookie = self._login("admin", "admin-secret-password")

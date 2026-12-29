@@ -22,7 +22,6 @@ class Step5EndToEndRouteTestsLibrarianUiCopy(_Step5EndToEndRouteTestsSupport):
             PERM_REVIEW_PRESET,
             PERM_VIEW_WORKBENCH,
         )
-        from support_backend.dashboard import create_dashboard_router
 
         class _VisibleTextExtractor(HTMLParser):
             def __init__(self) -> None:
@@ -237,7 +236,6 @@ class Step5EndToEndRouteTestsLibrarianUiCopy(_Step5EndToEndRouteTestsSupport):
                 self.assertNotIn(token, visible, msg=f"Found jargon {token!r} on {url} (env librarian)")
 
         # 4) All four _librarian_reply_mode branches and notification user-facing copy
-        from types import SimpleNamespace
         from support_backend.dashboard import _librarian_reply_mode
         from support_backend.notifications import (
             NOTIFICATION_LEVELS,

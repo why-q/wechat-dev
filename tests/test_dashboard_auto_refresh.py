@@ -10,7 +10,6 @@ from tests._dashboard_fixtures import (
 
 class DashboardRouteTestsAutoRefresh(_DashboardRouteTestsSupport):
     def test_librarian_workbench_auto_refresh_payload_and_js_runtime(self):
-        import json
         import shutil
         import subprocess
 
@@ -53,9 +52,6 @@ class DashboardRouteTestsAutoRefresh(_DashboardRouteTestsSupport):
         self.assertGreaterEqual(payload["open_total"], 1)
 
         # 2) Node.js runtime verification of _LIBRARIAN_TABS_SCRIPT auto-refresh behavior
-        import shutil
-        import subprocess
-
         node_bin = shutil.which("node")
         if not node_bin:
             self.skipTest("node not available")

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from support_backend import assets_migration
-from support_backend.assets_migration import migrate_runtime_assets, read_seed_state
+from support_backend.assets_migration import migrate_runtime_assets
 
 def _migrate_with_seed_state_barrier(options, ready, resume, result) -> None:
     read_seed_state = assets_migration.read_seed_state

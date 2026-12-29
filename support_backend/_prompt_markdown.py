@@ -521,7 +521,7 @@ def validate_prompt_markdown(
         )
 
     if not dangerous_found and (
-        any(_contains_dangerous_html(field) for field in (title, description, body, slot))
+        any(_contains_dangerous_html(value) for value in (title, description, body, slot))
         or _contains_dangerous_html(extra_meta)
     ):
         errors.append("提示词内容包含不安全的 HTML 标签（禁止 script/iframe/style/object/embed）")

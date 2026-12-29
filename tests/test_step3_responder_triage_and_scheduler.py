@@ -309,7 +309,6 @@ class PipelineFiltersAndKnowledgeRegressionTests(_PipelineFiltersAndKnowledgeReg
             store.close()
 
     def test_malformed_route_degrades_to_tier2_and_unknown_copy_is_honest(self):
-        from support_backend.decision_client import DecisionAnswer
         from support_backend.filters import classify_message
         from support_backend.responder import UNKNOWN_SCOPE_TEMPLATE_REPLY
         from support_backend.schema import FlushOutcome

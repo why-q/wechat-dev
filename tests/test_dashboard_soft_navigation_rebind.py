@@ -10,7 +10,6 @@ from tests._dashboard_fixtures import (
 
 class DashboardRouteTestsSoftNavigationRebind(_DashboardRouteTestsSupport):
     def test_librarian_script_rebinds_after_soft_nav_from_filtered_views(self) -> None:
-        import json
         import shutil
         import subprocess
 

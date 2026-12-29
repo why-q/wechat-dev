@@ -19,7 +19,6 @@ from tests._step3_responder_fixtures import (
 
 class PipelineFiltersAndKnowledgeRegressionTestsCaseClosureAndFollowups(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_closed_case_relation_72h_windows_and_fallback(self):
-        from support_backend.decision_client import DecisionAnswer, DecisionClientError
         from support_backend.filters import classify_message
         from support_backend.schema import FlushOutcome
 
@@ -494,7 +493,6 @@ class PipelineFiltersAndKnowledgeRegressionTestsCaseClosureAndFollowups(_Pipelin
             store.close()
 
     def test_followups_after_clarification_match_closed_cases_on_current_text(self):
-        from support_backend.decision_client import DecisionAnswer, DecisionClientError
         from support_backend.filters import classify_message
         from support_backend.schema import FlushOutcome
 

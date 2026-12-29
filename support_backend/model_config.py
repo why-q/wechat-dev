@@ -29,7 +29,6 @@ from ._model_config_data import (
     _parse_max_concurrency,
     _resolve_allow_private_from_env,
     generate_safe_id,
-    validate_http_base_url,
 )
 from ._model_config_types import (
     ModelConfig,

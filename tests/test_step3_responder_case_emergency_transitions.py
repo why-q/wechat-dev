@@ -20,7 +20,6 @@ from tests._step3_responder_fixtures import (
 
 class PipelineFiltersAndKnowledgeRegressionTestsCaseEmergencyTransitions(_PipelineFiltersAndKnowledgeRegressionTestsSupport):
     def test_decision_route_emergency_overrides_active_case_and_creates_emergency_case(self):
-        from support_backend.decision_client import DecisionAnswer
         from support_backend.filters import EMERGENCY_CONTACT_REPLY, classify_message
         from support_backend.schema import FlushOutcome
 
@@ -100,7 +99,6 @@ class PipelineFiltersAndKnowledgeRegressionTestsCaseEmergencyTransitions(_Pipeli
             store.close()
 
     def test_decision_route_emergency_overrides_same_case_ack_across_active_statuses(self):
-        from support_backend.decision_client import DecisionAnswer
         from support_backend.filters import EMERGENCY_CONTACT_REPLY, classify_message
         from support_backend.schema import FlushOutcome
 
@@ -206,7 +204,6 @@ class PipelineFiltersAndKnowledgeRegressionTestsCaseEmergencyTransitions(_Pipeli
                     store.close()
 
     def test_open_case_same_case_ack_auto_closes_and_gates_tier1b_log_dest(self):
-        from support_backend.decision_client import DecisionAnswer
         from support_backend.filters import classify_message
         from support_backend.schema import FlushOutcome
 

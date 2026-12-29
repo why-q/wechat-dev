@@ -79,7 +79,6 @@ class SystemOneClientLoopbackTests(unittest.TestCase):
     def test_systemone_ssrf_dns_pinning_allow_private_and_http_exception(self):
         import http.client
         import socket
-        from support_backend.decision_client import DecisionClientError
 
         q = {"route": {"type": "choice", "instructions": "r", "criteria": {"public_qa": "qa"}}}
 
