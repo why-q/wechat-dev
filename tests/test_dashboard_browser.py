@@ -114,6 +114,8 @@ class DashboardBrowserTests(unittest.TestCase):
         dismiss.click()
         expect(announcement).to_be_hidden()
 
+        cases = page.locator('.view-tabs a[href*="view=cases"]')
+        self.assert_layout(cases)
         menu = page.locator(".sidebar-open-btn")
         home = page.get_by_role("link", name="馆员工作台")
         if mobile:
@@ -139,7 +141,8 @@ class DashboardBrowserTests(unittest.TestCase):
         if mobile:
             page.locator(".sidebar-collapse-btn").tap()
             expect(page.locator("#sidebar-toggle")).not_to_be_checked()
-        cases = page.locator('.view-tabs a[href*="view=cases"]')
+        # Sidebar interactions may leave the workbench vertically scrolled.
+        cases.scroll_into_view_if_needed()
         self.assert_layout(cases)
         cases.click()
         case = page.locator(".queue-row").filter(has_text="扫描仪卡纸")
