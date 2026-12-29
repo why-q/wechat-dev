@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Server-rendered Bulletin Board (公告板) HTML components, librarian reminder trigger, and modal script."""
+
+from __future__ import annotations
 
 from .dashboard_announcements_common import (
     ANNOUNCEMENT_TITLE_MAX_LEN,

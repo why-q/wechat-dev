@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Standalone live airport-style message routing flight-map page for /dashboard/flow.
 
 Pure server-rendered HTML + inline SVG airspace topology with strict escaping,
@@ -8,6 +6,8 @@ zero inline event handlers, zero cross-tab navigation jumps, rich in-place
 message details, live speed regulation, and a compact SHA-256 CSP-hashable
 progressive enhancement script using safe DOM APIs only (never innerHTML).
 """
+
+from __future__ import annotations
 
 from .dashboard_flow_common import (
     _escape,

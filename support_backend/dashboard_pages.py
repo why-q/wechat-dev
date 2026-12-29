@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Pure server-rendered HTML pages for dashboard login, RBAC user admin, and `1.` preset dual-review."""
+
+from __future__ import annotations
 
 from .dashboard_pages_login import (
     _VALID_PRESET_TABS,

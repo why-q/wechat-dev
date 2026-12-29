@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Server-rendered Librarian Workbench components (cases queue, close forms, feedback, charts)."""
+
+from __future__ import annotations
 
 from .dashboard_librarian_common import (
     _IMAGE_PLACEHOLDER_TEXTS,

@@ -1,11 +1,11 @@
-from __future__ import annotations
-
 """Admin Runtime System Logs Reading Room SSR renderer, JSON serializer, CSS, and JS.
 
 Pure server-rendered HTML with strict escaping, CSS custom properties only (Light/Dark/System
 theme compatible), zero inline event handlers, and a compact SHA-256 CSP-hashable progressive
 enhancement script using safe DOM APIs only (never innerHTML).
 """
+
+from __future__ import annotations
 
 from .dashboard_logs_common import (
     UTC_PLUS_8,

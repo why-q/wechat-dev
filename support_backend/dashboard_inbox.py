@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Librarian inbox rendering (compact list with optional 48h direct reply)."""
+
+from __future__ import annotations
 
 from .dashboard_inbox_common import (
     WECHAT_UNSUPPORTED_FRIENDLY_TEXT,

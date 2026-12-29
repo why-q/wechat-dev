@@ -1,7 +1,3 @@
-from __future__ import annotations
-
-import os
-
 """Admin RAG document catalog, Markdown upload/staging, and Reading Room SSR renderer.
 
 Inspects all knowledge layers without invoking embedding/LLM APIs:
@@ -10,6 +6,10 @@ Inspects all knowledge layers without invoking embedding/LLM APIs:
 - Background (`9.*.md`) reference documents
 - Staged/uploaded `.md` documents in ``SUPPORT_ARTICLES_DIR`` (isolated from live RAG index)
 """
+
+from __future__ import annotations
+
+import os
 
 from collections.abc import Callable
 from dataclasses import replace as dataclass_replace

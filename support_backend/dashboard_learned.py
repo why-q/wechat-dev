@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Server-rendered HTML & scoped CSS for unified Templates & Learned Lexicon UI."""
+
+from __future__ import annotations
 
 from .dashboard_learned_common import (
     _icon,

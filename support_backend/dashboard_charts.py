@@ -1,11 +1,11 @@
-from __future__ import annotations
-
 """Pure inline SVG charts and admin overview renderers for the live dashboard.
 
 Zero JavaScript, zero external dependencies, strict HTML/SVG escaping, and
 complete zero/empty/extreme-value safety. Reuses the exact CSS classes from
 ``docs/dashboard-demo/dashboard.css``.
 """
+
+from __future__ import annotations
 
 from .dashboard_charts_primitives import (
     _SAFE_BADGE_CLASSES,

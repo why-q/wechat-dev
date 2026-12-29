@@ -1,11 +1,11 @@
-from __future__ import annotations
-
 """Admin Service & API Monitor Reading Room SSR renderer, inline SVG charts, CSS, and JS.
 
 Pure server-rendered HTML with strict escaping, CSS custom properties only (Day/Night/System
 theme compatible), zero inline event handlers, and a compact SHA-256 CSP-hashable progressive
 enhancement script.
 """
+
+from __future__ import annotations
 
 from .dashboard_monitor_common import (
     UTC_PLUS_8,

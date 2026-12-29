@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """Server-rendered Staff Feedback (馆员问题反馈 / 馆员反馈) HTML components and client script."""
+
+from __future__ import annotations
 
 from .dashboard_staff_feedback_common import (
     STAFF_FEEDBACK_TITLE_MAX_LEN,
