@@ -98,6 +98,8 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         for username in ("admin", "department_user", "circulation_user", "other_user", "unassigned_user"):
             inbox = await self.request(username, "GET", "/dashboard/librarian?view=inbox")
             response = await self.request(username, "GET", f"/dashboard/librarian/inbox/{self.event.seq}/history")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("private-reader-one", response.text)
             history = response.json()
             self.assertEqual(inbox.status_code, 200)
             self.assertIn(label, inbox.text)
@@ -431,6 +433,9 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
         catalog = PresetCatalog.from_dir(active_dir)
         self.app.state.support_responder = SimpleNamespace(preset_catalog=catalog, dynamic_presets_dir=active_dir)
         fixed_match = catalog.match_exact("开馆时间")
+        self.assertIsNotNone(fixed_match)
+        self.assertTrue(fixed_match.body)
+        fixed_body = fixed_match.body
         files_before = {p.name: p.read_bytes() for p in active_dir.glob("1.*.md")}
         case = self.store.create_staff_case(
             account_id="library", reader_id="draft-reader", summary="静音舱怎么预约？", latest_message="静音舱怎么预约？",
@@ -459,13 +464,21 @@ class DepartmentAuthorizationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.store.get_staff_case_target(case.case_id)["status"], expected_status)
                 allowed = await self.request("department_user", "POST", path, data={"view": "cases"})
                 self.assertIn("draft-created", allowed.headers["location"])
+                active_catalog = self.app.state.support_responder.preset_catalog
+                self.assertIsNone(active_catalog.match_exact("静音舱怎么预约"))
+                fixed_after = active_catalog.match_exact("开馆时间")
+                self.assertIsNotNone(fixed_after)
+                self.assertTrue(fixed_after.body)
+                self.assertEqual(fixed_after.body, fixed_body)
                 self.assertEqual(len(self.store.list_preset_drafts(status="draft")), count)
                 self.assertEqual(self.store.list_preset_drafts(status="published"), [])
                 if expected_status == "replied":
                     self.store.close_staff_case(case.case_id, resolution_note="private note", closed_by="department_user",
                                                 expected_department=self.department)
         self.assertEqual(files_before, {p.name: p.read_bytes() for p in active_dir.glob("1.*.md")})
-        self.assertEqual(PresetCatalog.from_dir(active_dir).match_exact("开馆时间"), fixed_match)
+        reloaded_catalog = PresetCatalog.from_dir(active_dir)
+        self.assertEqual(reloaded_catalog.match_exact("开馆时间"), fixed_match)
+        self.assertIsNone(reloaded_catalog.match_exact("静音舱怎么预约"))
         self.assertEqual({draft["staff_reply"] for draft in self.store.list_preset_drafts(status="draft")}, {reply})
         self.assertEqual((await self.request("department_user", "GET", "/dashboard/presets?tab=draft")).status_code, 403)
         self.assertEqual((await self.request("department_user", "GET", "/dashboard/presets?tab=active")).status_code, 200)
