@@ -11,9 +11,8 @@ import logging
 import os
 import re
 import time
-import traceback
 import uuid
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -114,6 +113,10 @@ from support_backend.relay_client import (
 
 import support_backend.relay_routes as _relay_routes
 from support_backend.relay_routes import RelayRouteDependencies as _RelayRouteDependencies
+
+
+import support_backend.relay_lifecycle as _relay_lifecycle
+from support_backend.relay_lifecycle import RelayLifecycleDependencies as _RelayLifecycleDependencies
 
 
 _AUTH_TOKEN = os.environ.get("RELAY_AUTH_TOKEN", "")
@@ -579,437 +582,95 @@ async def _read_json_object(
     return payload
 
 
+def _relay_lifecycle_dependencies() -> _RelayLifecycleDependencies:
+    return _RelayLifecycleDependencies(
+        module_file=__file__,
+        ArticleArchiveStore=ArticleArchiveStore,
+        FilterRuleCatalog=FilterRuleCatalog,
+        MediaStore=MediaStore,
+        ModelRegistry=ModelRegistry,
+        PolicyCatalog=PolicyCatalog,
+        PresetCatalog=PresetCatalog,
+        PromptCatalog=PromptCatalog,
+        RagPromotionManager=RagPromotionManager,
+        RelayEventStore=RelayEventStore,
+        ServiceMonitor=ServiceMonitor,
+        StaffFeedbackMediaStore=StaffFeedbackMediaStore,
+        SupportPipeline=SupportPipeline,
+        SupportResponder=SupportResponder,
+        SupportStore=SupportStore,
+        TemplateCatalog=TemplateCatalog,
+        Tier2KnowledgeResponder=Tier2KnowledgeResponder,
+        UnifiedModelRouter=UnifiedModelRouter,
+        _APP_ID=_APP_ID,
+        _APP_SECRET=_APP_SECRET,
+        _CLOUD_ECHO_TEXT=_CLOUD_ECHO_TEXT,
+        _CLOUD_EXPECTED_APPID=_CLOUD_EXPECTED_APPID,
+        _CLOUD_EXPECTED_ENV=_CLOUD_EXPECTED_ENV,
+        _CLOUD_EXPECTED_SOURCE=_CLOUD_EXPECTED_SOURCE,
+        _DIRECT_CLIENT=_DIRECT_CLIENT,
+        _DIRECT_ECHO_TEXT=_DIRECT_ECHO_TEXT,
+        _LOGGER=_LOGGER,
+        _LOG_PATH=_LOG_PATH,
+        _SUPPORT_AUTO_LEARN_ENABLED=_SUPPORT_AUTO_LEARN_ENABLED,
+        _SUPPORT_AUTO_REPLY_ENABLED=_SUPPORT_AUTO_REPLY_ENABLED,
+        _SUPPORT_CASE_RELATION_MIN_CONFIDENCE=_SUPPORT_CASE_RELATION_MIN_CONFIDENCE,
+        _SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS=_SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS,
+        _SUPPORT_CORPUS_DIR_RAW=_SUPPORT_CORPUS_DIR_RAW,
+        _SUPPORT_DB_PATH_RAW=_SUPPORT_DB_PATH_RAW,
+        _SUPPORT_GRAY_ENROLL_KEYWORD=_SUPPORT_GRAY_ENROLL_KEYWORD,
+        _SUPPORT_IMMEDIATE_MAX_PREEMPTS=_SUPPORT_IMMEDIATE_MAX_PREEMPTS,
+        _SUPPORT_INDEX_DIR_RAW=_SUPPORT_INDEX_DIR_RAW,
+        _SUPPORT_LEARN_AUTO_MIN_CONFIDENCE=_SUPPORT_LEARN_AUTO_MIN_CONFIDENCE,
+        _SUPPORT_LEARN_AUTO_MIN_READERS=_SUPPORT_LEARN_AUTO_MIN_READERS,
+        _SUPPORT_LOG_DEBUG_RETENTION_DAYS=_SUPPORT_LOG_DEBUG_RETENTION_DAYS,
+        _SUPPORT_LOG_MAX_ROWS=_SUPPORT_LOG_MAX_ROWS,
+        _SUPPORT_LOG_RETENTION_DAYS=_SUPPORT_LOG_RETENTION_DAYS,
+        _SUPPORT_LONG_ANSWER_CHARS=_SUPPORT_LONG_ANSWER_CHARS,
+        _SUPPORT_MAX_WAIT_SECONDS=_SUPPORT_MAX_WAIT_SECONDS,
+        _SUPPORT_MERGE_ENABLED=_SUPPORT_MERGE_ENABLED,
+        _SUPPORT_MONITOR_ENABLED=_SUPPORT_MONITOR_ENABLED,
+        _SUPPORT_MONITOR_INTERVAL_SECONDS=_SUPPORT_MONITOR_INTERVAL_SECONDS,
+        _SUPPORT_MONITOR_RETENTION_DAYS=_SUPPORT_MONITOR_RETENTION_DAYS,
+        _SUPPORT_PRESET_MIN_CONFIDENCE=_SUPPORT_PRESET_MIN_CONFIDENCE,
+        _SUPPORT_QUIET_SECONDS=_SUPPORT_QUIET_SECONDS,
+        _SUPPORT_RAG_PRESET_SCAN_ENABLED=_SUPPORT_RAG_PRESET_SCAN_ENABLED,
+        _SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS=_SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS,
+        _SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE=_SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE,
+        _SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE=_SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE,
+        _SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE=_SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE,
+        _SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE=_SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE,
+        _SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE=_SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE,
+        _SUPPORT_TIER2_ENABLED=_SUPPORT_TIER2_ENABLED,
+        _SUPPORT_TIER2_MIN_SCORE=_SUPPORT_TIER2_MIN_SCORE,
+        _SUPPORT_TIER2_TOP_K=_SUPPORT_TIER2_TOP_K,
+        _build_support_pipeline_kwargs=_build_support_pipeline_kwargs,
+        _build_support_store_kwargs=_build_support_store_kwargs,
+        _clear_application_state=_clear_application_state,
+        _effective_admin_token=_effective_admin_token,
+        _effective_ingest_token=_effective_ingest_token,
+        _resolve_articles_dir=_resolve_articles_dir,
+        _resolve_media_dir=_resolve_media_dir,
+        _resolve_staff_feedback_media_dir=_resolve_staff_feedback_media_dir,
+        attach_log_store=attach_log_store,
+        detach_log_store=detach_log_store,
+        format_exception_detail=format_exception_detail,
+        install_stdlib_log_handler=install_stdlib_log_handler,
+        log_info=log_info,
+        log_warning=log_warning,
+        migrate_runtime_assets=migrate_runtime_assets,
+        recover_asset_restore=recover_asset_restore,
+        recover_pending_uploads=recover_pending_uploads,
+        recover_tier2_index=recover_tier2_index,
+        resolve_active_presets_dirs=resolve_active_presets_dirs,
+        uninstall_stdlib_log_handler=uninstall_stdlib_log_handler,
+    )
+
+
 @asynccontextmanager
 async def _lifespan(application: FastAPI):
-    if not _effective_ingest_token() and not _effective_admin_token():
-        raise RuntimeError(
-            "RELAY_AUTH_TOKEN (or RELAY_INGEST_TOKEN / RELAY_ADMIN_TOKEN) must be set before starting the relay receiver"
-        )
-    support_store: SupportStore | None = None
-    pipeline: SupportPipeline | None = None
-    service_monitor: ServiceMonitor | None = None
-    try:
-        db_path = (
-            Path(_SUPPORT_DB_PATH_RAW)
-            if _SUPPORT_DB_PATH_RAW
-            else (_LOG_PATH.parent / "library-support.db")
-        )
-        media_store = MediaStore(_resolve_media_dir(db_path))
-        application.state.media_store = media_store
-        staff_feedback_media_store = StaffFeedbackMediaStore(
-            _resolve_staff_feedback_media_dir(db_path)
-        )
-        application.state.staff_feedback_media_store = staff_feedback_media_store
-        max_wait_seconds = max(_SUPPORT_MAX_WAIT_SECONDS, _SUPPORT_QUIET_SECONDS)
-        support_store = SupportStore(
-            db_path,
-            **_build_support_store_kwargs(
-                max_wait_seconds=max_wait_seconds,
-                media_store=media_store,
-                staff_feedback_media_store=staff_feedback_media_store,
-            ),
-        )
-        # Only the next generation can have been staged without a committed SQLite clear.
-        recover_epoch = support_store.maintenance_epoch + 1
-        await asyncio.to_thread(media_store.restore_history_clear, recover_epoch)
-        reader_root = media_store.root_dir
-        feedback_root = staff_feedback_media_store.root_dir
-        reader_names = support_store.list_retained_media_storage_names
-        feedback_names = support_store.list_staff_feedback_media_storage_names
-        shared_root = os.path.realpath(reader_root) == os.path.realpath(feedback_root)
-
-        def shared_names() -> list[str]:
-            return reader_names() + feedback_names()
-
-        for root, load_names in ((reader_root, reader_names), (feedback_root, feedback_names)):
-            try:
-                await asyncio.to_thread(recover_pending_uploads, root, shared_names if shared_root else load_names)
-            except OSError as exc:
-                log_warning(
-                    "storage", "media.upload_recovery_failed",
-                    "未完成的附件上传清理失败，将在下次启动重试",
-                    detail={"errno": exc.errno}, store=support_store,
-                )
-        relay_store = await asyncio.to_thread(
-            RelayEventStore, _LOG_PATH, recover_epoch=recover_epoch,
-            restore_epoch=support_store.maintenance_epoch,
-        )
-        application.state.relay_store = relay_store
-        attach_log_store(support_store)
-        install_stdlib_log_handler()
-        corpus_dir = Path(_SUPPORT_CORPUS_DIR_RAW)
-        dynamic_corpus_raw = os.environ.get("SUPPORT_DYNAMIC_CORPUS_DIR", "").strip()
-        dynamic_corpus_dir = (
-            Path(dynamic_corpus_raw)
-            if dynamic_corpus_raw
-            else (db_path.parent / "corpus")
-        )
-        dynamic_presets_raw = os.environ.get("SUPPORT_DYNAMIC_PRESETS_DIR", "").strip()
-        dynamic_presets_dir = (
-            Path(dynamic_presets_raw)
-            if dynamic_presets_raw
-            else (db_path.parent / "presets")
-        )
-        runtime_index_raw = os.environ.get("SUPPORT_RUNTIME_INDEX_DIR", "").strip()
-        runtime_index_dir = (
-            Path(runtime_index_raw)
-            if runtime_index_raw
-            else (db_path.parent / "index_v2")
-        )
-        templates_dir_raw = os.environ.get("SUPPORT_TEMPLATES_DIR", "").strip()
-        templates_dir = (
-            Path(templates_dir_raw)
-            if templates_dir_raw
-            else (db_path.parent / "templates")
-        )
-        filters_dir_raw = os.environ.get("SUPPORT_FILTERS_DIR", "").strip()
-        filters_dir = (
-            Path(filters_dir_raw)
-            if filters_dir_raw
-            else (db_path.parent / "filters")
-        )
-        prompts_dir_raw = os.environ.get("SUPPORT_PROMPTS_DIR", "").strip()
-        prompts_dir = (
-            Path(prompts_dir_raw)
-            if prompts_dir_raw
-            else (db_path.parent / "prompts")
-        )
-        policies_dir_raw = os.environ.get("SUPPORT_POLICIES_DIR", "").strip()
-        policies_dir = (
-            Path(policies_dir_raw)
-            if policies_dir_raw
-            else (db_path.parent / "policies")
-        )
-        seed_assets_raw = os.environ.get("SUPPORT_SEED_ASSETS_DIR", "").strip()
-        seed_assets_dir = (
-            Path(seed_assets_raw)
-            if seed_assets_raw
-            else (Path(__file__).resolve().parent / "data" / "seed-assets")
-        )
-        eval_dir_raw = os.environ.get("SUPPORT_EVAL_DIR", "").strip()
-        eval_dir = (
-            Path(eval_dir_raw)
-            if eval_dir_raw
-            else (db_path.parent / "eval")
-        )
-        await asyncio.to_thread(
-            recover_asset_restore, db_path, support_store.maintenance_epoch, {
-                "corpus": dynamic_corpus_dir,
-                "presets": dynamic_presets_dir,
-                "templates": templates_dir,
-                "filters": filters_dir,
-                "prompts": prompts_dir,
-                "policies": policies_dir,
-                "eval": eval_dir,
-            },
-        )
-
-        try:
-            migration_report = migrate_runtime_assets(
-                runtime_root=db_path.parent,
-                static_corpus_dir=corpus_dir,
-                dynamic_corpus_dir=dynamic_corpus_dir,
-                dynamic_presets_dir=dynamic_presets_dir,
-                templates_dir=templates_dir,
-                filters_dir=filters_dir,
-                prompts_dir=prompts_dir,
-                policies_dir=policies_dir,
-                eval_dir=eval_dir,
-                seed_assets_dir=seed_assets_dir if seed_assets_dir.is_dir() else None,
-                db_path=db_path,
-            )
-            seeded_now = []
-            for category, info in migration_report["categories"].items():
-                errors = info["errors"]
-                if errors:
-                    log_warning(
-                        "system",
-                        "assets.migration_failed",
-                        f"运行时资产迁移不完整（{category}，{len(errors)} 个文件失败）",
-                        flow_stage="系统启动 → 动态资产迁移异常",
-                        detail={
-                            "category": category,
-                            "failed_count": len(errors),
-                            "files": [error.partition(": ")[0] for error in errors[:10]],
-                        },
-                        store=support_store,
-                    )
-                elif info["seeded_now"]:
-                    seeded_now.append(category)
-            if seeded_now:
-                log_info(
-                    "system",
-                    "assets.migrated",
-                    f"运行时动态资产初始化完成（seeded={','.join(seeded_now)}）",
-                    flow_stage="系统启动 → 动态资产初始化",
-                    detail={"seeded_categories": seeded_now, "runtime_root": str(db_path.parent)},
-                    store=support_store,
-                    also_stdlib=False,
-                )
-        except Exception as exc:
-            log_warning(
-                "system",
-                "assets.migration_failed",
-                f"运行时动态资产迁移跳过（{type(exc).__name__}）",
-                flow_stage="系统启动 → 动态资产迁移异常",
-                detail=format_exception_detail(exc),
-                store=support_store,
-                also_stdlib=False,
-            )
-            _LOGGER.warning(
-                "Runtime asset migration skipped: reason=%s",
-                type(exc).__name__,
-                extra={"_runtime_log_recorded": True},
-            )
-
-        active_static_presets, active_dynamic_presets = resolve_active_presets_dirs(
-            corpus_dir, dynamic_presets_dir
-        )
-        preset_catalog = PresetCatalog.from_corpus_dirs(
-            active_static_presets, active_dynamic_presets
-        )
-        try:
-            fallback_template_overrides = support_store.get_builtin_template_overrides()
-        except Exception:
-            fallback_template_overrides = {}
-        template_catalog = TemplateCatalog.from_dir(
-            templates_dir,
-            fallback_overrides=fallback_template_overrides,
-        )
-        filter_rule_catalog = FilterRuleCatalog.from_dir(filters_dir)
-        prompt_catalog = PromptCatalog.from_dir(prompts_dir)
-        policy_catalog = PolicyCatalog.from_dir(policies_dir)
-
-        models_config_raw = os.environ.get("SUPPORT_MODELS_CONFIG_PATH", "").strip()
-        models_config_path = (
-            Path(models_config_raw)
-            if models_config_raw
-            else (db_path.parent / "models.json")
-        )
-        model_registry = ModelRegistry(models_config_path)
-        model_router = UnifiedModelRouter(model_registry)
-        application.state.model_registry = model_registry
-        application.state.model_router = model_router
-
-        knowledge_responder: Tier2KnowledgeResponder | None = None
-        baseline_index_dir = Path(_SUPPORT_INDEX_DIR_RAW)
-        try:
-            recover_tier2_index(runtime_index_dir, allow_legacy_backup=True)
-            recover_tier2_index(baseline_index_dir)
-        except OSError as exc:
-            _LOGGER.warning("Tier 2 index recovery failed: reason=%s", type(exc).__name__)
-        index_dir = (
-            runtime_index_dir
-            if (runtime_index_dir / "docstore.json").is_file()
-            else baseline_index_dir
-        )
-        if _SUPPORT_TIER2_ENABLED and index_dir.is_dir() and any(index_dir.iterdir()):
-            try:
-                knowledge_responder = Tier2KnowledgeResponder(
-                    index_dir=index_dir,
-                    top_k=_SUPPORT_TIER2_TOP_K,
-                    min_score=_SUPPORT_TIER2_MIN_SCORE,
-                    long_threshold=_SUPPORT_LONG_ANSWER_CHARS,
-                    model_router=model_router,
-                    prompt_catalog_getter=lambda: prompt_catalog,
-                    policy_catalog_getter=lambda: policy_catalog,
-                )
-            except Exception as exc:
-                frames = traceback.extract_tb(exc.__traceback__)
-                loc = f"{Path(frames[-1].filename).name}:{frames[-1].lineno}" if frames else "-"
-                reason = getattr(exc, "code", type(exc).__name__)
-                log_warning(
-                    "tier2",
-                    "tier2.init_skipped",
-                    f"Tier 2 知识库初始化跳过（reason={reason}）",
-                    flow_stage="系统启动 → Tier 2 初始化跳过",
-                    detail={"reason": reason, "loc": loc},
-                    store=support_store,
-                    also_stdlib=False,
-                )
-                _LOGGER.warning(
-                    "Tier 2 knowledge initialization skipped: reason=%s loc=%s",
-                    reason,
-                    loc,
-                    extra={"_runtime_log_recorded": True},
-                )
-
-        responder = SupportResponder(
-            store=support_store,
-            preset_catalog=preset_catalog,
-            decision_client=None,
-            model_router=model_router,
-            knowledge_responder=knowledge_responder,
-            clarify_generator=knowledge_responder.generate_clarify_question if knowledge_responder is not None else None,
-            preset_min_confidence=_SUPPORT_PRESET_MIN_CONFIDENCE,
-            case_relation_min_confidence=_SUPPORT_CASE_RELATION_MIN_CONFIDENCE,
-            route_direct_min_confidence=_SUPPORT_ROUTE_DIRECT_MIN_CONFIDENCE,
-            route_feedback_min_confidence=_SUPPORT_ROUTE_FEEDBACK_MIN_CONFIDENCE,
-            route_preset_min_confidence=_SUPPORT_ROUTE_PRESET_MIN_CONFIDENCE,
-            route_clarify_min_confidence=_SUPPORT_ROUTE_CLARIFY_MIN_CONFIDENCE,
-            route_emergency_min_confidence=_SUPPORT_ROUTE_EMERGENCY_MIN_CONFIDENCE,
-            replied_continuity_window_seconds=_SUPPORT_REPLIED_CONTINUITY_WINDOW_SECONDS,
-            closed_reopen_window_seconds=_SUPPORT_CLOSED_REOPEN_WINDOW_SECONDS,
-            tier2_top_k=_SUPPORT_TIER2_TOP_K,
-            tier2_min_score=_SUPPORT_TIER2_MIN_SCORE,
-            tier2_long_threshold=_SUPPORT_LONG_ANSWER_CHARS,
-            corpus_dir=corpus_dir,
-            dynamic_corpus_dir=dynamic_corpus_dir,
-            dynamic_presets_dir=dynamic_presets_dir,
-            templates_dir=templates_dir,
-            filters_dir=filters_dir,
-            prompts_dir=prompts_dir,
-            policies_dir=policies_dir,
-            seed_assets_dir=seed_assets_dir,
-            template_catalog=template_catalog,
-            filter_rule_catalog=filter_rule_catalog,
-            prompt_catalog=prompt_catalog,
-            policy_catalog=policy_catalog,
-            runtime_index_dir=runtime_index_dir,
-            baseline_index_dir=baseline_index_dir if _SUPPORT_INDEX_DIR_RAW else None,
-            tier2_enabled=_SUPPORT_TIER2_ENABLED,
-            auto_learn_enabled=_SUPPORT_AUTO_LEARN_ENABLED,
-            learn_auto_min_confidence=_SUPPORT_LEARN_AUTO_MIN_CONFIDENCE,
-            learn_auto_min_readers=_SUPPORT_LEARN_AUTO_MIN_READERS,
-            gray_enroll_keyword=_SUPPORT_GRAY_ENROLL_KEYWORD,
-            rag_preset_scan_enabled=_SUPPORT_RAG_PRESET_SCAN_ENABLED,
-        )
-
-        support_store.set_filter_rules_getter(responder.get_filter_rule_catalog)
-        application.state.templates_dir = templates_dir
-        application.state.filters_dir = filters_dir
-        application.state.prompts_dir = prompts_dir
-        application.state.policies_dir = policies_dir
-        application.state.seed_assets_dir = seed_assets_dir
-
-        async def _compact_relay_log() -> None:
-            try:
-                purged_relay = await asyncio.to_thread(
-                    relay_store.purge_expired, now_epoch=support_store.now(),
-                )
-                if purged_relay > 0:
-                    _LOGGER.info("Relay event log compacted: purged_events=%d", purged_relay)
-            except Exception as exc:
-                _LOGGER.warning("Relay event log compaction failed: reason=%s", type(exc).__name__)
-
-        pipeline = SupportPipeline(
-            support_store,
-            **_build_support_pipeline_kwargs(
-                triage_fn=responder.triage,
-                on_purge=_compact_relay_log,
-            ),
-        )
-        pipeline.commit_handler = lambda outcome, plan: responder.apply_committed_plan(
-            outcome, plan, deliver_reply_fn=pipeline.deliver_reply
-        )
-        application.state.support_responder = responder
-        application.state.support_pipeline = pipeline
-        articles_dir = _resolve_articles_dir(db_path)
-        application.state.article_store = ArticleArchiveStore(
-            articles_dir,
-            policy_catalog_getter=responder.get_policy_catalog,
-        )
-        application.state.rag_promotion_manager = RagPromotionManager(
-            corpus_dir=corpus_dir,
-            dynamic_corpus_dir=dynamic_corpus_dir,
-            runtime_index_dir=runtime_index_dir,
-            staged_dir=articles_dir,
-            reload_index_fn=responder.reload_knowledge_index,
-            db_path=db_path,
-        )
-        if _SUPPORT_TIER2_ENABLED:
-            application.state.rag_promotion_manager.resume_pending_index_rebuild()
-        application.state.eval_dir = eval_dir
-        service_monitor = ServiceMonitor(
-            support_store,
-            pipeline=pipeline,
-            responder=responder,
-            model_registry=model_registry,
-            index_dir=index_dir,
-            relay_log_path=_LOG_PATH,
-            wechat_token_getter=(
-                (lambda force_refresh=False: _DIRECT_CLIENT._get_access_token(force_refresh=force_refresh))
-                if (_APP_ID and _APP_SECRET)
-                else None
-            ),
-            interval_seconds=_SUPPORT_MONITOR_INTERVAL_SECONDS,
-            retention_days=_SUPPORT_MONITOR_RETENTION_DAYS,
-            enabled=_SUPPORT_MONITOR_ENABLED,
-        )
-        application.state.service_monitor = service_monitor
-        await asyncio.to_thread(relay_store.recover_pending, pipeline)
-        await pipeline.start(wait_for_recovery=False)
-        await service_monitor.start()
-        effective_allowlist_count = len(
-            support_store.active_static_readers(pipeline.auto_reply_allowlist) | support_store.allowlist_reader_ids()
-        )
-        log_info(
-            "system",
-            "system.ready",
-            f"中继与客服后端服务就绪（presets={len(preset_catalog.presets)}，decision={responder.has_decision_router}，tier2={knowledge_responder is not None}）",
-            flow_stage="系统启动 → 服务就绪",
-            detail={
-                "merge_enabled": _SUPPORT_MERGE_ENABLED,
-                "max_preempts": _SUPPORT_IMMEDIATE_MAX_PREEMPTS,
-                "presets": len(preset_catalog.presets),
-                "decision_ready": responder.has_decision_router,
-                "tier2_ready": knowledge_responder is not None,
-                "has_direct_creds": bool(_APP_ID and _APP_SECRET),
-                "auto_reply": _SUPPORT_AUTO_REPLY_ENABLED,
-                "allowlist_count": effective_allowlist_count,
-                "gray_enroll": bool(pipeline.gray_enroll_keyword),
-                "monitor_enabled": _SUPPORT_MONITOR_ENABLED,
-                "monitor_interval_s": _SUPPORT_MONITOR_INTERVAL_SECONDS,
-                "cloud_header_checks": bool(_CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID),
-                "log_retention_days": _SUPPORT_LOG_RETENTION_DAYS,
-                "log_debug_retention_days": _SUPPORT_LOG_DEBUG_RETENTION_DAYS,
-                "log_max_rows": _SUPPORT_LOG_MAX_ROWS,
-            },
-            store=support_store,
-            also_stdlib=False,
-        )
-        _LOGGER.info(
-            "Relay receiver ready: log_path=%s db_path=%s articles_dir=%s merge_enabled=%s max_preempts=%s presets=%d decision_ready=%s tier2_ready=%s has_direct_creds=%s auto_reply=%s allowlist_count=%d gray_enroll=%s monitor_enabled=%s monitor_interval=%.0fs cloud_header_checks=%s direct_echo=%s cloud_echo=%s",
-            _LOG_PATH,
-            db_path,
-            articles_dir,
-            str(_SUPPORT_MERGE_ENABLED).lower(),
-            _SUPPORT_IMMEDIATE_MAX_PREEMPTS,
-            len(preset_catalog.presets),
-            str(responder.has_decision_router).lower(),
-            str(knowledge_responder is not None).lower(),
-            str(bool(_APP_ID and _APP_SECRET)).lower(),
-            str(_SUPPORT_AUTO_REPLY_ENABLED).lower(),
-            effective_allowlist_count,
-            str(bool(pipeline.gray_enroll_keyword)).lower(),
-            str(_SUPPORT_MONITOR_ENABLED).lower(),
-            _SUPPORT_MONITOR_INTERVAL_SECONDS,
-            str(bool(_CLOUD_EXPECTED_SOURCE or _CLOUD_EXPECTED_ENV or _CLOUD_EXPECTED_APPID)).lower(),
-            str(bool(_DIRECT_ECHO_TEXT)).lower(),
-            str(bool(_CLOUD_ECHO_TEXT)).lower(),
-            extra={"_runtime_log_recorded": True},
-        )
+    async with _relay_lifecycle.lifespan(application, _relay_lifecycle_dependencies()):
         yield
-    finally:
-        async with AsyncExitStack() as cleanup:
-            cleanup.callback(_clear_application_state, application)
-            if support_store is not None:
-                cleanup.callback(support_store.close)
-                cleanup.callback(detach_log_store, support_store)
-                cleanup.callback(uninstall_stdlib_log_handler)
-            if pipeline is not None:
-                cleanup.push_async_callback(pipeline.stop)
-            if service_monitor is not None:
-                cleanup.push_async_callback(service_monitor.stop)
-            if support_store is not None:
-                log_info(
-                    "system",
-                    "system.shutdown",
-                    "中继与客服后端服务正在停止",
-                    flow_stage="系统关闭 → 优雅停机",
-                    store=support_store,
-                    also_stdlib=False,
-                )
 
 
 def _clear_application_state(application: FastAPI) -> None:
