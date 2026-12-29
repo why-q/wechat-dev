@@ -1,0 +1,796 @@
+
+/* ============================================================
+   Standalone Live Airport Flight-Map Page (.flow-*)
+   Reading Room tokens only — Light / Dark / System compatible
+   ============================================================ */
+.flow-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.flow-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  scroll-margin-top: 16px;
+  --flow-airway-dur: 3.6s;
+  --flow-orbit-dur: 6s;
+}
+
+.sidebar-toggle-input:checked ~ .workspace .flow-panel {
+  scroll-margin-top: 64px;
+}
+
+.flow-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.flow-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.flow-live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--green-ink);
+  background: var(--green-soft);
+  border: 1px solid var(--green-border);
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-live-status.is-paused {
+  color: var(--muted);
+  background: var(--surface-tint);
+  border-color: var(--rule);
+}
+
+.flow-live-status.is-error {
+  color: var(--rust-ink);
+  background: var(--rust-soft);
+  border-color: var(--rust-border);
+}
+
+.flow-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--green);
+  flex-shrink: 0;
+  animation: flowLivePulse 2.2s var(--ease) infinite;
+}
+
+.flow-live-status.is-paused .flow-live-dot {
+  background: var(--slate);
+  animation: none;
+}
+
+.flow-live-status.is-error .flow-live-dot {
+  background: var(--rust);
+  animation: none;
+}
+
+@keyframes flowLivePulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.42; transform: scale(0.84); }
+}
+
+.flow-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-speed-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px 2px 8px;
+  border-radius: var(--radius-small);
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
+  margin-right: 4px;
+}
+
+.flow-speed-label {
+  font-size: 11px;
+  color: var(--muted);
+  margin-right: 4px;
+  user-select: none;
+}
+
+.flow-speed-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--body-ink);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  padding: 5px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+@media (hover: hover) {
+  .flow-speed-btn:hover {
+    background: var(--surface-hover);
+    color: var(--ink);
+  }
+}
+
+.flow-speed-btn[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--green-ink);
+  border-color: var(--green-border);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.flow-speed-btn:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+}
+
+.flow-ctrl-btn[aria-pressed="true"] {
+  background: var(--green-soft);
+  color: var(--green-ink);
+  border-color: var(--green-border);
+}
+
+/* Radar airspace canvas */
+.flow-stage-wrap {
+  position: relative;
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-medium);
+  padding: 6px 4px;
+}
+
+.flow-pan-hint {
+  display: none;
+}
+
+@media (max-width: 780px) {
+  .flow-pan-hint {
+    display: inline-block;
+    font-size: 11px;
+    color: var(--muted);
+    padding: 2px 8px 4px;
+  }
+}
+
+.flow-radar-svg {
+  display: block;
+  width: 100%;
+  min-width: 760px;
+  height: auto;
+  user-select: none;
+  font-family: var(--font-sans);
+}
+
+.flow-grid-line {
+  stroke: var(--rule);
+  stroke-width: 0.75;
+  opacity: 0.55;
+}
+
+.flow-grid-line--h {
+  stroke-dasharray: 2 5;
+  opacity: 0.45;
+}
+
+.flow-sector-rule {
+  stroke: var(--rule-strong);
+  stroke-width: 0.85;
+  stroke-dasharray: 3 4;
+  opacity: 0.52;
+}
+
+.flow-sector-code {
+  fill: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-vor-ring {
+  fill: none;
+  stroke: var(--rule-strong);
+  stroke-width: 0.85;
+  stroke-dasharray: 4 6;
+  opacity: 0.36;
+}
+
+.flow-vor-ring--outer {
+  stroke-dasharray: 2 8;
+  opacity: 0.24;
+}
+
+.flow-vor-axis {
+  stroke: var(--rule-strong);
+  stroke-width: 0.75;
+  opacity: 0.35;
+}
+
+/* Corridors (airways) */
+.flow-corridor-base {
+  fill: none;
+  stroke: var(--rule-strong);
+  stroke-linecap: round;
+  opacity: 0.48;
+  transition: opacity 220ms var(--ease), stroke-width 220ms var(--ease), stroke 220ms var(--ease);
+}
+
+.flow-corridor.is-busy .flow-corridor-base { opacity: 0.76; }
+.flow-corridor--green.is-busy .flow-corridor-base { stroke: var(--green-border); }
+.flow-corridor--teal.is-busy .flow-corridor-base { stroke: var(--teal-border); }
+.flow-corridor--ochre.is-busy .flow-corridor-base { stroke: var(--ochre-border); }
+.flow-corridor--rust.is-busy .flow-corridor-base { stroke: var(--rust-border); }
+.flow-corridor--slate.is-busy .flow-corridor-base { stroke: var(--rule-strong); }
+
+.flow-corridor-flow {
+  fill: none;
+  stroke: transparent;
+  stroke-linecap: round;
+  stroke-dasharray: 5 14;
+  opacity: 0;
+  transition: opacity 220ms var(--ease), stroke 220ms var(--ease);
+}
+
+.flow-corridor.is-busy .flow-corridor-flow {
+  opacity: 0.5;
+  animation: flowAirwayDrift var(--flow-airway-dur) linear infinite;
+}
+
+.flow-corridor--green.is-busy .flow-corridor-flow { stroke: var(--green); }
+.flow-corridor--teal.is-busy .flow-corridor-flow { stroke: var(--teal); }
+.flow-corridor--ochre.is-busy .flow-corridor-flow { stroke: var(--ochre); }
+.flow-corridor--rust.is-busy .flow-corridor-flow { stroke: var(--rust); }
+.flow-corridor--slate.is-busy .flow-corridor-flow { stroke: var(--slate); }
+
+.flow-corridor.is-hot .flow-corridor-base,
+.flow-corridor.is-selected .flow-corridor-base {
+  opacity: 0.96;
+  stroke-width: 2.7;
+}
+
+.flow-corridor--green.is-hot .flow-corridor-base,
+.flow-corridor--green.is-selected .flow-corridor-base { stroke: var(--green); }
+.flow-corridor--teal.is-hot .flow-corridor-base,
+.flow-corridor--teal.is-selected .flow-corridor-base { stroke: var(--teal); }
+.flow-corridor--ochre.is-hot .flow-corridor-base,
+.flow-corridor--ochre.is-selected .flow-corridor-base { stroke: var(--ochre); }
+.flow-corridor--rust.is-hot .flow-corridor-base,
+.flow-corridor--rust.is-selected .flow-corridor-base { stroke: var(--rust); }
+.flow-corridor--slate.is-hot .flow-corridor-base,
+.flow-corridor--slate.is-selected .flow-corridor-base { stroke: var(--slate); }
+
+.flow-corridor.is-dimmed .flow-corridor-base { opacity: 0.14; }
+.flow-corridor.is-dimmed .flow-corridor-flow { opacity: 0.05; }
+
+@keyframes flowAirwayDrift {
+  from { stroke-dashoffset: 38; }
+  to { stroke-dashoffset: 0; }
+}
+
+/* Waypoint hubs */
+.flow-hub { cursor: pointer; outline: none; }
+
+.flow-hub-halo {
+  fill: var(--surface);
+  stroke: var(--rule-strong);
+  stroke-width: 1.5;
+  transition: stroke 180ms var(--ease), fill 180ms var(--ease);
+}
+
+.flow-hub--green .flow-hub-halo { stroke: var(--green-border); }
+.flow-hub--teal .flow-hub-halo { stroke: var(--teal-border); }
+
+.flow-hub-core {
+  fill: var(--teal);
+  transition: transform 180ms var(--ease), fill 180ms var(--ease);
+}
+
+.flow-hub--green .flow-hub-core { fill: var(--green); }
+
+.flow-hub-stem {
+  stroke: var(--rule-strong);
+  stroke-width: 1;
+  opacity: 0.72;
+}
+
+.flow-hub-plate {
+  fill: var(--surface);
+  stroke: var(--rule);
+  stroke-width: 1;
+  transition: stroke 180ms var(--ease), fill 180ms var(--ease);
+}
+
+.flow-hub-title { fill: var(--ink); font-size: 11.5px; font-weight: 600; }
+.flow-hub-sub { fill: var(--muted); font-size: 9.5px; }
+
+.flow-hub.is-lit .flow-hub-halo,
+.flow-hub.is-selected .flow-hub-halo,
+.flow-hub:focus-visible .flow-hub-halo {
+  stroke: var(--green);
+  stroke-width: 2.2;
+}
+
+.flow-hub.is-lit .flow-hub-plate,
+.flow-hub.is-selected .flow-hub-plate,
+.flow-hub:focus-visible .flow-hub-plate {
+  stroke: var(--teal);
+  fill: var(--teal-soft);
+}
+
+.flow-hub.is-dimmed { opacity: 0.38; }
+
+.flow-hold-orbit {
+  fill: none;
+  stroke: var(--teal-border);
+  stroke-width: 1.1;
+  stroke-dasharray: 3 4;
+  opacity: 0.35;
+}
+
+.flow-hold-orbit.is-holding {
+  stroke: var(--teal);
+  opacity: 0.85;
+  animation: flowOrbitSpin var(--flow-orbit-dur) linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@keyframes flowOrbitSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.flow-active-pill rect {
+  fill: var(--teal-soft);
+  stroke: var(--teal-border);
+  stroke-width: 1;
+}
+
+.flow-active-pill text {
+  fill: var(--ink);
+  font-size: 9.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Terminal Handling Gates */
+.flow-gate { cursor: pointer; outline: none; transition: opacity 180ms var(--ease); }
+.flow-gate.is-dimmed { opacity: 0.38; }
+
+.flow-gate-card {
+  fill: var(--surface);
+  stroke: var(--rule);
+  stroke-width: 1;
+  transition: stroke 180ms var(--ease), fill 180ms var(--ease);
+}
+
+.flow-gate-dock {
+  fill: var(--slate);
+  stroke: var(--surface);
+  stroke-width: 1.5;
+}
+
+.flow-gate--green .flow-gate-dock,
+.flow-gate--green .flow-gate-dot { fill: var(--green); }
+.flow-gate--teal .flow-gate-dock,
+.flow-gate--teal .flow-gate-dot { fill: var(--teal); }
+.flow-gate--ochre .flow-gate-dock,
+.flow-gate--ochre .flow-gate-dot { fill: var(--ochre); }
+.flow-gate--rust .flow-gate-dock,
+.flow-gate--rust .flow-gate-dot { fill: var(--rust); }
+.flow-gate--slate .flow-gate-dot { fill: var(--slate); }
+
+.flow-gate-title { fill: var(--ink); font-size: 11.5px; font-weight: 600; }
+.flow-gate-sub { fill: var(--muted); font-size: 9.5px; }
+.flow-gate-count { fill: var(--ink); font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+.flow-gate.is-landing .flow-gate-card,
+.flow-gate.is-selected .flow-gate-card,
+.flow-gate:focus-visible .flow-gate-card { stroke-width: 1.8; }
+
+.flow-gate--green.is-landing .flow-gate-card,
+.flow-gate--green.is-selected .flow-gate-card { stroke: var(--green); fill: var(--green-soft); }
+.flow-gate--teal.is-landing .flow-gate-card,
+.flow-gate--teal.is-selected .flow-gate-card { stroke: var(--teal); fill: var(--teal-soft); }
+.flow-gate--ochre.is-landing .flow-gate-card,
+.flow-gate--ochre.is-selected .flow-gate-card { stroke: var(--ochre); fill: var(--ochre-soft); }
+.flow-gate--rust.is-landing .flow-gate-card,
+.flow-gate--rust.is-selected .flow-gate-card { stroke: var(--rust); fill: var(--rust-soft); }
+.flow-gate--slate.is-landing .flow-gate-card,
+.flow-gate--slate.is-selected .flow-gate-card { stroke: var(--slate); fill: var(--surface-hover); }
+
+@media (hover: hover) {
+  .flow-gate:hover .flow-gate-card,
+  .flow-hub:hover .flow-hub-plate { stroke: var(--rule-strong); }
+}
+
+/* Aircraft, contrails, rich two-line flight card, and radar pulse rings */
+.flow-contrail {
+  fill: none;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.72;
+}
+
+.flow-contrail--green { stroke: var(--green); }
+.flow-contrail--teal { stroke: var(--teal); }
+.flow-contrail--ochre { stroke: var(--ochre); }
+.flow-contrail--rust { stroke: var(--rust); }
+.flow-contrail--slate { stroke: var(--slate); }
+
+.flow-plane-shape {
+  stroke: var(--surface);
+  stroke-width: 1.1;
+  stroke-linejoin: round;
+}
+
+.flow-plane--green .flow-plane-shape { fill: var(--green); }
+.flow-plane--teal .flow-plane-shape { fill: var(--teal); }
+.flow-plane--ochre .flow-plane-shape { fill: var(--ochre); }
+.flow-plane--rust .flow-plane-shape { fill: var(--rust); }
+.flow-plane--slate .flow-plane-shape { fill: var(--slate); }
+
+.flow-plane-tag-bg {
+  fill: var(--surface);
+  stroke: var(--rule-strong);
+  stroke-width: 0.95;
+  opacity: 0.96;
+}
+
+.flow-plane--green .flow-plane-tag-bg { stroke: var(--green-border); }
+.flow-plane--teal .flow-plane-tag-bg { stroke: var(--teal-border); }
+.flow-plane--ochre .flow-plane-tag-bg { stroke: var(--ochre-border); }
+.flow-plane--rust .flow-plane-tag-bg { stroke: var(--rust-border); }
+
+.flow-plane-tag-msg {
+  fill: var(--ink);
+  font-size: 9.8px;
+  font-weight: 600;
+}
+
+.flow-plane-tag-sub {
+  fill: var(--muted);
+  font-size: 8.6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-plane--green .flow-plane-tag-sub { fill: var(--green-ink); }
+.flow-plane--ochre .flow-plane-tag-sub { fill: var(--ochre-ink); }
+.flow-plane--rust .flow-plane-tag-sub { fill: var(--rust-ink); }
+.flow-plane--teal .flow-plane-tag-sub { fill: var(--teal); }
+
+.flow-pulse-ring { fill: none; stroke-width: 1.8; }
+.flow-pulse-ring--green { stroke: var(--green); }
+.flow-pulse-ring--teal { stroke: var(--teal); }
+.flow-pulse-ring--ochre { stroke: var(--ochre); }
+.flow-pulse-ring--rust { stroke: var(--rust); }
+.flow-pulse-ring--slate { stroke: var(--slate); }
+
+/* In-place Detailed Message Inspector Card (Zero cross-tab jumps) */
+.flow-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 15px;
+  background: var(--surface-tint);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-medium);
+  min-width: 0;
+}
+
+.flow-detail-empty {
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.flow-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.flow-detail-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.flow-detail-time,
+.flow-detail-dur {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.flow-detail-steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-step-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  padding: 2px 10px;
+  line-height: 1.45;
+}
+
+.flow-step-sep {
+  color: var(--muted);
+  font-size: 11px;
+  user-select: none;
+}
+
+.flow-step-pill--dest {
+  border-color: var(--green-border);
+  background: var(--green-soft);
+  color: var(--green-ink);
+  font-weight: 600;
+}
+
+.flow-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.flow-detail-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-small);
+  min-width: 0;
+}
+
+.flow-detail-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.flow-detail-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.flow-detail-reply {
+  color: var(--body-ink);
+  white-space: pre-wrap;
+}
+
+.flow-detail-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 6px 14px;
+  margin: 6px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--rule);
+}
+
+.flow-fact {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.flow-fact dt {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.flow-fact dd {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink);
+  word-break: break-word;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Detailed Recent Arrivals List */
+.flow-strip-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.flow-strip-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.flow-strip-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.flow-strip-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.flow-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--teal-soft);
+  border: 1px solid var(--teal-border);
+  color: var(--ink);
+}
+
+.flow-filter-clear {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.flow-strip-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.flow-strip-item { border-bottom: 1px solid var(--rule); }
+.flow-strip-item:last-child { border-bottom: none; }
+
+@media (hover: hover) {
+  .flow-strip-item:not(.is-active) .flow-strip-row:hover { background: var(--surface-hover); }
+}
+
+.flow-strip-item.is-active .flow-strip-row {
+  background: var(--teal-soft);
+}
+
+
+.flow-strip-item > .flow-strip-row {
+  appearance: none;
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr) minmax(65px, auto);
+  gap: 8px;
+  align-items: center;
+  padding: 7px 10px 7px 4px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  color: var(--body-ink);
+  transition: background-color 140ms var(--ease);
+}
+
+.flow-strip-row:focus-visible {
+  outline: 2px solid var(--green);
+  outline-offset: -2px;
+}
+
+.flow-strip-time {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.flow-strip-item > .flow-strip-row .flow-strip-stage {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.flow-strip-msg {
+  color: var(--ink);
+  font-weight: 500;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.flow-strip-stage {
+  display: inline-flex;
+  align-items: center;
+}
+.flow-strip-stage > .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+
+.flow-empty-note { margin: 6px 0 2px; }
+
+@media (max-width: 960px) {
+  .flow-panel {
+    scroll-margin-top: 64px;
+  }
+}
+
+@media (max-width: 900px) {
+  .flow-detail-grid {
+    grid-template-columns: 1fr;
+  }
+  .flow-strip-item > .flow-strip-row {
+    grid-template-columns: 54px minmax(0, 1fr) minmax(58px, auto);
+    gap: 5px 7px;
+    padding: 6px 6px 6px 4px;
+    font-size: 12px;
+  }
+  .flow-strip-item > .flow-strip-row .flow-strip-stage {
+    max-width: 76px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-live-dot {
+    animation-duration: 2.2s !important;
+  }
+  .flow-corridor.is-busy .flow-corridor-flow {
+    animation-duration: var(--flow-airway-dur) !important;
+  }
+  .flow-hold-orbit.is-holding {
+    animation-duration: var(--flow-orbit-dur) !important;
+  }
+}
