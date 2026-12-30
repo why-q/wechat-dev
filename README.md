@@ -17,7 +17,7 @@ uv run --project rag-poc --locked python docs/dashboard-demo/serve.py
 ## 核心架构
 
 - **微信云托管**：[app.py](app.py) 在转发模式下接收 `/wechat` 推送，通过 HTTPS 转交自建服务器。云端不做模型推理。
-- **自建服务器**：[relay_receiver.py](relay_receiver.py) 和 [support_backend/](support_backend/) 负责分诊、存储、检索、微信回发和馆员工作台。只有 `0.*` 公开资料参与向量检索，`1.*` 用于固定答案，`9.*` 作为背景资料。
+- **自建服务器**：[relay_receiver.py](relay_receiver.py) 和 [support_backend/](support_backend/) 负责分诊、存储、检索、微信回发和工作台接口，[frontend/](frontend/) 负责渲染馆员工作台。只有 `0.*` 公开资料参与向量检索，`1.*` 用于固定答案，`9.*` 作为背景资料。
 - **备用工具**：[旧单机服务](wechat-dev-test.service) 仅供回滚，[离线 PoC](rag-poc/README.md) 仅供参考。部署自建服务时仍需使用 `rag-poc/` 的依赖和种子语料。
 
 ```mermaid
@@ -52,13 +52,14 @@ flowchart LR
 | [rag-poc/](rag-poc/) | [种子语料](rag-poc/corpus/)、中继与云托管共用的依赖锁文件 `uv.lock`、离线 PoC CLI |
 | [data/](data/) | [脱敏问题样本](data/Questions.md)、[启动资产](data/seed-assets/)（过滤规则、策略、提示词、馆内常识、模板）和 [68 道只读基线题](data/seed-assets/eval/cases.jsonl)。评测报告在运行时生成。 |
 | [deploy/](deploy/) | Nginx 反代配置（[nginx-wechat-dev-test.conf](deploy/nginx-wechat-dev-test.conf)）与环境变量模板（[wechat-relay.env.example](deploy/wechat-relay.env.example)） |
-| [docs/](docs/) | 馆员指南、技术文档和[演示工具](docs/dashboard-demo/)。正式后台源文件位于根目录 [frontend/](frontend/)。 |
+| [docs/](docs/) | 馆员指南、技术文档和[演示工具](docs/dashboard-demo/)。演示站与正式工作台共用 [frontend/](frontend/) 和 [support_backend/](support_backend/)。 |
+| [tests/](tests/) | 回调、中继、工作台和演示站测试。离线问答模块的测试另见 [rag-poc/tests/](rag-poc/tests/)。 |
 
 ## 环境变量与部署
 
 ### 1. 微信云托管
 
-从仓库根目录使用 [Dockerfile](Dockerfile) 构建镜像。构建上下文只包含回调入口、依赖清单与锁文件、离线问答模块和 Markdown 种子语料。请在云托管控制台配置密钥，不要将密钥写入镜像。
+从仓库根目录使用 [Dockerfile](Dockerfile) 构建镜像。[构建白名单](.dockerignore) 包含回调入口及 `cloud_*.py` 辅助模块、本机消息看板的 `frontend/local/index.html`、`frontend/local/dashboard.css` 和 `frontend/local/dashboard.js`、依赖清单与锁文件、离线问答模块和 Markdown 种子语料。不要把整个工作台打进云镜像。请在云托管控制台配置密钥，不要将密钥写入镜像。
 
 升级前先限制 `/wechat` 只接受微信托管网关的流量，关闭容器公网直连。来源请求头只能用于筛选，不能证明身份。若入口对公网开放，请配置 `WECHAT_TOKEN` 使用签名回调。设置了该令牌时，服务始终校验签名。
 
@@ -140,7 +141,9 @@ sudo systemctl restart wechat-relay.service
 curl -fsS -H "Authorization: Bearer $RELAY_ADMIN_TOKEN" \
   "https://wechat-dev.997881.xyz/relay/support/overview"
 
-# 运行全量单元测试与离线确定性评测
+# 在开发机的项目根目录运行两套测试与离线确定性评测
+# 先安装锁定依赖，并确保 PATH 中有 node，否则部分前端脚本测试会跳过
+uv sync --project rag-poc --locked
 rag-poc/.venv/bin/python -m unittest discover -s tests -v
 PYTHONPATH=rag-poc rag-poc/.venv/bin/python -m unittest discover -s rag-poc/tests
 rag-poc/.venv/bin/python -m support_backend eval --layer deterministic --split all

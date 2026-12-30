@@ -153,14 +153,15 @@
 ## 10. 「阅览室」视觉规范与宋体子集
 
 - **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`236px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
-- **后台界面资源**：服务端页面、模板和界面资源位于根目录 [`frontend/`](../frontend/)，包括 [dashboard.css](../frontend/styles/dashboard.css)、`styles/` 分片与 `extra/`、`fonts/`（含子集构建脚本和 SIL OFL 1.1 许可）、`images/` 中两张品牌图像及 `scripts/`。`wechat-relay.service` 将完整 `frontend/` 只读挂载到 `/srv/wechat-relay/frontend/`；后端仅经 `/dashboard/static/dashboard.css`、`/dashboard/static/fonts/{name}`、`/dashboard/static/assets/{name}` 等列明路由提供允许的资源，不把整个目录公开为静态根目录。动态读者文本仍用无衬线字体，避免缺字混排。
-- **演示与截图**：请用[本机演示站](#本机截图演示站)查看当前界面。需要静态截图时，按下方命令在本机生成，不要将快照发布到公网。
+- **后台界面资源**：服务端页面和资源位于根目录 [`frontend/`](../frontend/)，包括 [templates/](../frontend/templates/)、[dashboard.css](../frontend/styles/dashboard.css)、`styles/` 分片与 [styles/extra/](../frontend/styles/extra/)、`fonts/`（含子集构建脚本和 SIL OFL 1.1 许可）、`images/` 中两张品牌图像及 `scripts/`。`wechat-relay.service` 将完整 `frontend/` 只读挂载到 `/srv/wechat-relay/frontend/`；后端仅经 `/dashboard/static/dashboard.css`、`/dashboard/static/fonts/{name}`、`/dashboard/static/assets/{name}` 等列明路由提供允许的资源，不把整个目录公开为静态根目录。动态读者文本仍用无衬线字体，避免缺字混排。
+- **演示与截图**：请用[本机演示站](#本机截图演示站)查看当前界面。需要静态截图时，按下方命令在本机生成，不要将快照发布到公网。[截图脚本](dashboard-demo/shoot.sh) 从 `~/.cache/ms-playwright/` 查找 Chromium headless shell；仅按[浏览器回归说明](../README.md#日常运维与测试)安装完整 Chromium 不会安装这个组件。
 - **维护命令**：
   ```bash
   # 新增标题文案后重建字体子集
   uv run --with fonttools --with brotli python frontend/fonts/build_font_subset.py
 
-  # 渲染静态快照与无头浏览器截图回归
+  # 首次截图前安装 headless shell，再渲染快照并截图
+  uv run --project rag-poc --frozen --with playwright==1.66.0 playwright install chromium --only-shell
   uv run --project rag-poc --frozen python docs/dashboard-demo/render_snapshots.py .tmp/snapshots
   docs/dashboard-demo/shoot.sh .tmp/snapshots 1440 900
   ```

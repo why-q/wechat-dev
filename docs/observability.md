@@ -2,7 +2,7 @@
 
 ## 1. 内置服务与 API 监控（`/dashboard/admin/monitor`）
 
-模块：[monitor.py](../support_backend/monitor.py)、[dashboard_monitor.py](../support_backend/dashboard_monitor.py)。
+监控逻辑：[monitor.py](../support_backend/monitor.py)。工作台页面：[dashboard_monitor.py](../frontend/dashboard_monitor.py)。
 
 - **权限**：管理员全权限（可手动探活/深度验证）；拥有 `view_workbench` 权限的馆员可只读查看状态页与 `/dashboard/admin/monitor/status`。
 - **监控对象（仅 8 项内置依赖，不开放自定义 URL 以防 SSRF）**：
@@ -35,7 +35,7 @@
 
 ## 2. 四级结构化运行日志（`/dashboard/admin/logs`）
 
-模块：[runtime_logs.py](../support_backend/runtime_logs.py)、[dashboard_logs.py](../support_backend/dashboard_logs.py)，仅管理员可访问。
+日志记录：[runtime_logs.py](../support_backend/runtime_logs.py)。工作台页面：[dashboard_logs.py](../frontend/dashboard_logs.py)，仅管理员可访问。
 
 ### 日志分级语义
 

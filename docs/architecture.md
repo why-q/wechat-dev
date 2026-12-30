@@ -11,6 +11,8 @@
 
 旧服务的调试看板 `/` 和 `/messages` 只允许本机直连。域名反代或代理头会使请求返回 404。远程转发必须使用 HTTPS 直达最终接收地址，不能依靠重定向。
 
+回滚到旧单机服务时，使用与回调代码同版本的 [wechat-dev-test.service](../wechat-dev-test.service)。该服务将 [frontend/local/](../frontend/local/) 只读挂载到 `/srv/wechat-dev-test/frontend/local/`，本机看板需要其中的 HTML、CSS 和 JavaScript，不依赖馆员工作台。
+
 本机看板显示「送达状态未确认」时，微信可能已收到发送请求。请先核对微信后台，避免重复发送。`/messages` 对应的 `reply_status` 为 `unknown`。
 
 `wechat-dev-test.service` 使用 `WECHAT_LOCAL_REPLY_STATE_DIR` 指定的服务状态目录。启用本地问答且关闭转发和云推送时，旧服务先把待回复文本写入 `local-replies.sqlite3`，再确认微信回调。进程运行期间，发送前失败的任务会以 1 秒为起点逐次翻倍重试，间隔最多 60 秒；退避等待时，新入队消息仍可唤醒消费者并优先处理。进程重启后，尚未开始发送的任务会重新进入处理队列。系统在请求微信发送前领取任务并清除问题原文和收件人。请求开始后若进程退出或送达状态未知，任务不会自动重发，需先核对微信后台。去重记录在启动和处理任务时清理，保留最近 24 小时内最多 4096 条。
