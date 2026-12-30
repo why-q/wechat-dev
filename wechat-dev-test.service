@@ -10,6 +10,7 @@ BindReadOnlyPaths=/root/Work/wechat_dev_test/app.py:/srv/wechat-dev-test/app.py
 BindReadOnlyPaths=/root/Work/wechat_dev_test/cloud_support.py:/srv/wechat-dev-test/cloud_support.py
 BindReadOnlyPaths=/root/Work/wechat_dev_test/cloud_queue.py:/srv/wechat-dev-test/cloud_queue.py
 BindReadOnlyPaths=/root/Work/wechat_dev_test/cloud_forward.py:/srv/wechat-dev-test/cloud_forward.py
+BindReadOnlyPaths=/root/Work/wechat_dev_test/frontend/local:/srv/wechat-dev-test/frontend/local
 BindReadOnlyPaths=/root/Work/wechat_dev_test/rag-poc/rag_poc:/srv/wechat-dev-test/rag_poc
 BindReadOnlyPaths=/root/Work/wechat_dev_test/rag-poc/.venv:/srv/wechat-dev-test/.venv
 BindReadOnlyPaths=-/root/Work/wechat_dev_test/rag-poc/index_v2:/srv/wechat-dev-test/index

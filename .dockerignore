@@ -8,3 +8,7 @@
 !rag-poc/uv.lock
 !rag-poc/rag_poc/*.py
 !rag-poc/corpus/*.md
+!frontend/local/index.html
+!frontend/local/dashboard.css
+!frontend/local/dashboard.js
+

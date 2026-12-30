@@ -20,6 +20,7 @@ RUN python -m pip install --no-cache-dir --disable-pip-version-check uv==0.10.12
     && rm -rf /root/.cache /tmp/*
 
 COPY app.py cloud_support.py cloud_queue.py cloud_forward.py /app/
+COPY frontend/local/index.html frontend/local/dashboard.css frontend/local/dashboard.js /app/frontend/local/
 COPY rag-poc/rag_poc /app/rag-poc/rag_poc
 COPY rag-poc/corpus /app/rag-poc/corpus
 

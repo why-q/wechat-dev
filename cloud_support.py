@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from ipaddress import IPv6Address, ip_address
+from pathlib import Path
 from typing import Callable
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request as URLRequest
@@ -174,104 +175,14 @@ def limit_customer_message(text: str, max_bytes: int, truncate=_truncate_utf8) -
         truncate(answer, answer_budget) + footer, max_bytes
     )
 
-_DASHBOARD_HTML = """<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="referrer" content="no-referrer">
-  <title>公众号 · 馆藏 RAG</title>
-  <style>
-    :root { color-scheme: light; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: #17211b; background: #f3f6f3; }
-    body { max-width: 760px; margin: 0 auto; padding: 32px 18px 56px; }
-    header, .notice, article { border: 1px solid #dce5de; border-radius: 14px; background: #fff; }
-    header { padding: 24px; }
-    .eyebrow { margin: 0; color: #16804a; font-size: .8rem; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
-    h1 { margin: 8px 0; font-size: clamp(1.5rem, 5vw, 2rem); }
-    header p:last-child { margin-bottom: 0; color: #58665d; }
-    .notice { margin: 16px 0 24px; padding: 14px 16px; border-color: #ecd9a9; background: #fff9e9; color: #604b1b; line-height: 1.6; }
-    .list-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-    h2 { font-size: 1.15rem; }
-    #status { color: #64736a; font-size: .9rem; }
-    #messages { display: grid; gap: 12px; }
-    article { padding: 16px; overflow-wrap: anywhere; }
-    time { color: #718078; font-size: .82rem; }
-    .label { margin: 12px 0 4px; color: #56645b; font-size: .84rem; font-weight: 650; }
-    .message-text, .reply-text { margin: 0; white-space: pre-wrap; line-height: 1.55; }
-    .reply-status { margin: 0 0 8px; color: #56645b; font-size: .84rem; }
-    .reply { margin-top: 14px; padding-top: 12px; border-top: 1px solid #e8eee9; }
-    @media (max-width: 480px) { body { padding: 16px 12px 36px; } header { padding: 18px; } .list-heading { display: block; } }
-  </style>
-</head>
-<body>
-  <header>
-    <p class="eyebrow">Official account · 馆藏 RAG</p>
-    <h1>公众号智能问答</h1>
-    <p>页面显示本地收到的文字、RAG 回答与馆藏来源；回调确认后，后台检索馆藏并调用配置的远程模型 API 生成回答，再尝试通过微信客服消息接口发送。</p>
-</header>
-  <section aria-labelledby="messages-title">
-  <aside class="notice"><strong>远程 AI 处理：</strong>真实问题正文和命中的馆藏片段会发送到配置的模型 API；答案与拒答能力尚未系统评测。页面未做登录认证，仅供受信任的本机用户访问；不得将看板或 <code>/messages</code> 公开。最多保留最近 100 条，服务重启后清空。</aside>
-    <div class="list-heading"><h2 id="messages-title">最近消息</h2><span id="status" role="status">正在连接本机服务…</span></div>
-    <div id="messages" aria-live="polite"></div>
-  </section>
-  <script>
-    const list = document.querySelector("#messages");
-    const status = document.querySelector("#status");
-
-    function render(messages) {
-      if (messages.length === 0) {
-        const empty = document.createElement("p");
-        empty.className = "empty";
-        empty.textContent = "尚未收到文字消息。发送消息后，本页面会自动更新。";
-        list.replaceChildren(empty);
-        return;
-      }
-      const cards = messages.map((message) => {
-        const card = document.createElement("article");
-        const time = document.createElement("time");
-        time.dateTime = message.timestamp;
-        time.textContent = new Date(message.timestamp).toLocaleString();
-        const incomingLabel = document.createElement("p");
-        incomingLabel.className = "label";
-        incomingLabel.textContent = "收到的消息";
-        const incomingText = document.createElement("p");
-        incomingText.className = "message-text";
-        incomingText.textContent = message.text;
-        const replyBox = document.createElement("div");
-        replyBox.className = "reply";
-        const replyLabel = document.createElement("p");
-        replyLabel.className = "label";
-        replyLabel.textContent = "RAG 回答";
-        const replyStatus = document.createElement("p");
-        replyStatus.className = "reply-status";
-        const replyStatusLabels = { pending: "正在检索并生成回答", accepted: "客服接口已接受", failed: "生成或发送失败", unknown: "送达状态未确认" };
-        replyStatus.textContent = `发送状态：${replyStatusLabels[message.reply_status] || "未知"}`;
-        const replyText = document.createElement("p");
-        replyText.className = "reply-text";
-        replyText.textContent = message.reply;
-        replyBox.append(replyLabel, replyStatus, replyText);
-        card.append(time, incomingLabel, incomingText, replyBox);
-        return card;
-      });
-      list.replaceChildren(...cards);
-    }
-
-    async function refresh() {
-      try {
-        const response = await fetch("/messages", { cache: "no-store" });
-        if (!response.ok) throw new Error("message list unavailable");
-        render(await response.json());
-        status.textContent = "每 2 秒自动更新";
-      } catch {
-        status.textContent = "暂时无法连接本机服务";
-      }
-    }
-
-    refresh();
-    window.setInterval(refresh, 2000);
-  </script>
-</body>
-</html>"""
+_LOCAL_DASHBOARD_DIR = Path(__file__).resolve().parent / "frontend" / "local"
+_LOCAL_DASHBOARD_HTML_TEMPLATE = (_LOCAL_DASHBOARD_DIR / "index.html").read_bytes().decode("utf-8")
+_LOCAL_DASHBOARD_CSS = (_LOCAL_DASHBOARD_DIR / "dashboard.css").read_bytes().decode("utf-8")
+_LOCAL_DASHBOARD_JS = (_LOCAL_DASHBOARD_DIR / "dashboard.js").read_bytes().decode("utf-8")
+_DASHBOARD_HTML = (
+    _LOCAL_DASHBOARD_HTML_TEMPLATE.replace("{{LOCAL_DASHBOARD_CSS}}", _LOCAL_DASHBOARD_CSS)
+    .replace("{{LOCAL_DASHBOARD_JS}}", _LOCAL_DASHBOARD_JS)
+)
 
 @dataclass(frozen=True)
 class _ParsedCallback:

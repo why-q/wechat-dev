@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>公众号 · 馆藏 RAG</title>
+  <style>
+{{LOCAL_DASHBOARD_CSS}}
+  </style>
+</head>
+<body>
+  <header>
+    <p class="eyebrow">Official account · 馆藏 RAG</p>
+    <h1>公众号智能问答</h1>
+    <p>页面显示本地收到的文字、RAG 回答与馆藏来源；回调确认后，后台检索馆藏并调用配置的远程模型 API 生成回答，再尝试通过微信客服消息接口发送。</p>
+</header>
+  <section aria-labelledby="messages-title">
+  <aside class="notice"><strong>远程 AI 处理：</strong>真实问题正文和命中的馆藏片段会发送到配置的模型 API；答案与拒答能力尚未系统评测。页面未做登录认证，仅供受信任的本机用户访问；不得将看板或 <code>/messages</code> 公开。最多保留最近 100 条，服务重启后清空。</aside>
+    <div class="list-heading"><h2 id="messages-title">最近消息</h2><span id="status" role="status">正在连接本机服务…</span></div>
+    <div id="messages" aria-live="polite"></div>
+  </section>
+  <script>
+{{LOCAL_DASHBOARD_JS}}
+  </script>
+</body>
+</html>
