@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
-from support_backend.dashboard_charts import (
+from frontend.dashboard_charts import (
     render_admin_overview,
     render_daily_trend_chart,
     render_donut,

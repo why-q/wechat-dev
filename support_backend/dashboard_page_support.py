@@ -1,24 +1,33 @@
-"""Dashboard page support helpers."""
+"""Dashboard request settings, form limits and navigation state."""
 
 from __future__ import annotations
 
 from typing import Any
 from collections.abc import Callable, Mapping
-from .dashboard_inbox import (
-    PAGE_SIZE,
-    normalize_page_size,
-)
-from pathlib import Path
 from dataclasses import dataclass
 import logging
 import re
-from functools import lru_cache
 from datetime import (
     timedelta,
     timezone,
 )
 
 from fastapi import Request
+
+PAGE_SIZE = 50
+MIN_PAGE_SIZE = 5
+MAX_PAGE_SIZE = 100
+PAGE_SIZE_PRESETS: tuple[int, ...] = (20, 30, 50, 100)
+
+
+def normalize_page_size(value: object, *, default: int = PAGE_SIZE) -> int:
+    """Parse and clamp per-page item count to [MIN_PAGE_SIZE, MAX_PAGE_SIZE]."""
+    try:
+        parsed = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_PAGE_SIZE, min(parsed, MAX_PAGE_SIZE))
+
 
 _SESSION_COOKIE_NAME = "library_dashboard_session"
 
@@ -76,22 +85,6 @@ _FEEDBACK_EXPORT_STATUS_LABELS = {
     "resolved": "已处理",
 }
 
-_TRASH_ICON_SVG = (
-    '<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" '
-    'stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-    '<path d="M2.5 4h11"/>'
-    '<path d="M6 4V2.5h4V4"/>'
-    '<path d="M4 4l.7 9.2a1 1 0 0 0 1 .8h4.6a1 1 0 0 0 1-.8L12 4"/>'
-    '<path d="M6.6 7v4.2M9.4 7v4.2"/>'
-    "</svg>"
-)
-
-_STU_LOGO_COLOR_URL = "/dashboard/static/assets/stu-logo-color.png"
-
-_STU_LOGO_WHITE_URL = "/dashboard/static/assets/stu-logo-white.png"
-
-_FAVICON_DATA_URI = _STU_LOGO_COLOR_URL
-
 _MAX_FORM_BYTES = 4096
 
 _MAX_RICH_FORM_BYTES = 65536
@@ -145,131 +138,6 @@ class _DashboardSettings:
     def enabled(self) -> bool:
         return bool(self.public_origin and (self.admin_password or self.librarian_password))
 
-def _find_stylesheet_path() -> Path | None:
-    root = Path(__file__).resolve().parents[1]
-    candidates = (
-        root / "dashboard.css",
-        root / "docs" / "dashboard-demo" / "dashboard.css",
-        Path(__file__).with_name("dashboard.css"),
-    )
-    for candidate in candidates:
-        try:
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                return candidate
-        except OSError:
-            continue
-    return None
-
-@lru_cache(maxsize=64)
-def _minify_css(css_text: str) -> str:
-    stripped = re.sub(r"@charset\s+[^;]+;\s*", "", css_text)
-    stripped = re.sub(r"/\*.*?\*/", "", stripped, flags=re.DOTALL)
-    stripped = re.sub(r"\s+", " ", stripped)
-    stripped = re.sub(r"\s*([{}:;,>~])\s*", r"\1", stripped)
-    stripped = stripped.replace(";}", "}")
-    return stripped.strip()
-
-_DASHBOARD_STYLE_PARTS = (
-    "shell.css",
-    "metrics-and-panels.css",
-    "librarian-queue.css",
-    "inbox-list.css",
-    "inbox-history.css",
-    "admin-overview.css",
-    "accounts-and-presets.css",
-    "login-and-responsive.css",
-    "notifications-and-maintenance.css",
-    "announcements.css",
-    "message-media.css",
-    "feedback-dialog.css",
-    "staff-feedback.css",
-)
-_DASHBOARD_STYLE_DIR = Path(__file__).with_name("assets") / "dashboard_styles"
-_DASHBOARD_STYLE_PATHS = tuple(_DASHBOARD_STYLE_DIR / name for name in _DASHBOARD_STYLE_PARTS)
-_DASHBOARD_ROOT = Path(__file__).resolve().parents[1]
-_DASHBOARD_BASE_STYLE_PATHS = frozenset((
-    _DASHBOARD_ROOT / "dashboard.css",
-    _DASHBOARD_ROOT / "docs" / "dashboard-demo" / "dashboard.css",
-))
-
-# Bundled CSS is immutable at runtime; only external dashboard.css needs mtime invalidation.
-@lru_cache(maxsize=8)
-def _load_packaged_stylesheet_cached(files: tuple[Path, ...]) -> bytes:
-    return b"".join(path.read_bytes() for path in files)
-
-@lru_cache(maxsize=4)
-def _load_external_dashboard_stylesheet_cached(path: Path, mtime_ns: int, size: int) -> bytes:
-    del mtime_ns, size
-    return path.read_bytes() + _load_packaged_stylesheet_cached(_DASHBOARD_STYLE_PATHS)
-
-@lru_cache(maxsize=4)
-def _load_stylesheet_cached(files: tuple[tuple[Path, int, int], ...]) -> bytes:
-    return b"".join(path.read_bytes() for path, _, _ in files)
-
-def _load_stylesheet(path: Path | tuple[Path, ...]) -> bytes:
-    if isinstance(path, tuple):
-        return _load_packaged_stylesheet_cached(path)
-    if path in _DASHBOARD_BASE_STYLE_PATHS:
-        stat = path.stat()
-        return _load_external_dashboard_stylesheet_cached(path, stat.st_mtime_ns, stat.st_size)
-    stat = path.stat()
-    return _load_stylesheet_cached(((path, stat.st_mtime_ns, stat.st_size),))
-
-def _inline_css_tag(*, extra_css: str = "") -> str:
-    extra_min = _minify_css(extra_css) if extra_css else ""
-    stylesheet = _find_stylesheet_path()
-    if stylesheet is None:
-        link = '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
-        return f"{link}<style>{extra_min}</style>" if extra_min else link
-    try:
-        minified = _minify_css(_load_stylesheet(stylesheet).decode("utf-8"))
-    except OSError:
-        link = '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
-        return f"{link}<style>{extra_min}</style>" if extra_min else link
-    if not minified:
-        link = '<link rel="stylesheet" href="/dashboard/static/dashboard.css">'
-        return f"{link}<style>{extra_min}</style>" if extra_min else link
-    return f"<style>{minified}{extra_min}</style>"
-
-_DASHBOARD_SERIF_FONT = "noto-serif-sc-600-subset.woff2"
-
-_DASHBOARD_VERSIONED_SERIF_FONT = re.compile(r"noto-serif-sc-600-subset-[0-9a-f]{64}\.woff2\Z")
-
-_DASHBOARD_FONT_URL = re.compile(r'url\("/dashboard/static/fonts/([^"]+)"\)')
-
-_DASHBOARD_FONT_FILES: dict[str, str] = {_DASHBOARD_SERIF_FONT: "font/woff2"}
-
-_DASHBOARD_ASSET_FILES: dict[str, str] = {
-    "stu-logo-color.png": "image/png",
-    "stu-logo-white.png": "image/png",
-}
-
-_FONT_HEADERS = {
-    "Cache-Control": "public, max-age=2592000, immutable",
-    "X-Content-Type-Options": "nosniff",
-}
-
-_FONT_REVALIDATE_HEADERS = {
-    **_FONT_HEADERS,
-    "Cache-Control": "public, no-cache",
-}
-
-def _find_asset_path(name: str) -> Path | None:
-    if name not in _DASHBOARD_ASSET_FILES:
-        return None
-    candidate = Path(__file__).with_name("assets") / name
-    try:
-        if candidate.is_file() and candidate.stat().st_size > 0:
-            return candidate
-    except OSError:
-        return None
-    return None
-
-@lru_cache(maxsize=8)
-def _load_asset_cached(path_str: str, mtime_ns: int, size: int) -> bytes:
-    del mtime_ns, size
-    return Path(path_str).read_bytes()
-
 def _normalize_theme(value: str | None) -> str:
     cleaned = (value or "").strip().lower()
     return cleaned if cleaned in _VALID_THEMES else "system"
@@ -311,82 +179,6 @@ def _current_path_from_request(request: Request, *, default: str = "/dashboard/l
     if request.url.query:
         raw = f"{raw}?{request.url.query}"
     return _safe_next_path(raw, default=default)
-
-def _theme_meta_tags(theme: str) -> str:
-    safe_theme = _normalize_theme(theme)
-    if safe_theme == "dark":
-        return (
-            '  <meta name="color-scheme" content="dark">\n'
-            '  <meta name="theme-color" content="#1a1917">'
-        )
-    if safe_theme == "light":
-        return (
-            '  <meta name="color-scheme" content="light">\n'
-            '  <meta name="theme-color" content="#f1ede3">'
-        )
-    return (
-        '  <meta name="color-scheme" content="light dark">\n'
-        '  <meta name="theme-color" content="#f1ede3" media="(prefers-color-scheme: light)">\n'
-        '  <meta name="theme-color" content="#1a1917" media="(prefers-color-scheme: dark)">'
-    )
-
-def _render_brand_logo(size: int = 32) -> str:
-    return (
-        '<span class="brand-mark" aria-hidden="true">'
-        f'<img class="brand-logo brand-logo--light" src="{_STU_LOGO_COLOR_URL}" alt="" width="{size}" height="{size}">'
-        f'<img class="brand-logo brand-logo--dark" src="{_STU_LOGO_WHITE_URL}" alt="" width="{size}" height="{size}">'
-        "</span>"
-    )
-
-def _font_candidates(name: str) -> tuple[Path, ...]:
-    root = Path(__file__).resolve().parents[1]
-    return (
-        root / "fonts" / name,
-        root / "docs" / "dashboard-demo" / "fonts" / name,
-        Path(__file__).with_name("fonts") / name,
-    )
-
-def _find_font_path(name: str) -> Path | None:
-    if (
-        name not in _DASHBOARD_FONT_FILES
-        and not _DASHBOARD_VERSIONED_SERIF_FONT.fullmatch(name)
-    ):
-        return None
-    from . import dashboard as compat_dashboard
-
-    for candidate in compat_dashboard._font_candidates(name):
-        try:
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                return candidate
-        except OSError:
-            continue
-    return None
-
-@lru_cache(maxsize=4)
-def _load_font_cached(path_str: str, mtime_ns: int, size: int) -> bytes:
-    del mtime_ns, size
-    return Path(path_str).read_bytes()
-
-def _font_preload_tag() -> str:
-    from . import dashboard as compat_dashboard
-
-    font_name = _DASHBOARD_SERIF_FONT
-    stylesheet = compat_dashboard._find_stylesheet_path()
-    if stylesheet is not None:
-        try:
-            css = _minify_css(_load_stylesheet(stylesheet).decode("utf-8"))
-        except OSError:
-            return ""
-        match = _DASHBOARD_FONT_URL.search(css)
-        if match is None:
-            return ""
-        font_name = match.group(1)
-    if _find_font_path(font_name) is None:
-        return ""
-    return (
-        f'<link rel="preload" href="/dashboard/static/fonts/{font_name}" '
-        'as="font" type="font/woff2" crossorigin>'
-    )
 
 def _safe_next_path(value: str, *, default: str = "/dashboard/librarian") -> str:
     raw = (value or "").strip()

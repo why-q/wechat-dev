@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from support_backend.notifications import (
+from frontend.notifications import (
     NOTICE_TOAST_SCRIPT,
     NOTICE_TOAST_SCRIPT_SHA256,
     NOTIFICATION_SCRIPT,

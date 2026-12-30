@@ -18,14 +18,25 @@ from fastapi.responses import (
     Response,
 )
 from .db import SupportStore
-from .dashboard_page_support import (
+from frontend import dashboard_assets
+from frontend.dashboard_assets import (
     _DASHBOARD_ASSET_FILES,
     _DASHBOARD_FONT_FILES,
     _DASHBOARD_VERSIONED_SERIF_FONT,
-    _DashboardSettings,
     _FAVICON_DATA_URI,
     _FONT_HEADERS,
     _FONT_REVALIDATE_HEADERS,
+    _find_asset_path,
+    _find_font_path,
+    _font_preload_tag,
+    _inline_css_tag,
+    _load_asset_cached,
+    _load_font_cached,
+    _load_stylesheet,
+    _render_brand_logo,
+)
+from .dashboard_page_support import (
+    _DashboardSettings,
     _LOGIN_ANNOUNCE_COOKIE_NAME,
     _LOGIN_ANNOUNCE_TTL_SECONDS,
     _SESSION_COOKIE_NAME,
@@ -38,15 +49,7 @@ from .dashboard_page_support import (
     _THEME_COOKIE_NAME,
     _THEME_TTL_SECONDS,
     _current_path_from_request,
-    _find_asset_path,
-    _find_font_path,
-    _font_preload_tag,
-    _inline_css_tag,
-    _load_asset_cached,
-    _load_font_cached,
-    _load_stylesheet,
     _normalize_theme,
-    _render_brand_logo,
     _safe_next_path,
     _theme_from_request,
 )
@@ -68,16 +71,14 @@ from .dashboard_csp import (
     _SECURITY_HEADERS,
     _THEME_SECURITY_HEADERS,
 )
-from .dashboard_scripts import _THEME_SWITCH_SCRIPT
+from frontend.dashboard_scripts import _THEME_SWITCH_SCRIPT
 from .dashboard_request_utils import (
     _csrf_valid,
     _site_branding_from_request,
 )
 from .dashboard_route_support import DashboardRouteSupport
-from .dashboard_shell import (
-    _render_theme_switcher,
-    _response,
-)
+from frontend.dashboard_shell import _render_theme_switcher
+from .dashboard_csp import _response
 import asyncio
 import os
 import re
@@ -87,7 +88,7 @@ from .runtime_logs import (
     log_warning,
 )
 from urllib.parse import quote
-from .dashboard_pages import render_login_page
+from frontend.dashboard_pages import render_login_page
 
 def register_routes(router: APIRouter, *, admin_password, librarian_password, public_origin, sso_enabled) -> DashboardRouteSupport:
     from . import dashboard as compat_dashboard
@@ -148,7 +149,7 @@ def register_routes(router: APIRouter, *, admin_password, librarian_password, pu
     async def dashboard_stylesheet(request: Request) -> Response:
         if not _secure_public_request(request, settings):
             return _plain_error(404, "not found")
-        stylesheet = compat_dashboard._find_stylesheet_path()
+        stylesheet = dashboard_assets._find_stylesheet_path()
         if stylesheet is None:
             return _plain_error(404, "not found")
         try:

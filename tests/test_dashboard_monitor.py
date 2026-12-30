@@ -7,7 +7,7 @@ import re
 import tempfile
 import unittest
 from support_backend import SupportStore
-from support_backend.dashboard_monitor import (
+from frontend.dashboard_monitor import (
     MONITOR_EXTRA_CSS,
     MONITOR_SCRIPT,
     PROBE_ACTION_PATH,

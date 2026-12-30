@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from urllib.parse import urlencode
-from support_backend.dashboard_announcements import (
+from frontend.dashboard_announcements import (
     ANNOUNCEMENT_CONTENT_MAX_LEN,
     ANNOUNCEMENT_TITLE_MAX_LEN,
 )

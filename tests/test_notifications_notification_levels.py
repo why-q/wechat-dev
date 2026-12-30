@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import unittest
-from support_backend.notifications import NOTIFICATION_SCRIPT, should_notify_for_level
+from frontend.notifications import NOTIFICATION_SCRIPT
+from support_backend.notifications import should_notify_for_level
 
 from tests._notifications_fixtures import (
     _NotificationRouteAndCSPTestsSupport,

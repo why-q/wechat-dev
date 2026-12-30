@@ -57,12 +57,9 @@ from .dashboard_request_utils import (
     _site_branding_from_request,
     _valid_reply_text,
 )
-from .dashboard_shell import (
-    _clear_login_announce_cookie,
-    _librarian_announcement_state,
-    _response,
-)
-from .dashboard_admin_views import _librarian_dashboard
+from .dashboard_page_data import _clear_login_announce_cookie, _librarian_announcement_state
+from .dashboard_csp import _response
+from frontend.dashboard_admin_views import _librarian_dashboard
 from .dashboard_uploads import (
     _librarian_delivery_error,
     _librarian_reply_response,
@@ -74,13 +71,11 @@ from .dashboard_security import (
     _store_from_request,
 )
 import asyncio
-from .dashboard_inbox import (
-    format_inbox_history_payload,
-    render_inbox,
-)
+from .dashboard_inbox_history import format_inbox_history_payload
+from frontend.dashboard_inbox import render_inbox
 from .preset_workflow import generate_preset_proposal
 from .db import normalize_inbox_filter
-from .dashboard_librarian import (
+from frontend.dashboard_librarian import (
     render_librarian_emergency_banners,
     render_librarian_queue_panel,
 )

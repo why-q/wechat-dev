@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from support_backend import SupportPipeline, SupportStore
 from support_backend.auth import ALL_LIBRARIAN_PERMISSIONS, PERM_VIEW_WORKBENCH
 from support_backend.dashboard import create_dashboard_router
-from support_backend.dashboard_inbox import format_inbox_history_payload
+from support_backend.dashboard_inbox_history import format_inbox_history_payload
 from support_backend.filters import FilterDecision
 
 

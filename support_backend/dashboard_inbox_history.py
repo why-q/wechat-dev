@@ -6,7 +6,7 @@ from collections.abc import (
 )
 from typing import Any
 from .filters import is_wechat_unsupported_placeholder
-from .dashboard_inbox_common import (
+from frontend.dashboard_inbox_common import (
     WECHAT_UNSUPPORTED_FRIENDLY_TEXT,
     _AUTO_REPLY_KIND_LABELS,
     _CASE_KIND_LABELS,
@@ -22,7 +22,7 @@ from .dashboard_inbox_common import (
     _normalize_link_meta,
     _safe_int,
 )
-from .dashboard_inbox_operations import (
+from frontend.dashboard_inbox_operations import (
     _is_inbox_text_eligible,
 )
 

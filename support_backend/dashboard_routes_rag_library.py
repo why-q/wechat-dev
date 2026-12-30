@@ -10,21 +10,21 @@ from .presets import (
     restore_dynamic_preset_files,
     snapshot_dynamic_preset_files,
 )
+from frontend.dashboard_rag_styles import RAG_DOCS_EXTRA_CSS
+from frontend.dashboard_rag_scripts import RAG_DRAWER_SCRIPT
 from .dashboard_rag import (
-    RAG_DOCS_EXTRA_CSS,
-    RAG_DRAWER_SCRIPT,
     VALID_RAG_TABS,
     VALID_UPLOAD_LAYERS,
     classify_markdown_asset_layer,
     ensure_filters_dir_initialized,
     load_rag_document_inventory,
-    render_admin_rag_page,
     save_uploaded_markdown_files,
     unpack_asset_upload_entries,
     validate_corpus_markdown,
     validate_preset_for_create_or_import,
     validate_preset_markdown,
 )
+from frontend.dashboard_rag_admin_page import render_admin_rag_page
 from fastapi import Request
 from fastapi.responses import Response
 from .dashboard_csp import _RAG_SECURITY_HEADERS
@@ -38,17 +38,14 @@ from .dashboard_request_utils import (
     _redirect_rag,
     _site_branding_from_request,
 )
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_page_support import (
     _current_path_from_request,
     _theme_from_request,
 )
-from .dashboard_shell import (
-    _open_case_counts,
-    _page_frame,
-    _response,
-    _staff_feedback_badge_count,
-)
+from .dashboard_page_data import _open_case_counts, _staff_feedback_badge_count
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_security import (
     _plain_error,
     _responder_from_request,

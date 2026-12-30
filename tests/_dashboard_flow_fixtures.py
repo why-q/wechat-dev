@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI
 from support_backend import SupportPipeline, SupportStore
 from support_backend.dashboard import create_dashboard_router
-from support_backend.dashboard_flow import FLOW_EDGE_BY_ID, FLOW_GATE_BY_ID, FLOW_HUB_BY_ID
+from frontend.dashboard_flow import FLOW_EDGE_BY_ID, FLOW_GATE_BY_ID, FLOW_HUB_BY_ID
 
 class _ASGIClient:
     def __init__(self, app: FastAPI):

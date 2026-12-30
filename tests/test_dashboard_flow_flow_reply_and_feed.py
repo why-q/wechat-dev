@@ -4,13 +4,8 @@ import json
 import unittest
 from urllib.parse import urlencode
 from support_backend.auth import PERM_DRAFT_PRESET
-from support_backend.dashboard_flow import (
-    FLOW_FEED_PATH,
-    FLOW_PAGE_PATH,
-    FLOW_SCRIPT,
-    FLOW_SCRIPT_SHA256,
-    build_flow_feed_payload,
-)
+from frontend.dashboard_flow import FLOW_FEED_PATH, FLOW_PAGE_PATH, FLOW_SCRIPT, FLOW_SCRIPT_SHA256
+from support_backend.dashboard_flow_data import build_flow_feed_payload
 from support_backend.filters import FilterDecision, classify_message
 
 from tests._dashboard_flow_fixtures import (

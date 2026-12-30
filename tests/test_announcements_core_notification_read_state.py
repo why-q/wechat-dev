@@ -4,7 +4,7 @@ import json
 import shutil
 import subprocess
 import unittest
-from support_backend.notifications import NOTIFICATION_SCRIPT
+from frontend.notifications import NOTIFICATION_SCRIPT
 
 from tests._announcements_core_fixtures import (
     _AnnouncementNotificationHelperAndJsTestsSupport,

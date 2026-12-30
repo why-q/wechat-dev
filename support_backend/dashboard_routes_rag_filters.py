@@ -8,17 +8,17 @@ from .dashboard_rag import (
     FilterEvalUnavailable,
     HIGH_RISK_FILTER_CATEGORIES,
     MarkdownEditConflictError,
-    RAG_DOCS_EXTRA_CSS,
-    RAG_DRAWER_SCRIPT,
     VALID_RAG_TABS,
     default_filter_rule_starter_markdown,
     ensure_filters_dir_initialized,
     load_rag_document_inventory,
     markdown_edit_revision,
-    render_admin_rag_page,
-    render_filter_rule_editor_page,
     run_filter_eval_regression,
 )
+from frontend.dashboard_rag_styles import RAG_DOCS_EXTRA_CSS
+from frontend.dashboard_rag_scripts import RAG_DRAWER_SCRIPT
+from frontend.dashboard_rag_admin_page import render_admin_rag_page
+from frontend.dashboard_rag_policy_editors import render_filter_rule_editor_page
 from .filter_rules import (
     FilterRuleCatalog,
     REQUIRED_SYSTEM_FILTER_RULE_IDS,
@@ -38,7 +38,7 @@ from .dashboard_csp import (
     _RAG_SECURITY_HEADERS,
     _SECURITY_HEADERS,
 )
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_request_utils import (
     _csrf_valid,
     _eval_cases_path_from_request,
@@ -53,12 +53,9 @@ from .dashboard_page_support import (
     _current_path_from_request,
     _theme_from_request,
 )
-from .dashboard_shell import (
-    _open_case_counts,
-    _page_frame,
-    _response,
-    _staff_feedback_badge_count,
-)
+from .dashboard_page_data import _open_case_counts, _staff_feedback_badge_count
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_security import (
     _plain_error,
     _responder_from_request,

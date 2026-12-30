@@ -17,7 +17,6 @@ from .dashboard_page_support import (
     _MAX_NOTE_LENGTH,
     _MAX_SQLITE_INTEGER,
 )
-from .dashboard_admin_views import _VALID_TRIAGE_FEEDBACK_ROUTES
 from .dashboard_request_utils import (
     _active_filter_rule_catalog,
     _active_policy_catalog,
@@ -38,6 +37,22 @@ import asyncio
 from .preset_workflow import generate_preset_proposal
 
 from typing import Any
+
+_VALID_TRIAGE_FEEDBACK_ROUTES = frozenset(
+    {
+        "tier1_preset",
+        "tier2_rag",
+        "staff_action",
+        "feedback",
+        "vague_complaint",
+        "greeting",
+        "unknown",
+        "corpus_gap",
+        "false_alarm",
+        "ok",
+    }
+)
+
 
 def register_routes(router: APIRouter, *, _auth, preset_generator_llm_fn, settings):
     from . import dashboard as compat_dashboard

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="{safe_theme}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+{theme_meta}
+  <meta name="referrer" content="strict-origin">{font_preload_line}
+  <title>{site_name} · {footer}</title>
+  <link rel="icon" type="image/png" href="{favicon_data_uri}">
+  {style_tag}
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <div class="shell">
+    <input type="checkbox" id="sidebar-toggle" class="sidebar-toggle-input" aria-label="切换侧边栏">
+    <label for="sidebar-toggle" class="sidebar-backdrop" aria-hidden="true"></label>
+    <aside class="sidebar masthead" aria-label="主导航">
+      <div class="sidebar-top">
+        <div class="sidebar-brand-row">
+          <a class="brand" href="{home_href}" aria-label="{site_name}，工作台">
+            {brand_logo_sidebar}
+            <span class="brand-copy">
+              <span class="brand-name">{site_name}</span>
+              <span class="brand-sub">{org_name}</span>
+            </span>
+          </a>
+          <label for="sidebar-toggle" class="sidebar-collapse-btn" title="收起侧边栏" aria-label="收起侧边栏">
+            <span class="sidebar-icon-desktop" aria-hidden="true">{sidebar_collapse_icon_svg}</span>
+            <span class="sidebar-icon-mobile" aria-hidden="true">{sidebar_close_icon_svg}</span>
+          </label>
+        </div>
+        <nav class="role-switch" aria-label="工作视图">{navigation}</nav>
+      </div>
+      <div class="masthead-right sidebar-footer">
+        {notif_control_html}
+        {theme_switcher}
+        <div class="nav-user">
+          <div class="nav-user-top">
+            <span class="nav-avatar" aria-hidden="true">{avatar_char}</span>
+            <div class="nav-user-meta">
+              <span class="nav-user-name" title="{username}">{user_label}</span>
+              <span class="nav-user-role">{role_text}</span>
+            </div>
+          </div>
+          <div class="nav-user-actions">
+            {password_link}
+            <form method="post" action="/dashboard/logout">
+              <button class="nav-logout" type="submit" title="退出登录">退出登录</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    </aside>
+    <div class="{workspace_cls}">
+      <header class="workspace-topbar">
+        <div class="workspace-topbar-inner">
+          <label for="sidebar-toggle" class="sidebar-open-btn" title="展开侧边栏" aria-label="展开侧边栏">
+            <span class="sidebar-icon-desktop" aria-hidden="true">{sidebar_expand_icon_svg}</span>
+            <span class="sidebar-icon-mobile" aria-hidden="true">{sidebar_menu_icon_svg}</span>
+            <span class="sidebar-open-label">展开侧边栏</span>
+          </label>
+          <a class="mobile-brand" href="{home_href}" aria-label="{site_name}，工作台">
+            {brand_logo_mobile}
+            <span class="brand-name">{site_name}</span>
+          </a>
+          <span class="mobile-page-label">{active_label}</span>
+          {ann_trigger_html}
+        </div>
+      </header>
+      <main id="main-content">{main}</main>
+      <footer class="footer"><span>{footer}</span><span>{footer_brand}</span></footer>
+    </div>
+  </div>
+  {chat_dialog}
+  {notif_toasts_html}
+  {script_tag}
+</body>
+</html>

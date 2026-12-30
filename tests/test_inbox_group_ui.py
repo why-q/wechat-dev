@@ -13,8 +13,10 @@ from fastapi.testclient import TestClient
 
 from support_backend import SupportPipeline, SupportStore
 from support_backend.auth import PERM_CLOSE_CASE, PERM_VIEW_WORKBENCH
-from support_backend.dashboard import _LIBRARIAN_TABS_SCRIPT, create_dashboard_router
-from support_backend.dashboard_inbox import format_inbox_history_payload, render_inbox
+from frontend.dashboard_librarian_script import _LIBRARIAN_TABS_SCRIPT
+from support_backend.dashboard import create_dashboard_router
+from support_backend.dashboard_inbox_history import format_inbox_history_payload
+from frontend.dashboard_inbox import render_inbox
 from support_backend.filters import classify_message
 
 

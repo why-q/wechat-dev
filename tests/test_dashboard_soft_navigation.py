@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from support_backend import dashboard as dashboard_module
+from frontend.dashboard_scripts import _SOFT_NAV_SCRIPT_SHA256, _SOFT_NAV_SCRIPT
 
 from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
@@ -11,7 +11,7 @@ from tests._dashboard_fixtures import (
 class DashboardRouteTestsSoftNavigation(_DashboardRouteTestsSupport):
     def test_unified_soft_nav_csp_rag_tabs_and_swap_behavior(self) -> None:
         headers = self._request_headers("admin", "admin-test-password")
-        expected_sha = f"'sha256-{dashboard_module._SOFT_NAV_SCRIPT_SHA256}'"
+        expected_sha = f"'sha256-{_SOFT_NAV_SCRIPT_SHA256}'"
         for path in (
             "/dashboard/librarian",
             "/dashboard/admin",
@@ -259,7 +259,7 @@ eval(src);
 """
         raw = subprocess.run(
             [node_bin, "-e", harness],
-            input=dashboard_module._SOFT_NAV_SCRIPT,
+            input=_SOFT_NAV_SCRIPT,
             text=True,
             capture_output=True,
             check=True,
@@ -284,7 +284,7 @@ eval(src);
         )
         feedback = json.loads(subprocess.run(
             [node_bin, "-e", feedback_harness],
-            input=dashboard_module._SOFT_NAV_SCRIPT,
+            input=_SOFT_NAV_SCRIPT,
             text=True,
             capture_output=True,
             check=True,

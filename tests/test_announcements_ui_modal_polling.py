@@ -4,8 +4,8 @@ import json
 import shutil
 import subprocess
 import unittest
-from support_backend.dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT
-from support_backend.notifications import NOTIFICATION_SCRIPT
+from frontend.dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT
+from frontend.notifications import NOTIFICATION_SCRIPT
 
 from tests._announcements_ui_fixtures import (
     _AnnouncementModalScriptRuntimeTestsSupport,

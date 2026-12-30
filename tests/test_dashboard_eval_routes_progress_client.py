@@ -14,7 +14,7 @@ class TestDashboardEvalRoutesProgressClient(_TestDashboardEvalRoutesSupport):
         import re
         import shutil
         import subprocess
-        from support_backend.dashboard import (
+        from frontend.dashboard_scripts import (
             _EVAL_PROGRESS_SCRIPT,
             _EVAL_SCRIPT_SHA256,
             _SOFT_NAV_SCRIPT,

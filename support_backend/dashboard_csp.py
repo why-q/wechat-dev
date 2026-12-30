@@ -2,27 +2,28 @@
 
 from __future__ import annotations
 
-from .dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT_SHA256
-from .dashboard_chat import CHAT_SCRIPT_SHA256
-from .dashboard_flow import FLOW_SCRIPT_SHA256
-from .dashboard_logs import LOGS_SCRIPT
-from .dashboard_monitor import MONITOR_SCRIPT
-from .notifications import (
+from frontend.dashboard_announcements_script import ANNOUNCEMENT_MODAL_SCRIPT_SHA256
+from frontend.dashboard_chat import CHAT_SCRIPT_SHA256
+from frontend.dashboard_flow_script import FLOW_SCRIPT_SHA256
+from frontend.dashboard_logs_script import LOGS_SCRIPT
+from frontend.dashboard_monitor_script import MONITOR_SCRIPT
+from frontend.notifications import (
     NOTICE_TOAST_SCRIPT_SHA256,
     NOTIFICATION_SCRIPT_SHA256,
 )
-from .dashboard_rag import RAG_DRAWER_SCRIPT
-from .dashboard_staff_feedback import STAFF_FEEDBACK_SCRIPT_SHA256
-from .dashboard_scripts import (
+from frontend.dashboard_rag_scripts import RAG_DRAWER_SCRIPT
+from frontend.dashboard_staff_feedback_script import STAFF_FEEDBACK_SCRIPT_SHA256
+from frontend.dashboard_scripts import (
     _ADMIN_SCRIPT_SHA256,
     _EVAL_SCRIPT_SHA256,
     _SOFT_NAV_SCRIPT_SHA256,
     _THEME_SCRIPT_SHA256,
     _USERS_SCRIPT_SHA256,
 )
-from .dashboard_librarian_script import _LIBRARIAN_SCRIPT_SHA256
+from frontend.dashboard_librarian_script import _LIBRARIAN_SCRIPT_SHA256
 import base64
 import hashlib
+from fastapi.responses import HTMLResponse
 
 _RAG_SCRIPT_SHA256 = base64.b64encode(
     hashlib.sha256(RAG_DRAWER_SCRIPT.encode("utf-8")).digest()
@@ -102,3 +103,7 @@ _STAFF_FEEDBACK_SECURITY_HEADERS = _csp_headers(
     img_src="img-src 'self' data: blob:",
     media_src="media-src 'self' blob:",
 )
+
+
+def _response(body: str, *, status_code: int = 200, headers: dict[str, str] | None = None) -> HTMLResponse:
+    return HTMLResponse(body, status_code=status_code, headers=headers or _SECURITY_HEADERS)

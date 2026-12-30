@@ -4,12 +4,12 @@ import base64
 import hashlib
 import re
 import unittest
-from support_backend.dashboard_announcements import (
+from frontend.dashboard_announcements import (
     ANNOUNCEMENT_MODAL_SCRIPT,
     ANNOUNCEMENT_MODAL_SCRIPT_SHA256,
     render_librarian_announcement_trigger,
 )
-from support_backend.dashboard_librarian import render_librarian_workbench
+from frontend.dashboard_librarian import render_librarian_workbench
 
 from tests._announcements_ui_fixtures import (
     _FORBIDDEN_JARGON,

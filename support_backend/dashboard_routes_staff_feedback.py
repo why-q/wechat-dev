@@ -24,7 +24,7 @@ from .media import (
 from .auth import PERM_VIEW_WORKBENCH
 from pathlib import Path
 from fastapi import Request
-from .dashboard_staff_feedback import (
+from frontend.dashboard_staff_feedback import (
     STAFF_FEEDBACK_RESULT_NOTICES,
     STAFF_FEEDBACK_SCRIPT,
     VALID_STAFF_FEEDBACK_CATEGORIES,
@@ -41,14 +41,14 @@ from .dashboard_csp import (
     _SECURITY_HEADERS,
     _STAFF_FEEDBACK_SECURITY_HEADERS,
 )
-from .dashboard_shell import (
+from .dashboard_page_data import (
     _clear_login_announce_cookie,
     _librarian_announcement_state,
     _open_case_counts,
-    _page_frame,
-    _response,
 )
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_request_utils import (
     _csrf_valid,
     _redirect_staff_feedback,

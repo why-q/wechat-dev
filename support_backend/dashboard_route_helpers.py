@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .dashboard_logs import (
+from .dashboard_logs_common import (
     LOG_WINDOW_SECONDS,
     VALID_LOG_PAGE_SIZES,
 )

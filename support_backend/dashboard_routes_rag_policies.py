@@ -16,11 +16,13 @@ from .prompts import (
 )
 from .dashboard_rag import (
     MarkdownEditConflictError,
-    RAG_DOCS_EXTRA_CSS,
     VALID_RAG_TABS,
     default_policy_starter_markdown,
     default_prompt_starter_markdown,
     markdown_edit_revision,
+)
+from frontend.dashboard_rag_styles import RAG_DOCS_EXTRA_CSS
+from frontend.dashboard_rag_policy_editors import (
     render_policy_markdown_editor_page,
     render_prompt_markdown_editor_page,
 )
@@ -43,17 +45,14 @@ from .dashboard_request_utils import (
     _site_branding_from_request,
 )
 from .dashboard_csp import _PAGE_SECURITY_HEADERS
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_page_support import (
     _current_path_from_request,
     _theme_from_request,
 )
-from .dashboard_shell import (
-    _open_case_counts,
-    _page_frame,
-    _response,
-    _staff_feedback_badge_count,
-)
+from .dashboard_page_data import _open_case_counts, _staff_feedback_badge_count
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_security import (
     _plain_error,
     _responder_from_request,

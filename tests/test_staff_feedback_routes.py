@@ -18,8 +18,8 @@ from support_backend import SupportPipeline, SupportStore
 from support_backend.auth import PERM_VIEW_WORKBENCH
 import support_backend.dashboard as dashboard_module
 from support_backend.dashboard import create_dashboard_router
-from support_backend.dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT_SHA256
-from support_backend.dashboard_staff_feedback import STAFF_FEEDBACK_SCRIPT_SHA256
+from frontend.dashboard_announcements import ANNOUNCEMENT_MODAL_SCRIPT_SHA256
+from frontend.dashboard_staff_feedback import STAFF_FEEDBACK_SCRIPT_SHA256
 
 from tests._staff_feedback_routes_fixtures import (
     _ASGIClient,

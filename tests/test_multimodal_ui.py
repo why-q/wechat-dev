@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from support_backend.dashboard_inbox import render_attachment_html, render_link_card_html
+from frontend.dashboard_inbox import render_attachment_html, render_link_card_html
 
 class SharedMediaAndLinkHelperTests(unittest.TestCase):
     def test_render_link_card_html_valid_bare_duplicate_and_unsafe_urls(self) -> None:

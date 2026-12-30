@@ -6,7 +6,7 @@ from collections.abc import (
 )
 from typing import Any
 from .filters import is_wechat_unsupported_placeholder
-from .dashboard_flow_common import (
+from frontend.dashboard_flow_common import (
     FLOW_EDGES,
     FLOW_GATES,
     FLOW_GATE_BY_ID,

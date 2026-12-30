@@ -17,14 +17,14 @@ class DashboardRouteTestsFocusInboxScript(_DashboardRouteTestsSupport):
         import shutil
         import subprocess
 
-        from support_backend.dashboard import (
+        from frontend.dashboard_scripts import (
             _ADMIN_ALLOWLIST_SCRIPT,
             _EVAL_PROGRESS_SCRIPT,
-            _LIBRARIAN_RESULT_NOTICES,
-            _LIBRARIAN_TABS_SCRIPT,
             _THEME_SWITCH_SCRIPT,
         )
-        from support_backend.notifications import NOTIFICATION_SCRIPT
+        from frontend.dashboard_admin_views import _LIBRARIAN_RESULT_NOTICES
+        from frontend.dashboard_librarian_script import _LIBRARIAN_TABS_SCRIPT
+        from frontend.notifications import NOTIFICATION_SCRIPT
         from support_backend.decision_client import DecisionAnswer
         from support_backend.eval_workspace import EvalWorkspace
         from support_backend.llm_client import UnifiedModelRouter

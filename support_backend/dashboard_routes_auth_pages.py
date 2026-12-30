@@ -18,10 +18,8 @@ from fastapi.responses import (
     Response,
 )
 from fastapi import Request
-from .dashboard_admin_views import (
-    _ACCOUNT_PASSWORD_NOTICES,
-    _compact_page_head,
-)
+from frontend.dashboard_admin_views import _ACCOUNT_PASSWORD_NOTICES
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_page_support import (
     _MAX_SQLITE_INTEGER,
     _SESSION_COOKIE_NAME,
@@ -30,10 +28,7 @@ from .dashboard_page_support import (
     _STAFF_ACCESS_PATH,
     _STAFF_DEPARTMENT_PATH,
     _current_path_from_request,
-    _inline_css_tag,
-    _render_brand_logo,
     _theme_from_request,
-    _theme_meta_tags,
 )
 from .dashboard_csp import (
     _PAGE_SECURITY_HEADERS,
@@ -49,28 +44,28 @@ from .dashboard_security import (
     _split_session_cookie,
     _store_from_request,
 )
-from .dashboard_shell import (
+from .dashboard_page_data import (
     _clear_login_announce_cookie,
     _dashboard_notification_scope,
     _librarian_announcement_state,
     _open_case_counts,
-    _page_frame,
-    _response,
     _staff_feedback_badge_count,
 )
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_request_utils import (
     _csrf_valid,
     _site_branding_from_request,
 )
 import asyncio
-from .shared import escape_html
 from .runtime_logs import (
     log_info,
     log_warning,
 )
 from urllib.parse import quote
-from .dashboard_pages import (
+from frontend.dashboard_pages import (
     render_account_password_page,
+    render_staff_access_page,
     render_staff_department_page,
 )
 
@@ -104,14 +99,7 @@ def register_routes(router: APIRouter, *, _auth, _clear_sso, _login_success, pas
             return RedirectResponse(_default_home_for_principal(principal, prefer_admin=True), status_code=303, headers=_SECURITY_HEADERS)
         theme = _theme_from_request(request)
         return _response(
-            f'<!doctype html><html lang="zh-CN" data-theme="{theme}"><head><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>选择所属部门 · 馆员工作台</title>{_theme_meta_tags(theme)}{_inline_css_tag()}</head>'
-            '<body><div class="login-shell"><main class="login-card">'
-            f'{render_staff_department_page(display_name=principal.display_name)}'
-            '<form method="post" action="/dashboard/logout">'
-            '<button class="button button--quiet login-submit" type="submit">退出登录</button></form>'
-            '</main></div></body></html>'
+            render_staff_department_page(theme=theme, display_name=principal.display_name)
         )
 
     @router.post(_STAFF_DEPARTMENT_PATH)
@@ -129,14 +117,7 @@ def register_routes(router: APIRouter, *, _auth, _clear_sso, _login_success, pas
         if department not in DEPARTMENT_LABELS:
             theme = _theme_from_request(request)
             return _response(
-                f'<!doctype html><html lang="zh-CN" data-theme="{theme}"><head><meta charset="utf-8">'
-                '<meta name="viewport" content="width=device-width, initial-scale=1">'
-                f'<title>选择所属部门 · 馆员工作台</title>{_theme_meta_tags(theme)}{_inline_css_tag()}</head>'
-                '<body><div class="login-shell"><main class="login-card">'
-                f'{render_staff_department_page(display_name=principal.display_name, error="请选择所属部门。")}'
-                '<form method="post" action="/dashboard/logout">'
-                '<button class="button button--quiet login-submit" type="submit">退出登录</button></form>'
-                '</main></div></body></html>',
+                render_staff_department_page(theme=theme, display_name=principal.display_name, error="请选择所属部门。"),
                 status_code=400,
             )
         updated = await asyncio.to_thread(store.set_dashboard_user_department, principal.username, department)
@@ -167,19 +148,9 @@ def register_routes(router: APIRouter, *, _auth, _clear_sso, _login_success, pas
         if not _awaiting_permissions(principal):
             dest = _default_home_for_principal(principal, prefer_admin=True)
             return RedirectResponse(dest, status_code=303, headers=_SECURITY_HEADERS)
-        name = escape_html(principal.display_name)
         theme = _theme_from_request(request)
         return _response(
-            f'<!doctype html><html lang="zh-CN" data-theme="{theme}"><head><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>等待分配权限 · 馆员工作台</title>{_theme_meta_tags(theme)}{_inline_css_tag()}</head>'
-            '<body><div class="login-shell"><main class="login-card">'
-            f'<div class="login-brand">{_render_brand_logo(40)}<h1>等待分配权限</h1></div>'
-            f'<p class="staff-access-note">{name}，你已通过汕大认证且已选择部门。请联系管理员分配工作台权限。</p>'
-            f'<a class="button login-submit" href="{_STAFF_ACCESS_PATH}">刷新权限</a>'
-            '<form method="post" action="/dashboard/logout">'
-            '<button class="button button--quiet login-submit" type="submit">退出登录</button></form>'
-            '</main></div></body></html>'
+            render_staff_access_page(theme=theme, display_name=principal.display_name)
         )
 
     def _redirect_account_password(result: str) -> RedirectResponse:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from support_backend.dashboard_inbox import render_inbox
+from frontend.dashboard_inbox import render_inbox
 from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 

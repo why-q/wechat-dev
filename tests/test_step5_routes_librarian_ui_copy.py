@@ -236,13 +236,13 @@ class Step5EndToEndRouteTestsLibrarianUiCopy(_Step5EndToEndRouteTestsSupport):
                 self.assertNotIn(token, visible, msg=f"Found jargon {token!r} on {url} (env librarian)")
 
         # 4) All four _librarian_reply_mode branches and notification user-facing copy
-        from support_backend.dashboard import _librarian_reply_mode
+        from frontend.dashboard_shell import _librarian_reply_mode
         from support_backend.notifications import (
             NOTIFICATION_LEVELS,
-            NOTIFICATION_SCRIPT,
             classify_inbound_notification,
             classify_notification_reason,
         )
+        from frontend.notifications import NOTIFICATION_SCRIPT
 
         reply_modes = [
             _librarian_reply_mode(SimpleNamespace(auto_reply_enabled=False, send_text_fn=None)),

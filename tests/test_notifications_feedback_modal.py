@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from support_backend.notifications import NOTICE_TOAST_SCRIPT
+from frontend.notifications import NOTICE_TOAST_SCRIPT
 
 from tests._notifications_fixtures import (
     _NotificationRouteAndCSPTestsSupport,
@@ -384,7 +384,7 @@ function flushDownload() {
         self.assertEqual(out["apiErrorMsg"], "微信接口返回超时")
 
     def test_feedback_modal_server_markup_for_ai_review_learned_backup_and_probe(self):
-        from support_backend.dashboard_models import _render_probe_result_card
+        from frontend.dashboard_models import _render_probe_result_card
 
         draft = self.store.create_preset_draft(
             mode="create",

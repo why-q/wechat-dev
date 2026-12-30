@@ -47,11 +47,12 @@ flowchart LR
 |---|---|
 | [app.py](app.py) | 微信云托管转发入口（含 3 次明确拒收后的静态维护提示） |
 | [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 主服务：Token 鉴权、`x-wx-*` 校验、原始回调日志（`relay-events.jsonl`，`0600`，默认保留 30 天）与 `/relay/*` 接口 |
-| [support_backend/](support_backend/) | 核心业务模块：存储（`schema.py`/`db.py`）、过滤与调度（`filters.py`/`pipeline.py`）、问答与检索（`presets.py`/`decision_client.py`/`knowledge.py`/`responder.py`）、自学习与多模态（`learned_rules.py`/`media.py`）、动态 Markdown 资产迁移与热加载（`assets_migration.py`/`templates.py`/`filter_rules.py`/`prompts.py`/`policies.py`/`articles.py`/`obsidian_cleaner.py`/`rag_pipeline.py`）、模型路由（`model_config.py`/`llm_client.py`）、评测（`eval_*.py`）、监控日志与通知（`monitor.py`/`runtime_logs.py`/`notifications.py`）与后台页面（`dashboard*.py`） |
+| [support_backend/](support_backend/) | 核心业务模块：存储（`schema.py`/`db.py`）、过滤与调度（`filters.py`/`pipeline.py`）、问答与检索（`presets.py`/`decision_client.py`/`knowledge.py`/`responder.py`）、自学习与多模态（`learned_rules.py`/`media.py`）、动态 Markdown 资产迁移与热加载（`assets_migration.py`/`templates.py`/`filter_rules.py`/`prompts.py`/`policies.py`/`articles.py`/`obsidian_cleaner.py`/`rag_pipeline.py`）、模型路由、评测、监控日志、通知，以及工作台路由和业务接口 |
+| [frontend/](frontend/) | 工作台 SSR 渲染器、页面模板、样式、字体、图像和前端脚本；正式后台资源仅通过指定静态路由提供。 |
 | [rag-poc/](rag-poc/) | [种子语料](rag-poc/corpus/)、中继与云托管共用的依赖锁文件 `uv.lock`、离线 PoC CLI |
 | [data/](data/) | [脱敏问题样本](data/Questions.md)、[启动资产](data/seed-assets/)（过滤规则、策略、提示词、馆内常识、模板）和 [68 道只读基线题](data/seed-assets/eval/cases.jsonl)。评测报告在运行时生成。 |
 | [deploy/](deploy/) | Nginx 反代配置（[nginx-wechat-dev-test.conf](deploy/nginx-wechat-dev-test.conf)）与环境变量模板（[wechat-relay.env.example](deploy/wechat-relay.env.example)） |
-| [docs/](docs/) | 馆员指南、技术文档和[演示工具](docs/dashboard-demo/)。正式后台也使用该目录中的样式和字体。 |
+| [docs/](docs/) | 馆员指南、技术文档和[演示工具](docs/dashboard-demo/)。正式后台源文件位于根目录 [frontend/](frontend/)。 |
 
 ## 环境变量与部署
 
@@ -77,7 +78,7 @@ WECHAT_CLOUD_PUSH_ENABLED=true
 
 新部署分别生成 `RELAY_INGEST_TOKEN` 和 `RELAY_ADMIN_TOKEN`。前者只接收回调，后者能读取读者消息和执行管理操作。旧部署迁移时，先在中继设置独立管理令牌并更新管理客户端，再切换回调令牌，最后移除共享的 `RELAY_AUTH_TOKEN`。
 
-[wechat-relay.service](wechat-relay.service) 使用 `DynamicUser=yes` 和只读挂载；运行数据、SQLite 库及可写 Markdown 资产目录放在 `/var/lib/private/wechat-relay/`。完整模板见 [deploy/wechat-relay.env.example](deploy/wechat-relay.env.example)。服务配置文件使用固定的 `BindReadOnlyPaths` 路径，部署到其他项目副本前需按服务器目录核对。实际 `/etc/wechat-relay.env` 与云托管控制台配置不在仓库中，本节描述仓库配置，不证明线上当前状态：
+[wechat-relay.service](wechat-relay.service) 使用 `DynamicUser=yes` 和只读挂载，并将完整 `frontend/` 只读挂载到 `/srv/wechat-relay/frontend/`；运行数据、SQLite 库及可写 Markdown 资产目录放在 `/var/lib/private/wechat-relay/`。前端资源仍只通过工作台列明的 CSS、字体和图片路由提供，不把 `frontend/` 目录公开为静态根目录。完整模板见 [deploy/wechat-relay.env.example](deploy/wechat-relay.env.example)。服务配置文件使用固定的 `BindReadOnlyPaths` 路径，部署到其他项目副本前需按服务器目录核对。切换前须准备同版本的完整代码和 unit；回退时同时恢复匹配的代码与 unit，避免混用。实际 `/etc/wechat-relay.env` 与云托管控制台配置不在仓库中，本节描述仓库配置，不证明线上当前状态：
 
 | 分组 | 关键配置 |
 |---|---|

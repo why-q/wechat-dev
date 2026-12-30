@@ -11,7 +11,7 @@ from unittest import mock
 from pathlib import Path
 from urllib.parse import urlencode
 from fastapi import FastAPI
-from support_backend import dashboard as dashboard_module
+from frontend import dashboard_assets
 from support_backend.dashboard import create_dashboard_router
 
 from tests._dashboard_fixtures import (
@@ -255,7 +255,7 @@ class DashboardRouteTests(_DashboardRouteTestsSupport):
         font_path.write_bytes(first_bytes)
 
         with mock.patch.object(
-            dashboard_module, "_font_candidates", lambda name: (font_path,)
+            dashboard_assets, "_font_candidates", lambda name: (font_path,)
         ):
             first = self.client.request("GET", f"/dashboard/static/fonts/{font_name}")
             self.assertEqual(first.status_code, 200)
@@ -290,8 +290,8 @@ class DashboardRouteTests(_DashboardRouteTestsSupport):
             return (font_dir / name,)
 
         with (
-            mock.patch.object(dashboard_module, "_font_candidates", fake_candidates),
-            mock.patch.object(dashboard_module, "_find_stylesheet_path", return_value=stylesheet),
+            mock.patch.object(dashboard_assets, "_font_candidates", fake_candidates),
+            mock.patch.object(dashboard_assets, "_find_stylesheet_path", return_value=stylesheet),
         ):
             font = self.client.request("GET", f"/dashboard/static/fonts/{versioned_name}")
             self.assertEqual(font.status_code, 200)
@@ -340,10 +340,10 @@ class DashboardRouteTests(_DashboardRouteTestsSupport):
         missing_dir = Path(self.tempdir.name) / "no-fonts"
         with (
             mock.patch.object(
-                dashboard_module, "_font_candidates", lambda name: (missing_dir / name,)
+                dashboard_assets, "_font_candidates", lambda name: (missing_dir / name,)
             ),
             mock.patch.object(
-                dashboard_module, "_find_stylesheet_path", return_value=stylesheet
+                dashboard_assets, "_find_stylesheet_path", return_value=stylesheet
             ),
         ):
             missing = self.client.request("GET", f"/dashboard/static/fonts/{versioned_name}")

@@ -2,11 +2,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from support_backend.dashboard_inbox import render_inbox
-from support_backend.dashboard_librarian import (
+from frontend.dashboard_inbox import render_inbox
+from frontend.dashboard_librarian import (
     render_librarian_emergency_banners, render_librarian_queue_panel, render_librarian_workbench,
 )
-from support_backend.dashboard_pages import render_admin_users_page
+from frontend.dashboard_pages import render_admin_users_page
 from support_backend.db import SupportStore
 from support_backend.filters import FilterDecision
 

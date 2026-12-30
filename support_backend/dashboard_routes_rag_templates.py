@@ -7,17 +7,17 @@ from fastapi import APIRouter
 from .learned_rules import EDITABLE_BUILTIN_TEMPLATE_IDS
 from .dashboard_rag import (
     MarkdownEditConflictError,
-    RAG_DOCS_EXTRA_CSS,
     VALID_RAG_TABS,
     default_preset_starter_markdown,
     default_template_starter_markdown,
     markdown_edit_revision,
     read_preset_markdown_by_id,
-    render_preset_markdown_editor_page,
-    render_template_markdown_editor_page,
     validate_preset_for_create_or_import,
     validate_preset_markdown,
 )
+from frontend.dashboard_rag_styles import RAG_DOCS_EXTRA_CSS
+from frontend.dashboard_rag_editors import render_preset_markdown_editor_page
+from frontend.dashboard_rag_content_editors import render_template_markdown_editor_page
 from .presets import (
     PresetCatalog,
     delete_dynamic_preset,
@@ -44,17 +44,14 @@ from .dashboard_request_utils import (
     _redirect_rag,
     _site_branding_from_request,
 )
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_page_support import (
     _current_path_from_request,
     _theme_from_request,
 )
-from .dashboard_shell import (
-    _open_case_counts,
-    _page_frame,
-    _response,
-    _staff_feedback_badge_count,
-)
+from .dashboard_page_data import _open_case_counts, _staff_feedback_badge_count
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_security import (
     _plain_error,
     _responder_from_request,

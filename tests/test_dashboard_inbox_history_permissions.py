@@ -3,7 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from support_backend.dashboard_inbox import format_inbox_history_payload
+from support_backend.dashboard_inbox_history import format_inbox_history_payload
 from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 
@@ -195,7 +195,8 @@ class InboxProjectionTestsHistoryPermissions(_InboxProjectionTestsSupport):
             PERM_REPLY_READER,
             PERM_VIEW_WORKBENCH,
         )
-        from support_backend.dashboard import _LIBRARIAN_TABS_SCRIPT, create_dashboard_router
+        from frontend.dashboard_librarian_script import _LIBRARIAN_TABS_SCRIPT
+        from support_backend.dashboard import create_dashboard_router
 
         def _req(
             app: FastAPI,

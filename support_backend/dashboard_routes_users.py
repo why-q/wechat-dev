@@ -22,24 +22,19 @@ from .db import (
 )
 from fastapi import Request
 from fastapi.responses import Response
-from .dashboard_scripts import _ADMIN_USERS_SCRIPT
+from frontend.dashboard_scripts import _ADMIN_USERS_SCRIPT
 from .dashboard_csp import _USERS_SECURITY_HEADERS
-from .dashboard_admin_views import (
-    _USER_RESULT_NOTICES,
-    _compact_page_head,
-)
+from frontend.dashboard_admin_views import _USER_RESULT_NOTICES
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_request_utils import (
     _csrf_valid,
     _read_form_multidict,
     _redirect_users,
     _site_branding_from_request,
 )
-from .dashboard_shell import (
-    _open_case_counts,
-    _page_frame,
-    _response,
-    _staff_feedback_badge_count,
-)
+from .dashboard_page_data import _open_case_counts, _staff_feedback_badge_count
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_security import (
     _plain_error,
     _store_from_request,
@@ -48,7 +43,7 @@ from .dashboard_page_support import _theme_from_request
 import asyncio
 import re
 from .runtime_logs import log_info
-from .dashboard_pages import render_admin_users_page
+from frontend.dashboard_pages import render_admin_users_page
 
 def register_routes(router: APIRouter, *, _auth, settings, sso_enabled):
     from . import dashboard as compat_dashboard

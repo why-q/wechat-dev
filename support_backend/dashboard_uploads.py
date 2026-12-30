@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from email.parser import BytesHeaderParser
 from fastapi.responses import JSONResponse
-from .dashboard_admin_views import (
-    _LIBRARIAN_REPLY_JSON_STATUS_MAP,
+from frontend.dashboard_admin_views import (
     _LIBRARIAN_RESULT_NOTICES,
 )
 from .dashboard_page_support import _MAX_UPLOAD_REQUEST_BYTES
@@ -267,6 +266,25 @@ async def _parse_librarian_reply_submission(
     if form is None:
         return {}, [], 400
     return form, [], 200
+
+_LIBRARIAN_REPLY_JSON_STATUS_MAP: dict[str, int] = {
+    "replied": 200,
+    "replied-campus-pending": 200,
+    "reply-stale": 409,
+    "reply-sent-followup": 200,
+    "reply-sent-closed": 200,
+    "invalid": 400,
+    "image-invalid": 400,
+    "too-many-images": 400,
+    "not-found": 404,
+    "quota-blocked": 409,
+    "quota-insufficient": 409,
+    "image-too-large": 413,
+    "send-failed": 502,
+    "send-unknown": 502,
+    "partial-sent": 502,
+}
+
 
 def _librarian_reply_response(
     code: str,

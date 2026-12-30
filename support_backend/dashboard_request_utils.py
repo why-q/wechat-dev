@@ -12,7 +12,7 @@ from .db import (
     INBOX_FILTER_ALL,
     normalize_inbox_filter,
 )
-from .dashboard_inbox import (
+from .dashboard_page_support import (
     PAGE_SIZE,
     normalize_page_size,
 )
@@ -32,12 +32,12 @@ from .responder import (
     VAGUE_COMPLAINT_REPLY,
 )
 from .llm_client import UnifiedModelRouter
-from .dashboard_announcements import VALID_ANNOUNCEMENT_FILTERS
+from frontend.dashboard_announcements import VALID_ANNOUNCEMENT_FILTERS
 from .dashboard_rag import (
     VALID_RAG_TABS,
     markdown_edit_revision,
 )
-from .dashboard_staff_feedback import (
+from frontend.dashboard_staff_feedback import (
     VALID_STAFF_FEEDBACK_CATEGORY_FILTERS,
     VALID_STAFF_FEEDBACK_STATUS_FILTERS,
 )

@@ -4,7 +4,7 @@
 
 ## 本机截图演示站
 
-在项目根目录运行 `uv run --project rag-poc --frozen python docs/dashboard-demo/serve.py`，用 Chrome 打开 `http://127.0.0.1:8765/`。认准左上角的「智能客服演示站」。用 `desk` 看流通部工作台，`tech` 看技术部工单，`admin` 看管理后台。演示密码都是 `demo1234`。切换角色前先退出，或用另一个浏览器配置文件。
+在完整项目根目录运行 `uv run --project rag-poc --frozen python docs/dashboard-demo/serve.py`，用 Chrome 打开 `http://127.0.0.1:8765/`。演示入口仍在 `docs/dashboard-demo/serve.py`；前端 Python 模块、模板和界面资源位于根目录 `frontend/`，演示还依赖 `support_backend/`、`data/seed-assets/`、`rag-poc/rag_poc/` 和 `rag-poc/corpus/`。认准左上角的「智能客服演示站」。用 `desk` 看流通部工作台，`tech` 看技术部工单，`admin` 看管理后台。演示密码都是 `demo1234`。切换角色前先退出，或用另一个浏览器配置文件。
 
 演示站用当前后台界面和虚构的读者记录。可以回复、转派、结案、编辑模板和发布公告。「发送成功」只表示演示站记录了回复，不会给读者发微信。试问可用固定答案，如「图书馆几点开门？」。演示站不接公众号、外部模型或在线探测。不要导入线上备份、真实读者资料或密钥。
 
@@ -16,7 +16,7 @@
 
 服务器管理员可用 `sudo cat /etc/wechat-demo/password` 查看演示密码。`sudo systemctl restart wechat-demo` 会清空本次演示的修改、上传文件和登录状态，不影响正式站。公网演示不连接微信或外部模型。
 
-旧版 `/demo` 和 `/demo/` 下的链接在[主站 Nginx 示例](../deploy/nginx-wechat-dev-test.conf)中跳转到演示站首页，不再读取静态 HTML。启用跳转前，先按 [演示站服务配置](../wechat-demo.service) 将代码部署到 `/srv/wechat-demo`，设置独立密码，再配置 [8443 端口反向代理](../deploy/nginx-wechat-demo.conf)。不提供公网演示时，请移除主站的演示跳转规则。
+旧版 `/demo` 和 `/demo/` 下的链接在[主站 Nginx 示例](../deploy/nginx-wechat-dev-test.conf)中跳转到演示站首页，不再读取静态 HTML。启用跳转前，先按 [演示站服务配置](../wechat-demo.service) 将同版本的受跟踪运行文件部署到 `/srv/wechat-demo`：包括完整 `frontend/`、`support_backend/`、`data/seed-assets/`，仅需的 `rag-poc/rag_poc/` 与 `rag-poc/corpus/`，以及 `docs/dashboard-demo/serve.py` 和 `sample_inbox.py`。不要复制 `.env`、`rag-poc/.env`、索引、运行状态、数据库或凭据；`.venv` 由 unit 现有只读挂载提供。只复制演示入口会缺少运行依赖。再设置独立密码并配置 [8443 端口反向代理](../deploy/nginx-wechat-demo.conf)。不提供公网演示时，请移除主站的演示跳转规则。
 
 ## 1. 认证与细粒度 RBAC
 
@@ -153,12 +153,12 @@
 ## 10. 「阅览室」视觉规范与宋体子集
 
 - **视觉定位**：暖纸色底 + 象牙白面板 + 书脊布面绿固定侧栏（`236px`，移动端折叠为吸顶条）+ 烫金品牌印记 + 1px 发丝线去噪 + 目录式下划线标签，支持白天/黑夜/系统三态主题。
-- **后台运行时样式与字体**：服务端后台加载 [dashboard.css](dashboard-demo/dashboard.css) 与 `fonts/` 中自托管的 **Noto Serif SC SemiBold** 静态 UI 文案子集（`Dashboard Serif`，SIL OFL 1.1）。`wechat-relay.service` 将两者只读挂载到 `/srv/wechat-relay/`，后台通过 `/dashboard/static/dashboard.css` 和 `/dashboard/static/fonts/{name}` 提供。动态读者文本强制使用无衬线字体，避免缺字混排。
+- **后台界面资源**：服务端页面、模板和界面资源位于根目录 [`frontend/`](../frontend/)，包括 [dashboard.css](../frontend/styles/dashboard.css)、`styles/` 分片与 `extra/`、`fonts/`（含子集构建脚本和 SIL OFL 1.1 许可）、`images/` 中两张品牌图像及 `scripts/`。`wechat-relay.service` 将完整 `frontend/` 只读挂载到 `/srv/wechat-relay/frontend/`；后端仅经 `/dashboard/static/dashboard.css`、`/dashboard/static/fonts/{name}`、`/dashboard/static/assets/{name}` 等列明路由提供允许的资源，不把整个目录公开为静态根目录。动态读者文本仍用无衬线字体，避免缺字混排。
 - **演示与截图**：请用[本机演示站](#本机截图演示站)查看当前界面。需要静态截图时，按下方命令在本机生成，不要将快照发布到公网。
 - **维护命令**：
   ```bash
   # 新增标题文案后重建字体子集
-  uv run --with fonttools --with brotli python docs/dashboard-demo/fonts/build_font_subset.py
+  uv run --with fonttools --with brotli python frontend/fonts/build_font_subset.py
 
   # 渲染静态快照与无头浏览器截图回归
   uv run --project rag-poc --frozen python docs/dashboard-demo/render_snapshots.py .tmp/snapshots

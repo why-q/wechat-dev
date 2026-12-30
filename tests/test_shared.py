@@ -26,12 +26,12 @@ from support_backend.shared import (
     escape_html,
     extract_json_object,
     normalized_url_origin,
-    render_notice_html,
     resolve_and_validate_ssrf_ips,
     safe_token,
     truncate_utf8,
     validate_http_base_url,
 )
+from frontend.dashboard_controls import render_notice_html
 
 
 def _append_concurrent_operation_records(directory: Path, worker: int) -> None:

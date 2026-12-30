@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import unittest
-from support_backend import dashboard as dashboard_module
+from frontend.dashboard_scripts import _SOFT_NAV_SCRIPT
+from frontend.dashboard_librarian_script import _LIBRARIAN_TABS_SCRIPT
 
 from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
@@ -565,8 +566,8 @@ function runScenario(startView, preserveFocus) {
             [node_bin, "-e", harness],
             input=json.dumps(
                 {
-                    "softNav": dashboard_module._SOFT_NAV_SCRIPT,
-                    "librarian": dashboard_module._LIBRARIAN_TABS_SCRIPT,
+                    "softNav": _SOFT_NAV_SCRIPT,
+                    "librarian": _LIBRARIAN_TABS_SCRIPT,
                 }
             ),
             text=True,

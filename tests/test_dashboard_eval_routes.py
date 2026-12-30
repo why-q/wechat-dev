@@ -242,7 +242,7 @@ class TestDashboardEvalRoutes(_TestDashboardEvalRoutesSupport):
         import shutil
         import subprocess
 
-        from support_backend.dashboard import _EVAL_PROGRESS_SCRIPT
+        from frontend.dashboard_scripts import _EVAL_PROGRESS_SCRIPT
 
         node_bin = shutil.which("node")
         self.assertIsNotNone(node_bin, "node is required to validate eval editor change handling")

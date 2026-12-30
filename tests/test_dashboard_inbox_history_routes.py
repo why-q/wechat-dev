@@ -3,7 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
-from support_backend.dashboard_inbox import render_inbox
+from frontend.dashboard_inbox import render_inbox
 from support_backend.db import SupportStore
 from support_backend.filters import classify_message
 
@@ -27,7 +27,8 @@ class InboxProjectionTestsHistoryRoutes(_InboxProjectionTestsSupport):
 
         from support_backend import SupportPipeline
         from support_backend.auth import PERM_DRAFT_PRESET, PERM_VIEW_WORKBENCH
-        from support_backend.dashboard import _LIBRARIAN_TABS_SCRIPT, create_dashboard_router
+        from frontend.dashboard_librarian_script import _LIBRARIAN_TABS_SCRIPT
+        from support_backend.dashboard import create_dashboard_router
 
         def _get(app: FastAPI, target: str, headers: dict[str, str] | None = None) -> SimpleNamespace:
             parsed = urlsplit(target)

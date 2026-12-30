@@ -27,10 +27,8 @@ from .dashboard_csp import (
     _ADMIN_SECURITY_HEADERS,
     _SECURITY_HEADERS,
 )
-from .dashboard_admin_views import (
-    _admin_dashboard,
-    _format_feedback_export,
-)
+from frontend.dashboard_admin_views import _admin_dashboard
+from .dashboard_feedback_export import _format_feedback_export
 from .dashboard_request_utils import (
     _csrf_valid,
     _eval_dir_from_request,
@@ -49,7 +47,7 @@ from .dashboard_security import (
     _store_from_request,
 )
 from .dashboard_uploads import _read_multipart_uploads
-from .dashboard_shell import _response
+from .dashboard_csp import _response
 from .asset_restore import (
     acknowledge_corpus_index_rebuild,
     finish_asset_restore,

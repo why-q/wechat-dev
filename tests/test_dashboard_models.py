@@ -4,7 +4,7 @@ from html.parser import HTMLParser
 import re
 import unittest
 
-from support_backend.dashboard_models import (
+from frontend.dashboard_models import (
     MODELS_EXTRA_CSS,
     render_models_config_page,
 )

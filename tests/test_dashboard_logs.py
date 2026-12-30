@@ -5,16 +5,16 @@ from __future__ import annotations
 import json
 import re
 import unittest
-from support_backend.dashboard_logs import (
+from support_backend.dashboard_logs_common import (
     LOGS_BASE_PATH,
     LOGS_EXPORT_PATH,
-    LOGS_EXTRA_CSS,
     LOGS_FEED_PATH,
     LOGS_PURGE_PATH,
-    LOGS_SCRIPT,
+)
+from frontend.dashboard_logs import LOGS_EXTRA_CSS, LOGS_SCRIPT, render_admin_logs_page
+from support_backend.dashboard_logs_exports import (
     build_log_export_filename,
     format_logs_export,
-    render_admin_logs_page,
     serialize_log_item,
 )
 from support_backend.schema import SystemLogSnapshot

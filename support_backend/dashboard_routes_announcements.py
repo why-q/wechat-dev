@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from .dashboard_announcements import (
+from frontend.dashboard_announcements import (
     ANNOUNCEMENT_RESULT_NOTICES,
     render_announcements_page,
 )
@@ -30,18 +30,15 @@ from .dashboard_request_utils import (
     _redirect_announcements,
     _site_branding_from_request,
 )
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_security import (
     _default_home_for_principal,
     _plain_error,
     _store_from_request,
 )
-from .dashboard_shell import (
-    _open_case_counts,
-    _page_frame,
-    _response,
-    _staff_feedback_badge_count,
-)
+from .dashboard_page_data import _open_case_counts, _staff_feedback_badge_count
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 import asyncio
 import math
 from .runtime_logs import log_info

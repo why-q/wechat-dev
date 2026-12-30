@@ -20,7 +20,7 @@ from fastapi.responses import (
     RedirectResponse,
     Response,
 )
-from .dashboard_monitor import (
+from frontend.dashboard_monitor import (
     MONITOR_EXTRA_CSS,
     MONITOR_SCRIPT,
     render_admin_monitor_page,
@@ -42,7 +42,7 @@ from .templates import (
     write_template_file,
 )
 from .db import SupportStore
-from .dashboard_learned import LEARNED_RESULT_NOTICES as _LEARNED_RESULT_NOTICES
+from frontend.dashboard_learned import LEARNED_RESULT_NOTICES as _LEARNED_RESULT_NOTICES
 from .dashboard_page_support import (
     _MAX_SQLITE_INTEGER,
     _current_path_from_request,
@@ -62,15 +62,15 @@ from .dashboard_request_utils import (
     _site_branding_from_request,
     _templates_dir_active_for_presets,
 )
-from .dashboard_shell import (
+from .dashboard_page_data import (
     _clear_login_announce_cookie,
     _librarian_announcement_state,
     _open_case_counts,
-    _page_frame,
-    _response,
     _staff_feedback_badge_count,
 )
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_route_helpers import (
     _monitor_from_request,
     _monitor_notice_from_params,

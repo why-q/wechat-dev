@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from support_backend.dashboard import _LIBRARIAN_SCRIPT_SHA256, _LIBRARIAN_TABS_SCRIPT
+from frontend.dashboard_librarian_script import _LIBRARIAN_SCRIPT_SHA256, _LIBRARIAN_TABS_SCRIPT
 
 from tests._multimodal_dashboard_routes_fixtures import (
     _BaseMultimodalRouteTestCase,

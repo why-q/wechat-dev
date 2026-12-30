@@ -8,10 +8,10 @@ from support_backend.notifications import (
     NOTIFICATION_LEVEL_ALL,
     NOTIFICATION_LEVEL_EMERGENCY,
     NOTIFICATION_LEVEL_MANUAL,
-    NOTIFICATION_SCRIPT,
     build_announcement_target_url,
     should_notify_for_level,
 )
+from frontend.notifications import NOTIFICATION_SCRIPT
 
 from tests._announcements_core_fixtures import (
     _AnnouncementNotificationHelperAndJsTestsSupport,

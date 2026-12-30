@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="{safe_theme}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+{theme_meta}  <meta name="referrer" content="strict-origin">
+{preload_html}  <title>{safe_login_title}</title>
+  {favicon_html}{style_html}</head>
+<body>
+  <div class="login-shell">
+    <main class="login-card" aria-labelledby="login-title">
+      <div class="login-brand">
+        <span class="brand">
+          {logo_block}
+          <span class="brand-copy">
+            <span class="brand-name">{safe_site_name}</span>
+            <span class="brand-sub">{safe_org_name}</span>
+          </span>
+        </span>
+        <h1 id="login-title">登录工作台</h1>
+      </div>
+      {error_html}
+      <form class="login-form" method="post" action="/dashboard/login">
+        <input type="hidden" name="next" value="{safe_next}">
+        <label>{username_label}<input class="form-control" name="username" required autocomplete="username" autofocus placeholder="请输入馆员或管理员账号"></label>
+        <label>{password_label}<input class="form-control" type="password" name="password" required autocomplete="current-password" placeholder="请输入密码"></label>
+        <div class="login-actions">
+          <button class="button login-submit" type="submit">登录工作台</button>
+{sso_link}        </div>
+      </form>
+{switcher_block}      <p class="login-footer">{footer}</p>
+    </main>
+  </div>
+{script_block}</body>
+</html>

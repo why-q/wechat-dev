@@ -6,29 +6,9 @@ from .dashboard_page_support import (
     PresetLlmFn,
     _MAX_REPLY_MULTIPART_BYTES,
     _MAX_STAFF_FEEDBACK_MULTIPART_BYTES,
-    _find_stylesheet_path,
-    _load_stylesheet,
-    _font_candidates,
 )
 from .db import DEFAULT_FEEDBACK_EXPORT_LIMIT
 from .media import MAX_IMAGE_BYTES
-from .dashboard_scripts import (
-    _ADMIN_ALLOWLIST_SCRIPT,
-    _ADMIN_SCRIPT_SHA256,
-    _EVAL_PROGRESS_SCRIPT,
-    _EVAL_SCRIPT_SHA256,
-    _SOFT_NAV_SCRIPT,
-    _SOFT_NAV_SCRIPT_SHA256,
-    _THEME_SWITCH_SCRIPT,
-)
-from .dashboard_admin_views import (
-    _LIBRARIAN_RESULT_NOTICES,
-    _admin_notice_from_params,
-)
-from .dashboard_librarian_script import (
-    _LIBRARIAN_SCRIPT_SHA256,
-    _LIBRARIAN_TABS_SCRIPT,
-)
 from .dashboard_security import (
     _LoginRateLimiter,
     _split_session_cookie,
@@ -41,7 +21,6 @@ from .dashboard_request_utils import (
     _eval_cases_path_from_request,
     _read_form,
 )
-from .dashboard_shell import _librarian_reply_mode
 from .dashboard_uploads import (
     _parse_librarian_reply_submission,
     _parse_multipart_body,

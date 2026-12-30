@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import unittest
-from support_backend.dashboard_flow import (
+from frontend.dashboard_flow import (
     FLOW_EDGE_BY_ID,
     FLOW_GATE_BY_ID,
     FLOW_HUB_BY_ID,
-    build_flow_feed_payload,
     render_flow_radar_panel,
-    resolve_flight_plan,
 )
+from support_backend.dashboard_flow_data import build_flow_feed_payload, resolve_flight_plan
 from support_backend.notifications import classify_inbound_notification
 
 from tests._multimodal_ui_fixtures import (

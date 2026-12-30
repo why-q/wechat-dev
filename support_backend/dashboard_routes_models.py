@@ -8,7 +8,7 @@ from .model_config import (
     CANONICAL_SLOTS,
     SLOT_RAG_EMBEDDING,
 )
-from .dashboard_models import (
+from frontend.dashboard_models import (
     CUSTOM_PROVIDER_SENTINEL,
     MODELS_EXTRA_CSS,
     render_models_config_page,
@@ -37,12 +37,9 @@ from .dashboard_request_utils import (
     _read_form_multidict,
     _site_branding_from_request,
 )
-from .dashboard_shell import (
-    _open_case_counts,
-    _page_frame,
-    _response,
-    _staff_feedback_badge_count,
-)
+from .dashboard_page_data import _open_case_counts, _staff_feedback_badge_count
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_security import (
     _plain_error,
     _responder_from_request,

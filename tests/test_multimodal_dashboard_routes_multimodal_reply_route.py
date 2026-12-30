@@ -6,7 +6,7 @@ from typing import Any
 from unittest import mock
 from urllib.parse import quote, urlencode
 from support_backend import dashboard as dashboard_module
-from support_backend.dashboard import _LIBRARIAN_RESULT_NOTICES
+from frontend.dashboard_admin_views import _LIBRARIAN_RESULT_NOTICES
 
 from tests._multimodal_dashboard_routes_fixtures import (
     _BaseMultimodalRouteTestCase,

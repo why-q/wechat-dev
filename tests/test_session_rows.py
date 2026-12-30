@@ -6,7 +6,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from support_backend.dashboard_inbox import format_inbox_history_payload, render_inbox
+from support_backend.dashboard_inbox_history import format_inbox_history_payload
+from frontend.dashboard_inbox import render_inbox
 from support_backend.db import SupportStore
 from support_backend.filters import FilterDecision
 

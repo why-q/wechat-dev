@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from support_backend import dashboard as dashboard_module
+from frontend.dashboard_librarian_script import _LIBRARIAN_TABS_SCRIPT
 
 from tests._dashboard_fixtures import (
     _DashboardRouteTestsSupport,
@@ -240,7 +240,7 @@ eval(src);
 """
         raw = subprocess.run(
             [node_bin, "-e", harness],
-            input=dashboard_module._LIBRARIAN_TABS_SCRIPT,
+            input=_LIBRARIAN_TABS_SCRIPT,
             text=True,
             capture_output=True,
             check=True,

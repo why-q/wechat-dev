@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from support_backend.dashboard_logs import LOGS_SCRIPT
+from frontend.dashboard_logs import LOGS_SCRIPT
 
 from tests._dashboard_logs_fixtures import (
     _DashboardLogsRenderTestsSupport,

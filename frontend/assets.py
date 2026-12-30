@@ -6,19 +6,21 @@ from pathlib import Path
 _ROOT = Path(__file__).parent
 
 
-def load_script(name: str) -> str:
-    return (_ROOT / "scripts" / name).read_bytes().decode("utf-8")
+def load_script(name: str, *, include: str = "") -> str:
+    """Preserve JavaScript verbatim, replacing only the named include comment."""
+    source = (_ROOT / "scripts" / name).read_bytes().decode("utf-8")
+    if not include:
+        return source
+    marker = f"/* {include} */"
+    if source.count(marker) != 1:
+        raise ValueError(f"Expected one {marker} in {name}")
+    return source.replace(marker, load_script(include))
 
 
 def load_style(name: str) -> str:
     return (_ROOT / "styles" / "extra" / name).read_bytes().decode("utf-8")
 
 
-def join_script_lines(name: str, *, include: str = "") -> str:
-    """Reproduce adjacent Python literals for CSP: omit indentation and standalone // comments."""
-    lines = (line.lstrip() for line in load_script(name).split("\n"))
-    parts = [line for line in lines if not line.startswith("//")]
-    if include:
-        # The original multiline blocks ended with a newline and four spaces.
-        parts[parts.index(f"/* {include} */")] = load_script(include) + "    "
-    return "".join(parts)
+def load_template(name: str) -> str:
+    """Load a trusted HTML skeleton once when its renderer is imported."""
+    return (_ROOT / "templates" / name).read_text(encoding="utf-8")

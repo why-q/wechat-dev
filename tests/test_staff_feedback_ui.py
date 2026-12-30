@@ -10,12 +10,12 @@ import shutil
 import subprocess
 import unittest
 
-from support_backend.dashboard_staff_feedback import (
+from frontend.dashboard_staff_feedback import (
     STAFF_FEEDBACK_SCRIPT,
     STAFF_FEEDBACK_SCRIPT_SHA256,
     render_staff_feedback_page,
 )
-from support_backend.notifications import NOTIFICATION_SCRIPT
+from frontend.notifications import NOTIFICATION_SCRIPT
 
 
 class _EventAttrCollector(HTMLParser):

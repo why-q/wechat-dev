@@ -4,8 +4,8 @@ import os
 import unittest
 from unittest.mock import patch
 from support_backend.articles import ArticleArchiveStore, normalize_wechat_article_items
+from frontend.dashboard_rag_styles import RAG_DOCS_EXTRA_CSS
 from support_backend.dashboard_rag import (
-    RAG_DOCS_EXTRA_CSS,
     delete_staged_markdown_file,
     delete_staged_markdown_files,
     load_rag_document_inventory,

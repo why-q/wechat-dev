@@ -282,11 +282,11 @@ def main() -> None:
             # file:// snapshots cannot reach server routes; point fonts & assets at repo copies.
             html = html.replace(
                 "/dashboard/static/fonts/",
-                (Path(__file__).resolve().parent / "fonts").as_uri() + "/",
+                (ROOT / "frontend" / "fonts").as_uri() + "/",
             )
             html = html.replace(
                 "/dashboard/static/assets/",
-                (ROOT / "support_backend" / "assets").as_uri() + "/",
+                (ROOT / "frontend" / "images").as_uri() + "/",
             )
             snapshot.write_text(html, encoding="utf-8")
             print(name, len(html))

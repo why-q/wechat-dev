@@ -7,18 +7,18 @@ from fastapi import APIRouter
 from .articles import ArticleArchiveError
 from .dashboard_rag import (
     MarkdownEditConflictError,
-    RAG_DOCS_EXTRA_CSS,
     VALID_RAG_TABS,
     default_corpus_starter_markdown,
     markdown_edit_revision,
     read_corpus_markdown_file,
     read_staged_markdown_file,
-    render_corpus_markdown_editor_page,
-    render_staged_markdown_editor_page,
     save_edited_staged_markdown_file,
     validate_corpus_markdown,
     validate_staged_markdown,
 )
+from frontend.dashboard_rag_styles import RAG_DOCS_EXTRA_CSS
+from frontend.dashboard_rag_content_editors import render_corpus_markdown_editor_page
+from frontend.dashboard_rag_editors import render_staged_markdown_editor_page
 from fastapi import Request
 from fastapi.responses import Response
 from .dashboard_page_support import (
@@ -27,7 +27,7 @@ from .dashboard_page_support import (
     _theme_from_request,
 )
 from .dashboard_csp import _PAGE_SECURITY_HEADERS
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_request_utils import (
     _csrf_valid,
     _rag_paths_from_request,
@@ -35,12 +35,9 @@ from .dashboard_request_utils import (
     _redirect_rag,
     _site_branding_from_request,
 )
-from .dashboard_shell import (
-    _open_case_counts,
-    _page_frame,
-    _response,
-    _staff_feedback_badge_count,
-)
+from .dashboard_page_data import _open_case_counts, _staff_feedback_badge_count
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_security import (
     _plain_error,
     _store_from_request,
@@ -49,7 +46,7 @@ import asyncio
 from dataclasses import replace as dataclass_replace
 from .runtime_logs import log_info
 from urllib.parse import quote
-from .shared import render_notice_html
+from frontend.dashboard_controls import render_notice_html
 
 def register_routes(router: APIRouter, *, _auth, settings):
     from . import dashboard as compat_dashboard

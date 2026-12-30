@@ -7,9 +7,9 @@ import hashlib
 import json
 import unittest
 from urllib.parse import urlencode
-from support_backend.dashboard import _THEME_SWITCH_SCRIPT
-from support_backend.dashboard_logs import LOGS_SCRIPT
-from support_backend.notifications import NOTIFICATION_SCRIPT_SHA256
+from frontend.dashboard_scripts import _THEME_SWITCH_SCRIPT
+from frontend.dashboard_logs import LOGS_SCRIPT
+from frontend.notifications import NOTIFICATION_SCRIPT_SHA256
 
 from tests._dashboard_logs_routes_fixtures import (
     _DashboardLogsRoutesTestSupport,
@@ -59,8 +59,8 @@ class DashboardLogsRoutesTest(_DashboardLogsRoutesTestSupport):
         self.assertEqual(headers.get("cache-control"), "no-store")
         self.assertEqual(headers.get("x-frame-options"), "DENY")
 
-        from support_backend.dashboard import _SOFT_NAV_SCRIPT_SHA256
-        from support_backend.notifications import NOTICE_TOAST_SCRIPT_SHA256
+        from frontend.dashboard_scripts import _SOFT_NAV_SCRIPT_SHA256
+        from frontend.notifications import NOTICE_TOAST_SCRIPT_SHA256
 
         theme_sha = base64.b64encode(
             hashlib.sha256(_THEME_SWITCH_SCRIPT.encode("utf-8")).digest()

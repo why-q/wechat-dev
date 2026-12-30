@@ -12,8 +12,9 @@ from types import SimpleNamespace
 
 from fastapi import FastAPI
 
-from support_backend.dashboard import _THEME_SWITCH_SCRIPT, create_dashboard_router
-from support_backend.dashboard_monitor import MONITOR_SCRIPT
+from frontend.dashboard_scripts import _THEME_SWITCH_SCRIPT
+from support_backend.dashboard import create_dashboard_router
+from frontend.dashboard_monitor import MONITOR_SCRIPT
 from support_backend.db import SupportStore
 from support_backend.decision_client import DecisionAnswer
 from support_backend.monitor import HttpProbeResponse, ServiceMonitor

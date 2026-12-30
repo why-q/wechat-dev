@@ -4,14 +4,11 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from .dashboard_logs import (
-    DEFAULT_LOG_EXPORT_LIMIT,
-    LOGS_EXTRA_CSS,
-    LOGS_SCRIPT,
-    VALID_LOG_EXPORT_FORMATS,
+from .dashboard_logs_common import DEFAULT_LOG_EXPORT_LIMIT, VALID_LOG_EXPORT_FORMATS
+from frontend.dashboard_logs import LOGS_EXTRA_CSS, LOGS_SCRIPT, render_admin_logs_page
+from .dashboard_logs_exports import (
     build_log_export_filename,
     format_logs_export,
-    render_admin_logs_page,
     serialize_log_item,
 )
 from fastapi.responses import (
@@ -23,7 +20,7 @@ from .dashboard_csp import (
     _LOGS_SECURITY_HEADERS,
     _SECURITY_HEADERS,
 )
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_request_utils import (
     _csrf_valid,
     _site_branding_from_request,
@@ -43,12 +40,9 @@ from .dashboard_route_helpers import (
     _parse_optional_log_int,
     _redirect_logs,
 )
-from .dashboard_shell import (
-    _open_case_counts,
-    _page_frame,
-    _response,
-    _staff_feedback_badge_count,
-)
+from .dashboard_page_data import _open_case_counts, _staff_feedback_badge_count
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 import asyncio
 from .runtime_logs import log_info
 

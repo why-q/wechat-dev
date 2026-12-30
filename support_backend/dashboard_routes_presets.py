@@ -29,7 +29,7 @@ from fastapi import Request
 from fastapi.responses import Response
 from collections.abc import Sequence
 from .templates import TemplateCatalog
-from .dashboard_learned import (
+from frontend.dashboard_learned import (
     LEARNED_EXTRA_CSS as _LEARNED_EXTRA_CSS,
     LEARNED_RESULT_NOTICES as _LEARNED_RESULT_NOTICES,
     render_learned_rules_page,
@@ -42,10 +42,8 @@ from .dashboard_page_support import (
     _theme_from_request,
 )
 from .dashboard_csp import _PAGE_SECURITY_HEADERS
-from .dashboard_admin_views import (
-    _PRESET_RESULT_NOTICES,
-    _compact_page_head,
-)
+from frontend.dashboard_admin_views import _PRESET_RESULT_NOTICES
+from frontend.dashboard_controls import _compact_page_head
 from .dashboard_request_utils import (
     _active_policy_catalog,
     _active_preset_catalog,
@@ -63,14 +61,14 @@ from .dashboard_request_utils import (
     _templates_dir_active_for_presets,
     _valid_identifier,
 )
-from .dashboard_shell import (
+from .dashboard_page_data import (
     _clear_login_announce_cookie,
     _librarian_announcement_state,
     _open_case_counts,
-    _page_frame,
-    _response,
     _staff_feedback_badge_count,
 )
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_route_helpers import (
     _parse_optional_log_int,
     _preset_draft_unchanged,
@@ -83,7 +81,7 @@ from .dashboard_security import (
 import asyncio
 import math
 from .runtime_logs import log_info
-from .dashboard_pages import render_presets_review_page
+from frontend.dashboard_pages import render_presets_review_page
 from .assets_migration import resolve_active_presets_dirs
 
 from typing import Any

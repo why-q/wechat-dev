@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from support_backend import SupportStore
-from support_backend.notifications import NOTIFICATION_SCRIPT
+from frontend.notifications import NOTIFICATION_SCRIPT
 
 from tests._notifications_fixtures import (
     _NotificationRouteAndCSPTestsSupport,

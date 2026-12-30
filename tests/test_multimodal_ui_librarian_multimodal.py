@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import unittest
-from support_backend.dashboard_librarian import render_librarian_workbench
+from frontend.dashboard_librarian import render_librarian_workbench
 
 from tests._multimodal_ui_fixtures import (
     FORBIDDEN_LIBRARIAN_JARGON,

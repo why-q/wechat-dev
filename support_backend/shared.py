@@ -15,7 +15,7 @@ import socket
 import ssl
 import stat
 import tempfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -716,40 +716,6 @@ def atomic_write_text(
     return target
 
 
-_NOTICE_CLASS_BY_KIND: dict[str, tuple[str, str]] = {
-    "error": ("form-notice form-notice--error", "alert"),
-    "warn": ("form-notice form-notice--warn", "status"),
-    "warning": ("form-notice form-notice--warn", "status"),
-    "info": ("form-notice", "status"),
-    "success": ("form-notice", "status"),
-}
-
-
 def escape_html(value: object) -> str:
     """Escape text for HTML body and attribute values."""
     return html.escape(str(value), quote=True)
-
-
-def render_notice_html(
-    notice: str,
-    notice_kind: str = "info",
-    *,
-    title: str = "",
-    details: Sequence[str] = (),
-) -> str:
-    """Render a server-side dashboard notice banner paragraph with consistent tone and ARIA role."""
-    clean = str(notice or "").strip()
-    if not clean:
-        return ""
-    kind = str(notice_kind or "info").strip().lower()
-    css_class, role = _NOTICE_CLASS_BY_KIND.get(kind, ("form-notice", "status"))
-    attrs = [f'class="{css_class}"', f'role="{role}"']
-    clean_title = str(title or "").strip()
-    if clean_title:
-        attrs.append(f'data-feedback-title="{escape_html(clean_title)}"')
-    clean_details = [str(item).strip() for item in details if str(item or "").strip()]
-    if clean_details:
-        attrs.append(
-            f'data-feedback-details="{escape_html(json.dumps(clean_details, ensure_ascii=False))}"'
-        )
-    return f'<p {" ".join(attrs)}>{escape_html(clean)}</p>'

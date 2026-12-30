@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from support_backend import SupportStore
-from support_backend.dashboard_flow import FLOW_FEED_PATH, FLOW_PAGE_PATH
+from frontend.dashboard_flow import FLOW_FEED_PATH, FLOW_PAGE_PATH
 from support_backend.filters import GRAY_ENROLL_ADDED_REPLY, FilterDecision, classify_message
 
 from tests._dashboard_flow_fixtures import (

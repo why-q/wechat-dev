@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import unittest
-from support_backend.dashboard_librarian import render_librarian_workbench
+from frontend.dashboard_librarian import render_librarian_workbench
 
 from tests._dashboard_librarian_fixtures import (
     _sample_analytics,
@@ -641,8 +641,8 @@ class LibrarianWorkbenchTests(unittest.TestCase):
         self.assertIn("inbox_filter=hide_replied", html_hide_replied)
 
     def test_single_segment_micro_bar_preserves_true_percentage_width(self):
-        from support_backend.dashboard_charts import render_micro_bar
-        from support_backend.dashboard_librarian import _default_micro_bar
+        from frontend.dashboard_charts import render_micro_bar
+        from frontend.dashboard_librarian import _default_micro_bar
 
         bar_5 = _default_micro_bar([("c-green", 5.0)])
         self.assertIn('style="--w: 5.0%"', bar_5)

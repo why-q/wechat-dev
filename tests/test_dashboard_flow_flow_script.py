@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 import subprocess
 import unittest
-from support_backend.dashboard_flow import FLOW_SCRIPT, resolve_flight_plan
+from frontend.dashboard_flow import FLOW_SCRIPT
+from support_backend.dashboard_flow_data import resolve_flight_plan
 
 from tests._dashboard_flow_fixtures import (
     _DashboardFlowUnitTestsSupport,

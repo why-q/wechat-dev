@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import quote, unquote, urlencode
 import zipfile
+from frontend.dashboard_scripts import _ADMIN_SCRIPT_SHA256, _ADMIN_ALLOWLIST_SCRIPT
 from support_backend import dashboard as dashboard_module
 from support_backend import dashboard_backup
 from support_backend.auth import PERM_CLOSE_CASE, PERM_VIEW_WORKBENCH
@@ -627,7 +628,7 @@ class HistoryMaintenanceRouteTestsRestoreAndExports(_HistoryMaintenanceRouteTest
             self.skipTest("node not available")
         # Verify CSP header embeds exact SHA-256 of _ADMIN_ALLOWLIST_SCRIPT
         resp = self.client.request("GET", "/dashboard/admin", headers=self._admin_headers())
-        self.assertIn(f"'sha256-{dashboard_module._ADMIN_SCRIPT_SHA256}'", resp.headers["content-security-policy"])
+        self.assertIn(f"'sha256-{_ADMIN_SCRIPT_SHA256}'", resp.headers["content-security-policy"])
 
         harness = f"""
 const fs = require('fs');
@@ -675,7 +676,7 @@ console.log(JSON.stringify(states));
 """
         raw = subprocess.run(
             [node_bin, "-e", harness],
-            input=dashboard_module._ADMIN_ALLOWLIST_SCRIPT,
+            input=_ADMIN_ALLOWLIST_SCRIPT,
             text=True,
             capture_output=True,
             check=True,

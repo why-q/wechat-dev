@@ -18,6 +18,7 @@ from fastapi import FastAPI
 
 from relay_receiver import RelayEventStore
 from support_backend import SupportPipeline, SupportStore
+from frontend.dashboard_admin_views import _admin_notice_from_params
 from support_backend import dashboard as dashboard_module
 from support_backend.asset_restore import recover_asset_restore
 from support_backend.dashboard import create_dashboard_router
@@ -691,7 +692,7 @@ class HistoryRestoreTransactionTests(unittest.TestCase):
             self.assertEqual(result["result"], "history-restore-media-pending")
             self.assertEqual(result["media"], "1")
             self.assertEqual(result["media_pending"], "1")
-            notice, level = dashboard_module._admin_notice_from_params(
+            notice, level = _admin_notice_from_params(
                 result["result"], {"media": result["media"], "media_pending": result["media_pending"]},
             )
             self.assertEqual(level, "warn")

@@ -9,14 +9,16 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from support_backend import SupportPipeline, SupportStore
-from support_backend.dashboard_flow import (
+from frontend.dashboard_flow import (
     FLOW_EXTRA_CSS,
     FLOW_GATE_BY_ID,
     FLOW_SCRIPT,
     _STAGE_SPECS,
+    render_flow_radar_panel,
+)
+from support_backend.dashboard_flow_data import (
     build_flow_feed_payload,
     compute_corridor_counts,
-    render_flow_radar_panel,
     resolve_flight_plan,
 )
 from support_backend.filters import GRAY_ENROLL_ADDED_REPLY
@@ -70,7 +72,7 @@ class DashboardFlowUnitTests(_DashboardFlowUnitTestsSupport):
         self._assert_contiguous_plan(unknown_plan)
 
     def test_explicit_handoff_is_counted_in_both_dashboard_views(self) -> None:
-        from support_backend.dashboard_charts import render_admin_overview
+        from frontend.dashboard_charts import render_admin_overview
 
         with tempfile.TemporaryDirectory() as root, SupportStore(Path(root) / "support.db") as store:
             pipeline = SupportPipeline(store)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import unittest
-from support_backend.dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
+from frontend.dashboard_eval import EVAL_EXTRA_CSS, render_eval_workbench
 from support_backend.eval_schema import EvalCase, EvidenceRef, load_eval_cases
 
 from tests._dashboard_eval_fixtures import (

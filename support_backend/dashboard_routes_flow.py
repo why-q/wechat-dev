@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from .dashboard_flow import (
+from frontend.dashboard_flow import (
     FLOW_EXTRA_CSS,
     FLOW_FEED_PATH,
     FLOW_PAGE_PATH,
     FLOW_SCRIPT,
-    build_flow_feed_payload,
-    render_flow_radar_panel,
+    render_flow_page,
 )
+from .dashboard_flow_data import build_flow_feed_payload
 from fastapi.responses import (
     JSONResponse,
     Response,
@@ -22,15 +22,14 @@ from .dashboard_csp import (
     _FLOW_SECURITY_HEADERS,
     _SECURITY_HEADERS,
 )
-from .dashboard_shell import (
+from .dashboard_page_data import (
     _clear_login_announce_cookie,
     _librarian_announcement_state,
     _open_case_counts,
-    _page_frame,
-    _response,
     _staff_feedback_badge_count,
 )
-from .dashboard_admin_views import _compact_page_head
+from frontend.dashboard_shell import _page_frame
+from .dashboard_csp import _response
 from .dashboard_page_support import (
     _current_path_from_request,
     _theme_from_request,
@@ -60,16 +59,6 @@ def register_routes(router: APIRouter, *, _auth):
             department=None if principal.is_admin else (principal.department or ""),
         )
         flow_payload = build_flow_feed_payload(raw_flow)
-        snapshot = str(flow_payload.get("snapshot_at_utc8") or "")
-        main = (
-            _compact_page_head(
-                title="实时消息分流航图",
-                snapshot=snapshot,
-            )
-            + '<div class="flow-page">'
-            + render_flow_radar_panel(flow_payload)
-            + "</div>"
-        )
         ann_status, auto_open_ann, clear_ann_cookie = _librarian_announcement_state(
             request, principal, store
         )
@@ -77,7 +66,7 @@ def register_routes(router: APIRouter, *, _auth):
             _page_frame(
                 principal=principal,
                 active="flow",
-                main=main,
+                main=render_flow_page(flow_payload),
                 footer="分流航图",
                 script=FLOW_SCRIPT,
                 extra_css=FLOW_EXTRA_CSS,

@@ -8,7 +8,7 @@ from support_backend.auth import (
     DEFAULT_LIBRARIAN_PERMISSIONS,
     PERMISSION_LABELS,
 )
-from support_backend.dashboard_pages import (
+from frontend.dashboard_pages import (
     render_account_password_page,
     render_admin_users_page,
     render_login_page,

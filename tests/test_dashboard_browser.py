@@ -165,7 +165,7 @@ class DashboardBrowserTests(unittest.TestCase):
         self.assert_layout(editor, attach, send)
         draft = "请先停用扫描仪，参考附图。"
         editor.fill(draft)
-        image = ROOT / "support_backend" / "assets" / "stu-logo-color.png"
+        image = ROOT / "frontend" / "images" / "stu-logo-color.png"
         with page.expect_file_chooser() as chooser:
             attach.click()
         chooser.value.set_files(image)
