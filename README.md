@@ -156,6 +156,7 @@ uv run --offline --project rag-poc --frozen --with playwright==1.66.0 python -m 
 
 ## 文档索引
 
+- [全馆推广邮件](docs/staff-mail.md) · [留言处理流程图](docs/staff-mail.png) · [带图邮件草稿](docs/staff-mail.eml)
 - [馆员工作台使用指南](docs/librarian-guide.md) · [馆员录屏脚本](docs/librarian-video-scripts.md)：接单、多图回复、跨部门交接、模板投稿和反馈
 - [系统架构与消息处理链路](docs/architecture.md)：转发、Filter、调度合批、工单续接、Tier 1/2 RAG、自学习词库、多模态边界与 SQLite 表结构
 - [管理后台、权限体系与前端规范](docs/dashboard.md) · [界面偏好](docs/ui-preferences.md)：账号权限、工单流转、通知、备份恢复与界面规范
