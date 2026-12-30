@@ -48,7 +48,7 @@ flowchart LR
 | [app.py](app.py) | 微信云托管转发入口（含 3 次明确拒收后的静态维护提示） |
 | [relay_receiver.py](relay_receiver.py) | 自建服务器 FastAPI 主服务：Token 鉴权、`x-wx-*` 校验、原始回调日志（`relay-events.jsonl`，`0600`，默认保留 30 天）与 `/relay/*` 接口 |
 | [support_backend/](support_backend/) | 核心业务模块：存储（`schema.py`/`db.py`）、过滤与调度（`filters.py`/`pipeline.py`）、问答与检索（`presets.py`/`decision_client.py`/`knowledge.py`/`responder.py`）、自学习与多模态（`learned_rules.py`/`media.py`）、动态 Markdown 资产迁移与热加载（`assets_migration.py`/`templates.py`/`filter_rules.py`/`prompts.py`/`policies.py`/`articles.py`/`obsidian_cleaner.py`/`rag_pipeline.py`）、模型路由、评测、监控日志、通知，以及工作台路由和业务接口 |
-| [frontend/](frontend/) | 工作台 SSR 渲染器、页面模板、样式、字体、图像和前端脚本；正式后台资源仅通过指定静态路由提供。 |
+| [frontend/](frontend/) | 工作台 SSR 渲染器、页面模板、样式、字体、图像和脚本。工作台资源仅通过指定静态路由提供。[frontend/local/](frontend/local/) 仅供本机消息看板使用；云镜像只打包该目录的 HTML、CSS、JS 三个前端文件，不含工作台。 |
 | [rag-poc/](rag-poc/) | [种子语料](rag-poc/corpus/)、中继与云托管共用的依赖锁文件 `uv.lock`、离线 PoC CLI |
 | [data/](data/) | [脱敏问题样本](data/Questions.md)、[启动资产](data/seed-assets/)（过滤规则、策略、提示词、馆内常识、模板）和 [68 道只读基线题](data/seed-assets/eval/cases.jsonl)。评测报告在运行时生成。 |
 | [deploy/](deploy/) | Nginx 反代配置（[nginx-wechat-dev-test.conf](deploy/nginx-wechat-dev-test.conf)）与环境变量模板（[wechat-relay.env.example](deploy/wechat-relay.env.example)） |
