@@ -1,0 +1,37 @@
+
+button[aria-controls="staff-chat"] {
+    position: fixed; z-index: 20;
+    right: max(18px, env(safe-area-inset-right)); bottom: calc(18px + env(safe-area-inset-bottom));
+    width: 52px; height: 52px; padding: 0; border-radius: 50%; border: none;
+    background: var(--btn-primary-bg); color: white; box-shadow: var(--shadow-md);
+}
+@media (hover: hover) {
+    button[aria-controls="staff-chat"]:hover:not(:disabled) { background: var(--btn-primary-hover); color: white; }
+}
+button[aria-controls="staff-chat"]:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; }
+.notif-toast-stack { bottom: calc(82px + env(safe-area-inset-bottom)); }
+.workspace { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
+#staff-chat[open] { display: flex; flex-direction: column; max-height: 90dvh; }
+#staff-chat .action-dialog-head { margin-bottom: 8px; }
+#staff-chat h2 { margin-right: auto; }
+.chat-note, .chat-actions, .chat-examples { color: var(--muted); font-size: 13px; }
+.chat-note { margin: 0; }
+.chat-log { height: min(40dvh, 380px); min-height: 96px; overflow: auto; overscroll-behavior: contain;
+    padding: 16px 4px; margin: 0 -4px; overflow-wrap: anywhere; font-size: 15px; line-height: 1.7; }
+.chat-examples { text-align: center; margin-top: min(7dvh, 60px); }
+.chat-examples p { margin: 0 0 8px; }
+.chat-examples button { margin: 4px; }
+.chat-log > p { white-space: pre-wrap; margin: 0 0 16px; }
+.chat-log > p:last-child { margin-bottom: 0; }
+.chat-log strong { display: block; font-size: 13px; color: var(--green); margin-bottom: 4px; }
+.chat-log .chat-question { margin-left: auto; width: fit-content; max-width: 90%; background: var(--green-soft);
+    color: var(--green-ink); padding: 8px 12px; border-radius: var(--radius-medium); }
+#staff-chat textarea { display: block; font-size: 16px; max-height: 25dvh; }
+.chat-actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 10px; }
+.chat-actions [role=status]:empty::before { content: 'Enter 发送，Shift + Enter 换行'; }
+.chat-actions .chat-error { color: var(--rust); }
+.chat-actions button { min-width: 80px; min-height: 38px; }
+@media (pointer: coarse) {
+    .chat-actions [role=status]:empty::before { content: ''; }
+    #staff-chat .button { min-height: 42px; }
+}

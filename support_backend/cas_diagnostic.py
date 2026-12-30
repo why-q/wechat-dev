@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
+from frontend.assets import load_style
+
 from . import cas
 
 
@@ -23,17 +25,7 @@ _HEADERS = {
     "X-Frame-Options": "DENY",
     "X-Robots-Tag": "noindex, nofollow",
 }
-_STYLE = """
-:root{color-scheme:light dark;--paper:#fffefa;--ink:#262420;--muted:#625f58;--rule:#dad6cb;--accent:#205d47;background:#f4f1e9}
-@media(prefers-color-scheme:dark){:root{background:#131210;--paper:#201f1c;--ink:#f4f1e9;--muted:#c4bfb5;--rule:#4f4c44;--accent:#23674e}}
-body{margin:0;padding:32px 16px;color:var(--ink);font:15px/1.7 system-ui,sans-serif}
-main{box-sizing:border-box;max-width:600px;margin:6vh auto;padding:clamp(20px,5vw,36px);border:1px solid var(--rule);background:var(--paper);border-radius:12px}
-h1{font:600 24px/1.4 'Songti SC',serif;margin:0 0 18px}p{margin:12px 0}small{display:block;color:var(--muted);font-size:14px}
-a{display:inline-block;margin-top:24px;padding:10px 18px;border-radius:6px;color:white;background:var(--accent);text-decoration:none;font-weight:600}
-a:hover{text-decoration:underline}a:focus-visible,summary:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
-table{width:100%;table-layout:fixed;text-align:left;border-collapse:collapse;margin:20px 0}th,td{vertical-align:top;overflow-wrap:anywhere;padding:10px 6px;border-bottom:1px solid var(--rule)}
-th:first-child{width:40%}thead{font-size:14px;color:var(--muted)}summary{cursor:pointer;text-decoration:underline;text-underline-offset:3px}
-"""
+_STYLE = load_style("cas-diagnostic.css")
 
 
 def _page(content: str, action: str, label: str) -> HTMLResponse:
